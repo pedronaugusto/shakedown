@@ -12,5 +12,6 @@
   "hardened": true,
   "shards": {
     "riscv64": 2
-  }
+  },
+  "cross_jobs": 2
 }
