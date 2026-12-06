@@ -101,9 +101,12 @@ pub fn expectErased(e: *Erased) ExpectError!void {
 }
 
 /// Whether a block in hand is what `Allocator.free` leaves where runtime
-/// safety is on: every byte `undefined`'s fill.
+/// safety is on: every byte `undefined`'s fill. Judged by the bytes in every
+/// build: whether that free fills is std's build mode, which need not be this
+/// module's, and no package can read std's. Where it does not fill, a block the
+/// program left with every byte 0xaa is counted unseen, a skip, never a pass.
 pub fn overwritten(block: []const u8) bool {
-    if (!std.debug.runtime_safety or block.len == 0) return false;
+    if (block.len == 0) return false;
     for (block) |b| if (b != 0xaa) return false;
     return true;
 }

@@ -317,12 +317,12 @@ pub fn id(handle: Io.File.Handle) ?u32 {
 const posix_base: i32 = -524_288;
 
 pub fn encode(end_id: u32) Io.File.Handle {
-    if (builtin.os.tag == .windows) return @ptrFromInt(windows_base + @as(usize, end_id) * 4);
+    if (builtin.target.os.tag == .windows) return @ptrFromInt(windows_base + @as(usize, end_id) * 4);
     return posix_base - @as(i32, @intCast(end_id));
 }
 
 fn decode(raw: Io.File.Handle) ?u32 {
-    if (builtin.os.tag == .windows) {
+    if (builtin.target.os.tag == .windows) {
         const value = @intFromPtr(raw); // safe: an opaque handle, never dereferenced
         if (value < windows_base or value % 4 != 0) return null;
         const end_id = (value - windows_base) / 4;

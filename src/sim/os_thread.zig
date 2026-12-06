@@ -23,7 +23,7 @@ pub const Thread = enum(u32) { none = 0, _ };
 
 /// The calling thread.
 pub fn current() Thread {
-    if (own == .none) own = switch (builtin.os.tag) {
+    if (own == .none) own = switch (builtin.target.os.tag) {
         .linux => @fromBackingInt(@intCast(@as(u32, @bitCast(linux.gettid())))),
         .macos, .ios, .tvos, .watchos, .visionos => @fromBackingInt(@intCast(pthread_mach_thread_np(std.c.pthread_self()))),
         .windows => @fromBackingInt(@intCast(windows.GetCurrentThreadId())),
@@ -48,7 +48,7 @@ pub const Reading = struct {
 /// thread is gone, or this system has no way to ask.
 pub fn read(thread: Thread) ?Reading {
     if (thread == .none) return null;
-    return switch (builtin.os.tag) {
+    return switch (builtin.target.os.tag) {
         .linux => readLinux(@intCast(@backingInt(thread))),
         .macos, .ios, .tvos, .watchos, .visionos => readMach(@intCast(@backingInt(thread))),
         .windows => readWindows(@intCast(@backingInt(thread))),
@@ -157,7 +157,7 @@ const ThreadInformation = extern struct {
 };
 
 comptime {
-    if (builtin.os.tag == .windows and @sizeOf(usize) == 8) {
+    if (builtin.target.os.tag == .windows and @sizeOf(usize) == 8) {
         aegis.assert.invariant(@sizeOf(ProcessInformation) == 0x100, "@sizeOf(ProcessInformation) == 0x100");
         aegis.assert.invariant(@sizeOf(ThreadInformation) == 0x50, "@sizeOf(ThreadInformation) == 0x50");
     }

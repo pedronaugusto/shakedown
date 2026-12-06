@@ -571,7 +571,7 @@ fn differential(_: void, case: *shakedown.Case) !void {
     for (ops[0..count]) |*op| {
         const a = shakedown.gen.intRange(case.source, u8, 0, 3);
         const b = shakedown.gen.intRange(case.source, u8, 0, 3);
-        op.* = switch (shakedown.gen.intRange(case.source, u8, 0, if (builtin.os.tag == .windows) 3 else 4)) {
+        op.* = switch (shakedown.gen.intRange(case.source, u8, 0, if (builtin.target.os.tag == .windows) 3 else 4)) {
             0 => .{ .write = .{ .name = a, .offset = shakedown.gen.intRange(case.source, u8, 0, 12), .value = shakedown.gen.int(case.source, u8) } },
             1 => .{ .remove = a },
             2 => .{ .rename = .{ .from = a, .to = b } },
@@ -1007,7 +1007,7 @@ test "Fs a listing that removes what it lists sees every entry once" {
 }
 
 test "Fs the create that makes a read-only file writes it, and later opens for writing are refused" {
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const sim = try Sim.init(t.allocator, .{ .watchdog = null });
     defer sim.deinit();
     const Work = struct {
@@ -1034,7 +1034,7 @@ test "Fs answers each inode's device, owner and group: the creator's at create, 
             const cwd = Io.Dir.cwd();
             const file = try cwd.createFile(io, "made", .{});
             defer file.close(io);
-            if (builtin.os.tag != .windows) {
+            if (builtin.target.os.tag != .windows) {
                 try file.setOwner(io, 0, null);
                 try file.sync(io);
             }
@@ -1046,7 +1046,7 @@ test "Fs answers each inode's device, owner and group: the creator's at create, 
     try t.expect(sim.run(Work.run, .{ sim.io(), &stats }) == .finished);
     const fs = sim.fs();
     try t.expectEqual(Sim.Fs.Ownership{ .device = 0x0803, .uid = 501, .gid = 20 }, fs.ownership(stats[0].inode).?);
-    const changed: u32 = if (builtin.os.tag == .windows) 501 else 0;
+    const changed: u32 = if (builtin.target.os.tag == .windows) 501 else 0;
     try t.expectEqual(Sim.Fs.Ownership{ .device = 0x0803, .uid = changed, .gid = 20 }, fs.ownership(stats[1].inode).?);
     try fs.crash(.lose_all);
     try t.expectEqual(changed, fs.ownership(stats[1].inode).?.uid);

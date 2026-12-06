@@ -13,7 +13,7 @@ const builtin = @import("builtin");
 const aegis = @import("aegis");
 const Source = @import("Source.zig");
 
-const supported = builtin.is_test and switch (builtin.os.tag) {
+const supported = builtin.is_test and switch (builtin.target.os.tag) {
     .linux, .macos, .freebsd, .netbsd, .openbsd, .dragonfly, .illumos => true,
     else => false,
 };
@@ -99,7 +99,7 @@ fn hex(value: u64, out: []u8) usize {
 }
 
 fn rawWrite(bytes: []const u8) void {
-    switch (builtin.os.tag) {
+    switch (builtin.target.os.tag) {
         .linux => _ = std.os.linux.write(2, bytes.ptr, bytes.len),
         else => _ = std.c.write(2, bytes.ptr, bytes.len),
     }

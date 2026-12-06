@@ -48,7 +48,7 @@ pub fn main(init: std.process.Init) !void {
     // std.process.Child.Term truncates Windows exit statuses to u8. Read the
     // native exception status before wait closes its handle: ordinary exit 5
     // must never stand in for an access violation on the guard page.
-    const native_status: ?u32 = if (builtin.os.tag == .windows) try waitWindowsStatus(&child) else null;
+    const native_status: ?u32 = if (builtin.target.os.tag == .windows) try waitWindowsStatus(&child) else null;
     const term = try child.wait(init.io);
     const died = switch (term) {
         .exited => |code| if (native_status) |status| status == faulted or overflowStatus(status) else code == faulted,
@@ -60,7 +60,7 @@ pub fn main(init: std.process.Init) !void {
         return error.Survived;
     }
 
-    if (builtin.os.tag == .windows) {
+    if (builtin.target.os.tag == .windows) {
         var ordinary = try std.process.spawn(init.io, .{ .argv = &.{ self, "ordinary-exit" } });
         defer ordinary.kill(init.io);
         const status = try waitWindowsStatus(&ordinary);

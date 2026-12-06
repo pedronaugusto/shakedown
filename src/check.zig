@@ -646,7 +646,7 @@ pub const Runner = struct {
         print(&text.writer, err, origin, choices, shrink_runs, outcome, r.notes.?.items) catch return error.OutOfMemory;
         if (r.targets) |*t| printTargets(&text.writer, t) catch return error.OutOfMemory;
         if (r.trace_len > 0) {
-            const t: std.builtin.StackTrace = .{ .instruction_addresses = r.trace[0..r.trace_len], .index = r.trace_len };
+            const t: std.lang.StackTrace = .{ .instruction_addresses = r.trace[0..r.trace_len], .index = r.trace_len };
             std.debug.writeErrorReturnTrace(&t, .{ .writer = &text.writer, .mode = .no_color }) catch return error.OutOfMemory;
         }
         const diagnostics = r.options.diagnostics orelse {

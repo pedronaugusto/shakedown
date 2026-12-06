@@ -1,10 +1,16 @@
 //! `alloc.Unwiped` from outside: a block freed with a needle in it is
 //! counted and described, a wiped one is not, and a build that hides the
 //! bytes from the allocator says so instead of passing.
+const builtin = @import("builtin");
 const std = @import("std");
 const testing = std.testing;
 const shakedown = @import("shakedown.zig");
 const Unwiped = shakedown.alloc.Unwiped;
+
+/// Whether a free through `Allocator.free` reaches the allocator as the program
+/// left the block: where std builds without runtime safety. This test is the
+/// root module, whose mode std takes.
+const sees = !builtin.optimize.runtimeSafety();
 
 /// A free that reaches the allocator with the block as the program left it,
 /// in every build: `Allocator.free` fills the block with `undefined` first
@@ -56,14 +62,14 @@ test "a shrink or a growth moves the block, so the old contents are seen" {
     block = try gpa.realloc(block, 8);
     defer gpa.free(block);
     try testing.expectEqualStrings("token", block[0..5]);
-    if (Unwiped.sees) try testing.expectEqual(@as(usize, 1), unwiped.found());
+    if (sees) try testing.expectEqual(@as(usize, 1), unwiped.found());
 }
 
 test "a free through Allocator.free is seen only where the allocator is shown the bytes" {
     var unwiped: Unwiped = .init(testing.allocator, &.{"password"});
     const gpa = unwiped.allocator();
     gpa.free(try gpa.dupe(u8, "the password"));
-    if (Unwiped.sees) {
+    if (sees) {
         try testing.expectEqual(@as(usize, 1), unwiped.found());
         try testing.expectError(error.TestUnexpectedResult, unwiped.expectNone());
     } else {
@@ -79,7 +85,7 @@ test "expectNone passes for memory that was wiped before it was freed" {
     std.crypto.secureZero(u8, block);
     gpa.free(block);
     unwiped.expectNone() catch |err| switch (err) {
-        error.SkipZigTest => try testing.expect(!Unwiped.sees),
+        error.SkipZigTest => try testing.expect(!sees),
         error.TestUnexpectedResult => return err,
     };
 }
@@ -109,5 +115,5 @@ test "a free through rawFree is seen in every build, and an unseen one is counte
     freeAsLeft(gpa, wiped);
     try unwiped.expectNone();
     gpa.free(try gpa.dupe(u8, "the password"));
-    try testing.expectEqual(@as(usize, if (Unwiped.sees) 0 else 1), unwiped.unseen());
+    try testing.expectEqual(@as(usize, if (sees) 0 else 1), unwiped.unseen());
 }

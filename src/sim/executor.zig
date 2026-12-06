@@ -20,11 +20,11 @@ const windows = std.os.windows;
 
 pub const Kind = enum { fibers, threads };
 
-const fibers_supported = shuttle.supported and switch (builtin.os.tag) {
+const fibers_supported = shuttle.supported and switch (builtin.target.os.tag) {
     .freestanding, .uefi, .wasi, .other => false,
     else => true,
 };
-const threads_supported = !builtin.single_threaded and builtin.os.tag != .wasi and builtin.os.tag != .freestanding;
+const threads_supported = !builtin.single_threaded and builtin.target.os.tag != .wasi and builtin.target.os.tag != .freestanding;
 
 /// Whether `kind` runs on this target.
 pub fn available(kind: Kind) bool {
@@ -72,7 +72,7 @@ pub const Baton = struct {
 /// A task's thread. On Windows a thread of our own: std's `Thread.join`
 /// there requires the thread to have returned through std's entry, and a
 /// thread the executor ends never does.
-const Thread = if (builtin.os.tag == .windows) windows.HANDLE else std.Thread;
+const Thread = if (builtin.target.os.tag == .windows) windows.HANDLE else std.Thread;
 
 pub const CreateError = error{ OutOfMemory, SystemResources };
 
@@ -100,7 +100,7 @@ pub fn start(c: *Context, entry: Entry, arg: *anyopaque, stack_size: usize) Crea
         },
         .threads => {
             if (!threads_supported) unreachable; // unreachable: Sim.init refuses an executor the target lacks
-            if (builtin.os.tag == .windows) {
+            if (builtin.target.os.tag == .windows) {
                 c.thread.handle = win32.CreateThread(null, stack_size, win32ThreadStart, &c.thread, win32.stack_size_param_is_a_reservation, null) orelse return error.SystemResources;
             } else {
                 c.thread.handle = std.Thread.spawn(.{ .stack_size = @max(stack_size, thread_stack_floor) }, threadMain, .{&c.thread}) catch |err| return switch (err) {
@@ -130,7 +130,7 @@ pub fn destroy(c: *Context) void {
         .threads => if (c.thread.handle) |handle| {
             c.thread.exit = true;
             pass(&c.thread);
-            if (builtin.os.tag == .windows) {
+            if (builtin.target.os.tag == .windows) {
                 _ = windows.ntdll.NtWaitForSingleObject(handle, .FALSE, null);
                 windows.CloseHandle(handle);
             } else handle.join();
@@ -215,9 +215,9 @@ fn wait(b: *Baton) void {
 }
 
 fn exitThread() noreturn {
-    if (builtin.os.tag == .windows) win32.ExitThread(0);
+    if (builtin.target.os.tag == .windows) win32.ExitThread(0);
     if (builtin.link_libc) std.c.pthread_exit(null);
-    if (builtin.os.tag == .linux) std.os.linux.exit(0);
+    if (builtin.target.os.tag == .linux) std.os.linux.exit(0);
     @panic("a simulation thread cannot exit on this target");
 }
 

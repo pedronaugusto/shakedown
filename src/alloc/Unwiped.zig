@@ -28,11 +28,6 @@ const Alignment = std.mem.Alignment;
 
 const Unwiped = @This();
 
-/// Whether a free through `Allocator.free` shows this allocator what the
-/// block held: not where it overwrites the block first. `rawFree` always
-/// does.
-pub const sees = !std.debug.runtime_safety;
-
 /// Private: where the memory comes from and goes back to.
 child: Allocator,
 /// The bytes that must not be found in freed memory. Borrowed, and not empty

@@ -176,11 +176,11 @@ fn newNode(fs: *Model, kind: Io.File.Kind, permissions: Io.File.Permissions, tar
     return id;
 }
 pub fn encode(id: u32) Io.File.Handle {
-    if (builtin.os.tag == .windows) return @ptrFromInt(std.math.maxInt(usize) - 0x7fff_ffff + @as(usize, id) * 4);
+    if (builtin.target.os.tag == .windows) return @ptrFromInt(std.math.maxInt(usize) - 0x7fff_ffff + @as(usize, id) * 4);
     return -1_048_576 - @as(i32, @intCast(id));
 }
 fn decode(raw: Io.File.Handle) ?u32 {
-    if (builtin.os.tag == .windows) {
+    if (builtin.target.os.tag == .windows) {
         const value = @intFromPtr(raw); // safe: opaque handle, never dereferenced
         const base = std.math.maxInt(usize) - 0x7fff_ffff;
         if (value < base + 4 or value % 4 != 0) return null;

@@ -1,6 +1,7 @@
 //! `alloc.Erased` from outside: a block freed erased passes in every build
 //! when the bytes reach the allocator, one that is not is described, and a
 //! free whose bytes `Allocator.free` hid is counted, never passed.
+const builtin = @import("builtin");
 const std = @import("std");
 const testing = std.testing;
 const shakedown = @import("shakedown.zig");
@@ -55,7 +56,7 @@ test "a free through Allocator.free is unseen where runtime safety hides it" {
     const block = try gpa.dupe(u8, "secret");
     std.crypto.secureZero(u8, block);
     gpa.free(block);
-    if (std.debug.runtime_safety) {
+    if (builtin.optimize.runtimeSafety()) {
         try testing.expectEqual(@as(usize, 1), erased.unseen());
         try testing.expectError(error.SkipZigTest, erased.expectErased());
     } else try erased.expectErased();

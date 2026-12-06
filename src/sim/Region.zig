@@ -44,7 +44,7 @@ const hint: usize = if (@sizeOf(usize) != 8) 0 else if (builtin.sanitize_thread)
 /// Address space reserved: only what is touched is ever committed.
 const reserve: usize = if (@sizeOf(usize) == 8) 64 << 30 else 256 << 20;
 
-pub const supported = builtin.os.tag == .windows or switch (builtin.os.tag) {
+pub const supported = builtin.target.os.tag == .windows or switch (builtin.target.os.tag) {
     .linux, .macos, .ios, .tvos, .watchos, .visionos, .maccatalyst, .driverkit => true,
     .freebsd, .netbsd, .openbsd, .dragonfly, .illumos, .haiku => true,
     else => false,
@@ -135,7 +135,7 @@ fn remap(ptr: *anyopaque, memory: []u8, alignment: Alignment, new_len: usize, re
 fn free(ptr: *anyopaque, memory: []u8, alignment: Alignment, _: usize) void {
     const r = of(ptr);
     if (classOf(memory.len, alignment)) |class| {
-        if (std.debug.runtime_safety) @memset(memory, undefined);
+        @memset(memory, undefined);
         const block: *Free = @ptrCast(@alignCast(memory.ptr));
         block.next = r.free_lists[class];
         r.free_lists[class] = block;
@@ -148,7 +148,7 @@ fn free(ptr: *anyopaque, memory: []u8, alignment: Alignment, _: usize) void {
 // The system.
 
 fn reserveAt(at: usize) ?[*]align(std.heap.page_size_min) u8 {
-    if (builtin.os.tag == .windows) {
+    if (builtin.target.os.tag == .windows) {
         var address: ?[*]align(std.heap.page_size_min) u8 = if (at == 0) null else @ptrFromInt(at);
         var size: windows.SIZE_T = reserve;
         const status = windows.ntdll.NtAllocateVirtualMemory(windows.GetCurrentProcess(), @ptrCast(&address), 0, &size, .{ .RESERVE = true }, .{ .NOACCESS = true });
@@ -172,7 +172,7 @@ fn reserveAt(at: usize) ?[*]align(std.heap.page_size_min) u8 {
 }
 
 fn commit(at: [*]u8, len: usize) bool {
-    if (builtin.os.tag == .windows) {
+    if (builtin.target.os.tag == .windows) {
         var address: windows.PVOID = at;
         var size: windows.SIZE_T = len;
         return windows.ntdll.NtAllocateVirtualMemory(windows.GetCurrentProcess(), &address, 0, &size, .{ .COMMIT = true }, .{ .READWRITE = true }) == .SUCCESS;
@@ -184,7 +184,7 @@ fn commit(at: [*]u8, len: usize) bool {
 /// Gives the pages of a freed large block back; the addresses stay the
 /// region's, never handed out again.
 fn decommit(at: [*]u8, len: usize) void {
-    if (builtin.os.tag == .windows) {
+    if (builtin.target.os.tag == .windows) {
         var address: windows.PVOID = at;
         var size: windows.SIZE_T = len;
         _ = windows.ntdll.NtFreeVirtualMemory(windows.GetCurrentProcess(), &address, &size, .{ .DECOMMIT = true });
@@ -198,7 +198,7 @@ fn decommit(at: [*]u8, len: usize) void {
 }
 
 fn release(at: [*]align(std.heap.page_size_min) u8, len: usize) void {
-    if (builtin.os.tag == .windows) {
+    if (builtin.target.os.tag == .windows) {
         var address: windows.PVOID = at;
         var size: windows.SIZE_T = 0;
         _ = windows.ntdll.NtFreeVirtualMemory(windows.GetCurrentProcess(), &address, &size, .{ .RELEASE = true });

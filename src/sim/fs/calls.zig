@@ -542,6 +542,6 @@ fn copyFile(fs: *Fs, file: Io.File, header: []const u8, reader: *Io.File.Reader,
 
 fn canWrite(permissions: Io.File.Permissions) bool {
     // Windows permissions are attributes; POSIX permissions are mode bits.
-    if (builtin.os.tag == .windows) return !permissions.toAttributes().READONLY;
+    if (builtin.target.os.tag == .windows) return !permissions.toAttributes().READONLY;
     return permissions.toMode() & 0o222 != 0;
 }

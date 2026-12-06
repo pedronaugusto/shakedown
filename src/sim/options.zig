@@ -89,7 +89,7 @@ pub const Options = struct {
     /// conversion for NT calls holds several 64 KiB buffers at once in a
     /// Debug build, and the code under test calls it from a task. The stack
     /// is reserved, not committed; it grows as it is used.
-    stack_size: aegis.units.Bytes(usize) = .fromRaw(if (builtin.os.tag == .windows) 1024 * 1024 else 256 * 1024),
+    stack_size: aegis.units.Bytes(usize) = .fromRaw(if (builtin.target.os.tag == .windows) 1024 * 1024 else 256 * 1024),
     schedule: Schedule = .random,
     /// Strict by default: a test that assumes an order std does not promise
     /// fails, and that is fixed in the test or the code, not here.

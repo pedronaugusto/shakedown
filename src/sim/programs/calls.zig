@@ -454,7 +454,7 @@ fn spawn(c: *Core, e: Core.Call, options: std.process.SpawnOptions, ret: usize) 
     const id = Processes.encodePid(p.pid);
     return .{
         .id = id,
-        .thread_handle = if (builtin.os.tag == .windows) id else {},
+        .thread_handle = if (builtin.target.os.tag == .windows) id else {},
         .stdin = parent_ends[0],
         .stdout = parent_ends[1],
         .stderr = parent_ends[2],
@@ -525,7 +525,7 @@ fn cleanup(c: *Core, child: *std.process.Child) void {
         }
     }
     child.id = null;
-    if (builtin.os.tag == .windows) child.thread_handle = undefined;
+    if (builtin.target.os.tag == .windows) child.thread_handle = undefined;
 }
 
 fn processOfChild(c: *Core, child: *const std.process.Child) ?*Process {

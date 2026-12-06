@@ -6,6 +6,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Breaking
+
+- `alloc.Unwiped.sees` is gone. It said whether `Allocator.free` hands an allocator the bytes the program left, which is std's build mode, and it read that through `std.debug.runtime_safety`, which Zig 0.17 deprecates with no way left for a package to read std's mode. A test is the root module, whose mode std takes, so it asks its own: `const sees = !@import("builtin").optimize.runtimeSafety();`.
+
+### Changed
+
+- `alloc.Erased.overwritten` (and so the unseen counts of `Erased` and `Unwiped`) judges a block by its bytes in every build, where it first asked std's mode through the deprecated `std.debug.runtime_safety`; this module's own mode would be wrong wherever shakedown builds in another mode than the test. A block the program left with every byte 0xaa, in a build where `Allocator.free` does not fill, is now counted unseen, a skip, where it failed as unerased; never a pass.
+
 ### Fixed
 
 - A bounded search (`explore`) reaches a schedule where a task one call makes ready runs before the caller's next step. A preemption was offered only before a call, so after a wake or a spawn the caller ran on to its next `Io` call. If its next steps made none (a lock taken uncontended, a queue put with no getter waiting: atomics alone), the woken task could not run first at any bound, though a real scheduler may run it at once. The end of a call that makes another task ready is now a preemption point, as CHESS makes every synchronising call one. A root that sends two messages to a dispatcher whose worker posts to the same queue reaches the worker's result before the second message at three preemptions, where no bound reached it before.

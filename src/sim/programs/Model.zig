@@ -149,7 +149,7 @@ pub fn find(m: *const Model, path: []const u8) ?*const Program {
     return null;
 }
 
-const separators = if (builtin.os.tag == .windows) "/\\" else "/";
+const separators = if (builtin.target.os.tag == .windows) "/\\" else "/";
 
 fn basename(path: []const u8) []const u8 {
     const at = std.mem.findLastAny(u8, path, separators) orelse return path;
@@ -205,7 +205,7 @@ pub fn setImage(p: *Process, argv: []const []const u8, exe: []const u8) error{Ou
 
 /// A handle every call rejects: the stream of a process spawned with
 /// `StdIo.close`.
-pub const closed_file: Io.File = .{ .handle = if (builtin.os.tag == .windows) std.os.windows.INVALID_HANDLE_VALUE else -1, .flags = .{ .nonblocking = false } };
+pub const closed_file: Io.File = .{ .handle = if (builtin.target.os.tag == .windows) std.os.windows.INVALID_HANDLE_VALUE else -1, .flags = .{ .nonblocking = false } };
 
 /// Gives back what an ended process held of its own: its heap and arena,
 /// its pipe ends. Its tasks, files and sockets are the simulation's to end.
@@ -221,7 +221,7 @@ pub fn release(m: *Model, p: *Process) void {
 /// How a killed process ends, as std's own kill reports it: `SIGTERM` on
 /// POSIX, exit code 1 on Windows.
 pub fn killed() Term {
-    if (builtin.os.tag == .windows) return .{ .exited = 1 };
+    if (builtin.target.os.tag == .windows) return .{ .exited = 1 };
     return .{ .signal = .TERM };
 }
 
@@ -318,14 +318,14 @@ const windows_base: usize = std.math.maxInt(usize) - 0x1_7fff_ffff;
 pub fn encodePid(pid: u32) std.process.Child.Id {
     const Id = std.process.Child.Id;
     if (Id == void) return {};
-    if (builtin.os.tag == .windows) return @ptrFromInt(windows_base + @as(usize, pid) * 4);
+    if (builtin.target.os.tag == .windows) return @ptrFromInt(windows_base + @as(usize, pid) * 4);
     return posix_pid_base + @as(i32, @intCast(pid));
 }
 
 pub fn decodePid(id: std.process.Child.Id) ?u32 {
     const Id = std.process.Child.Id;
     if (Id == void) return null;
-    if (builtin.os.tag == .windows) {
+    if (builtin.target.os.tag == .windows) {
         const value = @intFromPtr(id); // safe: an opaque handle, never dereferenced
         if (value < windows_base or value % 4 != 0) return null;
         const pid = (value - windows_base) / 4;
@@ -368,5 +368,5 @@ test "a program is found by its name or by a path ending in it" {
 test "process ids round-trip and are no system's" {
     if (std.process.Child.Id == void) return error.SkipZigTest;
     try std.testing.expectEqual(@as(?u32, 7), decodePid(encodePid(7)));
-    if (builtin.os.tag != .windows) try std.testing.expectEqual(@as(?u32, null), decodePid(1234));
+    if (builtin.target.os.tag != .windows) try std.testing.expectEqual(@as(?u32, null), decodePid(1234));
 }

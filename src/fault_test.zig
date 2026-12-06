@@ -862,7 +862,7 @@ test "a stalled batched read is kept from the base, and the await times out on t
     defer fio.deinit();
     const io = fio.io();
     // No descriptor: the read never reaches the system.
-    const nothing: Io.File = .{ .handle = if (builtin.os.tag == .windows) std.os.windows.INVALID_HANDLE_VALUE else -1, .flags = .{ .nonblocking = false } };
+    const nothing: Io.File = .{ .handle = if (builtin.target.os.tag == .windows) std.os.windows.INVALID_HANDLE_VALUE else -1, .flags = .{ .nonblocking = false } };
     const start = clock.read(.awake);
     try testing.expectError(error.Timeout, waitSilent(io, nothing, .{ .duration = .{ .raw = .fromMilliseconds(20), .clock = .awake } }));
     try testing.expectEqual(Io.Duration.fromMilliseconds(20), start.durationTo(clock.read(.awake)));
@@ -872,7 +872,7 @@ test "a stalled batched read is kept from the base, and the await times out on t
 }
 
 test "an operation still pending at a second await is not counted again, and one called off is forgotten" {
-    if (builtin.os.tag == .windows) return error.SkipZigTest; // a pipe read is not a pollable batch operation there
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest; // a pipe read is not a pollable batch operation there
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "data", .data = "ready" });

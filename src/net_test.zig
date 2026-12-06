@@ -8,7 +8,7 @@ const Model = @import("sim/net/Model.zig");
 const shakedown = @import("shakedown.zig");
 
 test "an abortive AFD disconnect on a simulated stream ends its pending receive and resets its peer, its handle left for its owner to close" {
-    if (comptime builtin.os.tag != .windows) return error.SkipZigTest; // AFD is Windows' socket driver; no other system has its control
+    if (comptime builtin.target.os.tag != .windows) return error.SkipZigTest; // AFD is Windows' socket driver; no other system has its control
     const windows = std.os.windows;
     const sim = try Sim.init(t.allocator, .{ .watchdog = null });
     defer sim.deinit();
@@ -50,7 +50,7 @@ test "a device control the simulation has no model of ends the run as unmodeled,
             defer pair[0].close(io);
             defer pair[1].close(io);
             const file: Io.File = .{ .handle = pair[0].handle, .flags = .{ .nonblocking = false } };
-            _ = try io.operate(.{ .device_io_control = if (builtin.os.tag == .windows)
+            _ = try io.operate(.{ .device_io_control = if (builtin.target.os.tag == .windows)
                 .{ .file = file, .code = std.os.windows.IOCTL.AFD.POLL }
             else
                 .{ .file = file, .code = 0x5401, .arg = null } });
@@ -59,7 +59,7 @@ test "a device control the simulation has no model of ends the run as unmodeled,
     const outcome = sim.run(Work.run, .{sim.io()});
     try t.expect(outcome == .unmodeled);
     try t.expect(outcome.unmodeled.call == .device_io_control);
-    const want: u32 = if (builtin.os.tag == .windows) @bitCast(std.os.windows.IOCTL.AFD.POLL) else 0x5401;
+    const want: u32 = if (builtin.target.os.tag == .windows) @bitCast(std.os.windows.IOCTL.AFD.POLL) else 0x5401;
     try t.expectEqual(want, outcome.unmodeled.code.?);
 }
 

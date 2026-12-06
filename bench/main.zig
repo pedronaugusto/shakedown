@@ -776,7 +776,7 @@ fn fsCycleThreaded(ctx: *Context, ops: u64) !void {
         file.close(ctx.io);
         // std has no portable directory sync. A read-only directory file
         // descriptor is syncable on POSIX; Windows requires airlock's seam.
-        if (builtin.os.tag != .windows) {
+        if (builtin.target.os.tag != .windows) {
             const dir_file = try ctx.dir.openFile(ctx.io, ".", .{});
             defer dir_file.close(ctx.io);
             try dir_file.sync(ctx.io);

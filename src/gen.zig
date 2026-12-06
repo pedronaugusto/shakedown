@@ -359,7 +359,7 @@ pub fn any(s: *Source, comptime T: type, gpa: Allocator) error{OutOfMemory}!T {
     }
 }
 
-fn anySlice(s: *Source, comptime T: type, comptime p: std.builtin.Type.Pointer, gpa: Allocator) error{OutOfMemory}!T {
+fn anySlice(s: *Source, comptime T: type, comptime p: std.lang.Type.Pointer, gpa: Allocator) error{OutOfMemory}!T {
     const Elem = p.child;
     var list: std.ArrayList(Elem) = .empty;
     defer list.deinit(gpa);

@@ -605,7 +605,7 @@ fn perform(c: *Core, operation: Io.Operation) Io.Cancelable!Io.Operation.Result 
 fn unmodeledOperation(c: *Core, operation: Io.Operation, has_disk: bool) noreturn {
     const call = callOf(operation);
     switch (operation) {
-        .device_io_control => |d| c.unmodeled(call, if (builtin.os.tag == .windows) @bitCast(d.code) else d.code, "a device control the simulation has no model of"),
+        .device_io_control => |d| c.unmodeled(call, if (builtin.target.os.tag == .windows) @bitCast(d.code) else d.code, "a device control the simulation has no model of"),
         else => {},
     }
     if (net_calls.isNetwork(operation)) c.unmodeled(call, null, "a network operation in a run without a network (Options.net)");

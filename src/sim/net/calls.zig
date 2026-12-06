@@ -387,7 +387,7 @@ pub fn perform(c: *Core, node: NodeId, operation: Io.Operation) ?Io.Operation.Re
 /// Null when the handle is no simulated socket of this node's, or on a
 /// target with no AFD.
 pub fn deviceControl(c: *Core, node: NodeId, d: Io.Operation.DeviceIoControl) ?Io.Operation.Result {
-    if (comptime builtin.os.tag != .windows) return null;
+    if (comptime builtin.target.os.tag != .windows) return null;
     const windows = std.os.windows;
     const m = begin(c);
     const s = m.get(d.file.handle, node) catch return null;

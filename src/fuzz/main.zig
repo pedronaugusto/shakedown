@@ -50,11 +50,11 @@ pub fn main(init: std.process.Init) !u8 {
         return 2;
     };
     const package = try Io.Dir.cwd().realPathFileAlloc(io, options.package, a);
-    const name = std.fs.path.basename(package);
-    const store_root = options.store orelse try std.fs.path.join(a, &.{ init.environ_map.get("HOME") orelse "/tmp", "shakedown-fuzz" });
-    const store = try std.fs.path.join(a, &.{ store_root, name });
-    const cache = try std.fs.path.join(a, &.{ store, "cache" });
-    const found_dir = try std.fs.path.join(a, &.{ store, "findings" });
+    const name = std.Io.Dir.path.basename(package);
+    const store_root = options.store orelse try std.Io.Dir.path.join(a, &.{ init.environ_map.get("HOME") orelse "/tmp", "shakedown-fuzz" });
+    const store = try std.Io.Dir.path.join(a, &.{ store_root, name });
+    const cache = try std.Io.Dir.path.join(a, &.{ store, "cache" });
+    const found_dir = try std.Io.Dir.path.join(a, &.{ store, "findings" });
     try Io.Dir.cwd().createDirPath(io, found_dir);
 
     var total: usize = 0;
@@ -191,7 +191,7 @@ const kept_input_most = 64 * 1024;
 /// `record` writes, which preflight's fuzz step reads; a crash is not shrunk, since it ends the
 /// process that would shrink it. Returns the finding's path.
 fn keepCrash(a: std.mem.Allocator, io: Io, parent: *const std.process.Environ.Map, o: Options, package: []const u8, cache: []const u8, dir: []const u8, c: findings.Crash) ![]const u8 {
-    const saved_path = try std.fs.path.join(a, &.{ cache, "f", "crash" });
+    const saved_path = try std.Io.Dir.path.join(a, &.{ cache, "f", "crash" });
     const input: ?[]const u8 = if (!c.saved) null else aegis.own.readFile(io, .cwd(), saved_path, a, .literal("1GiB")) catch |err| input: {
         if (err == error.Canceled) return error.Canceled;
         try say(io, "shakedown-fuzz: the input Zig saved at {s} cannot be read: {t}\n", .{ saved_path, err });

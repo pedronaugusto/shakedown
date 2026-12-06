@@ -12,8 +12,8 @@ const nanoseconds = @import("nanoseconds.zig");
 pub const Metadata = struct {
     commit: []const u8,
     zig: []const u8 = builtin.zig_version_string,
-    cpu: []const u8 = @tagName(builtin.cpu.arch) ++ "/" ++ builtin.cpu.model.name,
-    os: []const u8 = @tagName(builtin.os.tag),
+    cpu: []const u8 = @tagName(builtin.target.cpu.arch) ++ "/" ++ builtin.target.cpu.model.name,
+    os: []const u8 = @tagName(builtin.target.os.tag),
 };
 
 /// A JSONL row. Every sample and statistic is ns/unit; throughput is units/s.
