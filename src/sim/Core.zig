@@ -120,6 +120,9 @@ picks: std.ArrayList(u32) = .empty,
 forced: ?*Task = null,
 /// Bounded: preemptions and spurious wakes taken so far.
 preempted: u8 = 0,
+/// Bounded: whether the running task's call made another task ready (a wake, a spawn), so the
+/// call's end is a point where that task may run first.
+readied: bool = false,
 woke_spuriously: u8 = 0,
 /// Whether a search makes the source's choices, and hears what steps touch.
 searched: bool = false,
@@ -711,6 +714,9 @@ pub fn groupAwaiter(g: *Io.Group) ?*Task {
 // Scheduling.
 
 pub fn makeReady(c: *Core, t: *Task) void {
+    if (c.current) |running| {
+        if (running != t) c.readied = true;
+    }
     t.step(.ready);
     c.ready_seq += 1;
     t.seq = c.ready_seq;
@@ -1399,6 +1405,7 @@ pub fn enter(c: *Core, call_site: usize, yields: bool) Call {
     // One writer at a time, the running task: a store, not an increment.
     c.calls.store(.fromRaw(c.steps), .monotonic);
     c.decision = null;
+    c.readied = false;
     const step = c.steps;
     const node = c.nodeId();
     const limit: aegis.bounded.Limit(u64) = .init(c.options.max_steps);
@@ -1521,6 +1528,15 @@ pub fn record(c: *Core, call: IoCall, entered: Call, outcome: u64) void {
     const event: Event = .{ .call = call, .task = id, .node = entered.node, .decision = c.decision, .outcome = outcome };
     const at: Io.Timestamp = nanoseconds.timestamp(c.clocks[@backingInt(Kept.awake)]);
     c.trace.keep(.{ .step = entered.step, .task = id, .at = at, .event = event });
+    // A call that made another task ready ends at a point where that task may run first, as a
+    // real scheduler may run it at once: the caller's next step need not be an `Io` call (a lock
+    // taken uncontended, a queue put with no getter waiting, are atomics alone).
+    if (c.readied and c.options.schedule == .bounded) {
+        c.readied = false;
+        if (entered.task) |t| {
+            if (c.current == t) c.preemptionPoint(t);
+        }
+    }
 }
 
 test "task ids run out as an error that leaves the issuer where it was" {

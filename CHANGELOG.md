@@ -6,6 +6,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- A bounded search (`explore`) reaches a schedule where a task one call makes ready runs before the caller's next step. A preemption was offered only before a call, so after a wake or a spawn the caller ran on to its next `Io` call. If its next steps made none (a lock taken uncontended, a queue put with no getter waiting: atomics alone), the woken task could not run first at any bound, though a real scheduler may run it at once. The end of a call that makes another task ready is now a preemption point, as CHESS makes every synchronising call one. A root that sends two messages to a dispatcher whose worker posts to the same queue reaches the worker's result before the second message at three preemptions, where no bound reached it before.
+
 ## [0.7.0] - 2026-12-01
 
 ### Breaking

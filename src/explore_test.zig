@@ -341,3 +341,62 @@ test "a point one interleaving reaches is reached by the search, and one no run 
     try t.expect(std.mem.find(u8, report.text, "a complete search") != null);
     try t.expect(std.mem.find(u8, report.text, "    a lost update\n") != null);
 }
+
+/// A root that sends two messages to a dispatcher, which starts a worker on the first; the
+/// worker posts its result to the same queue. The dispatcher takes the result before the second
+/// message only if the root stops between its two sends, where it makes no `Io` call: a put with
+/// no getter waiting, and the queue's lock taken uncontended, are atomics alone. The points are
+/// the ends of the calls that make another task ready: the spawn (so the dispatcher waits first),
+/// the first put's wake (taken under the queue's lock, so the dispatcher then waits on the lock),
+/// and the unlock's wake. Three preemptions, the worker chosen at a wait.
+const Handoff = struct {
+    const Item = enum { first, second, done };
+
+    fn worker(q: *Io.Queue(Item), io: Io) (Io.Cancelable || Io.QueueClosedError)!void {
+        try q.putOne(io, .done);
+    }
+
+    fn dispatcher(q: *Io.Queue(Item), io: Io, done_first: *bool) !void {
+        var task: ?Io.Future((Io.Cancelable || Io.QueueClosedError)!void) = null;
+        defer if (task) |*each| each.cancel(io) catch {};
+        var taken: u8 = 0;
+        while (taken < 3) : (taken += 1) switch (try q.getOne(io)) {
+            .first => task = try io.concurrent(worker, .{ q, io }),
+            .second => {},
+            .done => if (taken == 1) {
+                done_first.* = true;
+            },
+        };
+    }
+
+    fn root(io: Io, done_first: *bool) !void {
+        var storage: [4]Item = undefined;
+        var q: Io.Queue(Item) = .init(&storage);
+        var serving = try io.concurrent(dispatcher, .{ &q, io, done_first });
+        try q.putOne(io, .first);
+        try q.putOne(io, .second);
+        try serving.await(io);
+    }
+
+    fn body(_: void, c: *Case) !void {
+        var done_first = false;
+        const sim = try c.sim(.{});
+        switch (sim.run(root, .{ sim.io(), &done_first })) {
+            .finished => {},
+            .failed => |err| return err,
+            else => return error.Unexpected,
+        }
+        if (done_first) c.reached("the worker's result before the second message");
+    }
+};
+
+test "a task a call makes ready may run before the caller's next step, though that step makes no Io call" {
+    const point = "the worker's result before the second message";
+    const found = try explored(Handoff.body, {}, .{ .preemptions = 3, .reach = &.{point} });
+    try t.expect(found.complete);
+    // Two preemptions are one short.
+    var report: shakedown.CheckReport = undefined;
+    try t.expectError(error.PropertyFailed, explored(Handoff.body, {}, .{ .preemptions = 2, .reach = &.{point}, .diagnostics = &report }));
+    defer report.deinit();
+    try t.expectEqual(error.Unreached, report.err);
+}
