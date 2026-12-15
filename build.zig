@@ -289,9 +289,9 @@ pub fn dev(b: *std.Build, tools: type) void {
             .optimize = optimize,
         },
     });
-    // A project that depends on shakedown by path, with only the packages
-    // shakedown needs: the build a consumer gets.
-    tools.preflight.addConsumerCheck(b, p, .{ .package = "shakedown", .program = p.path("ci/consumer.zig"), .packages = &.{ aegis_dependency, shuttle_dependency } });
+    // A project that depends on shakedown by path, with the packages its
+    // manifest depends on: the build a consumer gets.
+    tools.preflight.addConsumerCheck(b, p, .{ .package = "shakedown", .program = p.path("ci/consumer.zig") });
 }
 
 /// The benchmarks' own modules in the mode a benchmark builds in: an imported
