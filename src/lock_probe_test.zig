@@ -9,7 +9,7 @@ const LockProbe = shakedown.alloc.LockProbe;
 
 test "calls with the flag set are counted, the rest only pass through" {
     var flag: std.atomic.Value(bool) = .init(false);
-    var probe: LockProbe = .init(testing.allocator, .flag(&flag));
+    var probe: LockProbe(@TypeOf(flag)) = .init(testing.allocator, &flag);
     const gpa = probe.allocator();
     const free_block = try gpa.alloc(u8, 16);
     gpa.free(free_block);
@@ -23,7 +23,7 @@ test "calls with the flag set are counted, the rest only pass through" {
     try testing.expectEqual(@as(usize, 4), probe.calls());
     try testing.expectEqual(@as(usize, 1), probe.underLock());
     const first = probe.firstOffender().?;
-    try testing.expectEqual(LockProbe.Call.alloc, first.call);
+    try testing.expect(first.call == .alloc);
     try testing.expectEqual(@as(usize, 24), first.len);
     try testing.expect(first.stack_len > 0);
     try testing.expectError(error.TestUnexpectedResult, probe.expectNone());
@@ -31,25 +31,25 @@ test "calls with the flag set are counted, the rest only pass through" {
 
 test "the first offender is kept, whatever the call" {
     var flag: std.atomic.Value(bool) = .init(true);
-    var probe: LockProbe = .init(testing.allocator, .flag(&flag));
+    var probe: LockProbe(@TypeOf(flag)) = .init(testing.allocator, &flag);
     const gpa = probe.allocator();
     var block = try gpa.alloc(u8, 8);
     block = try gpa.realloc(block, 4096);
     gpa.free(block);
     try testing.expect(probe.underLock() >= 2);
-    try testing.expectEqual(LockProbe.Call.alloc, probe.firstOffender().?.call);
+    try testing.expect(probe.firstOffender().?.call == .alloc);
     try testing.expectEqual(probe.calls(), probe.underLock());
 }
 
 test "a probe that saw no call fails: the code never reached it" {
     var flag: std.atomic.Value(bool) = .init(false);
-    var probe: LockProbe = .init(testing.allocator, .flag(&flag));
+    var probe: LockProbe(@TypeOf(flag)) = .init(testing.allocator, &flag);
     try testing.expectError(error.TestUnexpectedResult, probe.expectNone());
 }
 
 test "an Io.Mutex is held between lock and unlock" {
     var mutex: std.Io.Mutex = .init;
-    var probe: LockProbe = .init(testing.allocator, .mutex(&mutex));
+    var probe: LockProbe(@TypeOf(mutex)) = .init(testing.allocator, &mutex);
     const gpa = probe.allocator();
     gpa.free(try gpa.alloc(u8, 1));
     try testing.expectEqual(@as(usize, 0), probe.underLock());
@@ -63,7 +63,7 @@ test "an Io.Mutex is held between lock and unlock" {
 
 test "a std.atomic.Mutex is held between tryLock and unlock" {
     var mutex: std.atomic.Mutex = .unlocked;
-    var probe: LockProbe = .init(testing.allocator, .spinMutex(&mutex));
+    var probe: LockProbe(@TypeOf(mutex)) = .init(testing.allocator, &mutex);
     const gpa = probe.allocator();
     try testing.expect(mutex.tryLock());
     gpa.free(try gpa.alloc(u8, 1));
@@ -74,7 +74,7 @@ test "a std.atomic.Mutex is held between tryLock and unlock" {
 
 test "an aegis.Guarded is held between acquire and deinit" {
     var guarded: aegis.Guarded(u32) = .init(0);
-    var probe: LockProbe = .init(testing.allocator, .guarded(&guarded));
+    var probe: LockProbe(@TypeOf(guarded)) = .init(testing.allocator, &guarded);
     const gpa = probe.allocator();
     {
         var held = guarded.acquire();
@@ -89,7 +89,7 @@ test "an aegis.Guarded is held between acquire and deinit" {
 
 test "data written through the probe is the child's" {
     var flag: std.atomic.Value(bool) = .init(false);
-    var probe: LockProbe = .init(testing.allocator, .flag(&flag));
+    var probe: LockProbe(@TypeOf(flag)) = .init(testing.allocator, &flag);
     const gpa = probe.allocator();
     var list: std.ArrayList(u32) = .empty;
     defer list.deinit(gpa);
@@ -100,7 +100,7 @@ test "data written through the probe is the child's" {
 
 test "calls from several threads are counted while the main thread holds the flag" {
     var flag: std.atomic.Value(bool) = .init(true);
-    var probe: LockProbe = .init(testing.allocator, .flag(&flag));
+    var probe: LockProbe(@TypeOf(flag)) = .init(testing.allocator, &flag);
     const gpa = probe.allocator();
     const Worker = struct {
         fn run(a: std.mem.Allocator) void {

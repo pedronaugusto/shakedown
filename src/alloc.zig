@@ -15,8 +15,9 @@ pub const NoResize = @import("alloc/NoResize.zig");
 pub const Unwiped = @import("alloc/Unwiped.zig");
 /// Checks every block is erased, every byte zero, by the time it is freed.
 pub const Erased = @import("alloc/Erased.zig");
-/// Counts the calls made while a lock is held.
-pub const LockProbe = @import("alloc/LockProbe.zig");
+/// Counts the calls made while a lock is held: `LockProbe(Lock)` for the
+/// lock's type.
+pub const LockProbe = @import("alloc/lock_probe.zig").LockProbe;
 /// Checks for leaks as `std.testing.allocator` does, without its stack
 /// trace per allocation; `Untraced.run` names a leak by running again traced.
 pub const Untraced = @import("alloc/Untraced.zig");

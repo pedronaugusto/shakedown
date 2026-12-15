@@ -26,7 +26,7 @@ test {
     _ = @import("alloc/NoResize.zig");
     _ = @import("alloc/Unwiped.zig");
     _ = @import("alloc/Erased.zig");
-    _ = @import("alloc/LockProbe.zig");
+    _ = @import("alloc/lock_probe.zig");
     _ = @import("alloc/Untraced.zig");
     _ = @import("corpus.zig");
     _ = @import("Source.zig");

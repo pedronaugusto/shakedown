@@ -187,9 +187,9 @@ safety is on: in Debug and ReleaseSafe the bytes of such a free never reach
 them, whatever the program did. They count such a block as `unseen`, and their
 `expectNone` and `expectErased` skip the test rather than pass it. A free
 through `rawFree`, as code that wipes its secrets itself makes it, is seen in
-every build. `alloc.LockProbe` is given a lock
-(`Held.guarded` for an aegis `Guarded`, `BlockingGuarded` or `Order.Ordered`, `Held.flag` for an atomic flag,
-`Held.mutex` for `std.Io.Mutex`, `Held.spinMutex` for `std.atomic.Mutex`) and counts the allocator
+every build. `alloc.LockProbe(Lock)` is made for its lock's type (an aegis
+`Guarded`, `BlockingGuarded` or `Order.Ordered`, a `std.atomic.Value(bool)` flag,
+`std.Io.Mutex` or `std.atomic.Mutex`), is given the lock, and counts the allocator
 calls made while it is held, keeping the first with its frames. It reads the lock
 and never takes it, and a lock does not say who holds it: it reports a call made
 while anyone held the lock, which is the question for a lock the code takes itself

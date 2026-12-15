@@ -5,7 +5,7 @@ pub const layers: []const gantry.rules.Layer = &.{
     .{ .name = "primitives", .patterns = &.{
         "src/alloc/Counting.zig",
         "src/alloc/Erased.zig",
-        "src/alloc/LockProbe.zig",
+        "src/alloc/lock_probe.zig",
         "src/alloc/NoResize.zig",
         "src/alloc/Quarantine.zig",
         "src/alloc/Unwiped.zig",
