@@ -284,6 +284,46 @@ test "auto: a timed futex wait and a batch wait time out at once, on the clock" 
     try testing.expectEqual(Io.Duration.fromSeconds(3630), start.durationTo(clock.read(.awake)));
 }
 
+test "a thousand timed waits each time out on the advance that reaches their deadline, and none looks before it" {
+    // Notes any wait the base is given a timeout for: a waiter that would look again by itself.
+    const Untimed = struct {
+        timed: std.atomic.Value(u32) = .init(0),
+
+        fn futexWait(userdata: ?*anyopaque, ptr: *const u32, expected: u32, timeout: Io.Timeout) Io.Cancelable!void {
+            const base = Base.of(userdata);
+            if (timeout != .none) _ = base.state.timed.fetchAdd(1, .monotonic);
+            return base.base.vtable.futexWait(base.base.userdata, ptr, expected, timeout);
+        }
+
+        const Base = @import("shakedown.zig").Layer(@This(), .{ .futexWait = futexWait });
+    };
+    var base: Untimed.Base = .init(testing.io, .{});
+    var clock: Clock = .init(base.io(), .{});
+    const count = if (builtin.sanitize_thread) 32 else 1000;
+    var ended: std.atomic.Value(u32) = .init(0);
+    var timeouts: std.atomic.Value(u32) = .init(0);
+    var handles: [count]std.Thread = undefined;
+    for (&handles) |*h| h.* = try std.Thread.spawn(.{ .stack_size = 256 * 1024 }, waitOnce, .{ clock.io(), &ended, &timeouts });
+    try clock.awaitArmed(count, .none);
+    clock.advance(.fromNanoseconds(std.time.ns_per_s - 1));
+    try testing.expectEqual(@as(usize, count), clock.armed());
+    try testing.expectEqual(@as(u32, 0), ended.load(.acquire));
+    clock.advance(.fromNanoseconds(1));
+    try testing.expectEqual(@as(usize, 0), clock.armed());
+    // The clock moves no more: that advance woke every one of them.
+    for (handles) |h| h.join();
+    try testing.expectEqual(@as(u32, count), timeouts.load(.acquire));
+    try testing.expectEqual(@as(u32, 0), base.state.timed.load(.acquire));
+}
+
+fn waitOnce(io: Io, ended: *std.atomic.Value(u32), timeouts: *std.atomic.Value(u32)) void {
+    defer _ = ended.fetchAdd(1, .release);
+    var event: Io.Event = .unset;
+    event.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(1), .clock = .awake } }) catch |err| {
+        if (err == error.Timeout) _ = timeouts.fetchAdd(1, .release);
+    };
+}
+
 /// The most real time the clock stress steps its clock for.
 const stress_budget: Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(20), .clock = .awake } };
 
@@ -308,10 +348,9 @@ test "no timed wait hangs or times out early while the clock moves from another 
     const budget = stress_budget.toTimestamp(testing.io).?;
     for (0..build_options.stress_rounds) |round| {
         clock.advance(.fromMilliseconds(1));
-        if (round % 64 == 0) {
-            std.Thread.yield() catch std.atomic.spinLoopHint();
-            if (budget.compare(.lte, .now(testing.io, .awake))) break;
-        }
+        if (round % 64 == 0) std.Thread.yield() catch std.atomic.spinLoopHint();
+        // Every round: one can take seconds there, waiting its turn among the waiters.
+        if (budget.compare(.lte, .now(testing.io, .awake))) break;
     }
     stop.store(true, .release);
     // Every waiter is now at most a few milliseconds of clock time from its

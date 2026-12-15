@@ -144,10 +144,13 @@ loop that measures its intervals sees each one end late.
 A waiter blocks on the base until its timer fires or its wait is woken, so the
 base must keep real time: `std.testing.io` or a `Threaded` of the test's own.
 A timer lives on the waiter's stack and the clock allocates nothing. A sleep
-waits on its own futex word, which only a firing sets. A timed futex wait
-re-checks its timer every `Options.recheck` of real time, 1 ms by default,
-because the base computes its own deadlines: a timeout reaches its waiter at
-most that late, and a wake from the code under test reaches it at once.
+waits on its own futex word, which only a firing sets, and so does a timed
+futex wait, which the clock's `futexWake` also ends: the advance that reaches a
+deadline wakes its waiter, and nobody polls. Wake a timed wait through the
+clock's `Io` or a layer over it; a wake sent to the base does not reach it. A
+timed batch wait blocks in the base on its files, which the clock cannot end, so
+it alone looks at its timer again every `Options.recheck` of real time, 1 ms by
+default, and its timeout may reach it that late.
 `awaitArmed(n, timeout)` blocks until `n` timers are armed. It is the barrier a
 test takes before `advance` when the waiter runs on another task. Its
 `Io.Timeout` is read on the base, so one deadline can bound several waits.

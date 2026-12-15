@@ -2,7 +2,8 @@
 //!
 //! `now`, `clockResolution` and `sleep` are the clock's, and so are the
 //! timed forms of `futexWait` and `batchAwaitConcurrent` and the timeout of
-//! `netConnectIp`. Every other slot goes to the base unchanged, so a timer,
+//! `netConnectIp`. `futexWake` wakes the clock's timed waiters, then the
+//! base's. Every other slot goes to the base unchanged, so a timer,
 //! a retry loop or a deadline under test runs its real code against a time
 //! the test chooses.
 //!
@@ -18,7 +19,9 @@
 //!
 //! The base must keep real time (`std.testing.io`, or a `Threaded` of the
 //! test's own): a waiter blocks on the base until a timer fires or its
-//! wait is woken. A `Clock` must not move once `io` has been called.
+//! wait is woken. Wake a timed wait through the clock's `Io` or a layer over
+//! it, as std asks of any futex: a wake sent straight to the base does not
+//! reach it. A `Clock` must not move once `io` has been called.
 const std = @import("std");
 const aegis = @import("aegis");
 const wide = @import("wide.zig");
@@ -40,9 +43,11 @@ pub const Options = struct {
     monotonic: Io.Timestamp = nanoseconds.seconds(1),
     resolution: Io.Duration = .fromNanoseconds(1),
     cpu: Cpu = .frozen,
-    /// How often, in real time, a timed futex or batch wait looks again at
-    /// its timer. A timeout that fires reaches its waiter at most this late;
-    /// a wake from the code under test reaches it at once.
+    /// How often, in real time, a timed batch wait looks again at its timer:
+    /// the base blocks in the system's own wait on the batch's files, which
+    /// the clock has no way to end. A timeout that fires reaches it at most
+    /// this late. Sleeps and timed futex waits never look again: the advance
+    /// that reaches their deadline wakes them.
     recheck: Io.Duration = .fromMilliseconds(1),
     /// Who moves time.
     advance: Advance = .manual,
@@ -76,6 +81,7 @@ const L = Layer(State, .{
     .clockResolution = clockResolution,
     .sleep = sleep,
     .futexWait = futexWait,
+    .futexWake = futexWake,
     .batchAwaitConcurrent = batchAwaitConcurrent,
     .netConnectIp = netConnectIp,
 });
@@ -115,16 +121,21 @@ const Timer = struct {
     /// Private: the timer's place among the armed ones.
     node: Timers.Node = undefined,
     clock: Kept,
-    /// Private: armed, then fired. A sleep waits on it.
-    state: aegis.Atomic(Fired) = .init(.armed),
-    /// A timed futex wait's word, woken when the timer fires.
+    /// Private: what has become of the wait. Its waiter blocks on this word
+    /// and nothing else, so no wake can fall between a look and the block.
+    state: aegis.Atomic(Progress) = .init(.armed),
+    /// A timed futex wait's word, which `futexWake` finds it by.
     futex: ?*const u32 = null,
+    /// Private: the wait's place among the parked ones, while it is `.armed`.
+    parked: std.DoublyLinkedList.Node = .{},
+    /// Private: a wake was spent on the wait, whether or not its timer fired since.
+    woken: bool = false,
     /// Private: how many timers the clock had fired before this one.
     rank: u64 = 0,
 };
 
-/// Whether a timer has fired.
-const Fired = enum(u32) { armed, fired };
+/// What has become of a timer's wait: its deadline reached, or first a wake of its futex word.
+const Progress = enum(u32) { armed, fired, woken };
 
 /// The armings a clock has seen, a count that wraps: `awaitArmed` waits for it to move.
 const Armings = aegis.units.Count(Timer, u32);
@@ -138,6 +149,8 @@ const State = struct {
     count: aegis.Atomic(Armed) = .init(.fromRaw(0)),
     /// Bumped on every arming, so `awaitArmed` can wait on it.
     arming: aegis.Atomic(Armings) = .init(.fromRaw(0)),
+    /// The timed futex waits parked or about to be: a wake with none takes no lock.
+    parked: aegis.Atomic(Armed) = .init(.fromRaw(0)),
 };
 
 /// What the clock's lock guards.
@@ -145,6 +158,13 @@ const Timing = struct {
     timers: [3]Timers = .{ .{}, .{}, .{} },
     seq: u64 = 0,
     fired: u64 = 0,
+    /// The parked timed futex waits by their words' addresses, oldest first.
+    parked: [64]std.DoublyLinkedList = @splat(.{}),
+
+    fn bucket(t: *Timing, word: *const u32) *std.DoublyLinkedList {
+        const address: u64 = @intFromPtr(word);
+        return &t.parked[@intCast((address *% 0x9e3779b97f4a7c15) >> 58)];
+    }
 };
 
 pub fn init(base: Io, options: Options) Clock {
@@ -292,17 +312,54 @@ fn futexWait(userdata: ?*anyopaque, ptr: *const u32, expected: u32, timeout: Io.
         .due => return l.base.checkCancel(),
         .at => |at| {
             var timer: Timer = .{ .clock = at.clock, .futex = ptr };
+            // Counted before the word is read. A waker changes the word, then
+            // updates this count: one that still found it at zero came first,
+            // and this read sees its change.
+            _ = l.state.parked.fetchAddWrapping(.fromRaw(1), .acq_rel);
+            defer _ = l.state.parked.fetchSubWrapping(.fromRaw(1), .release);
             if (!arm(l, &timer, at.deadline)) return l.base.checkCancel();
             defer disarm(l, &timer);
-            const slice = recheck(l);
             // A wake that leaves the word at `expected` is taken for a
             // spurious one and waited through; returning would read as a
             // timeout to a caller such as `Event.waitTimeout`.
-            while (timer.state.load(.acquire) == .armed and @atomicLoad(u32, ptr, .acquire) == expected) {
-                try l.base.vtable.futexWait(l.base.userdata, ptr, expected, slice);
+            while (@atomicLoad(u32, ptr, .acquire) == expected) {
+                while (timer.state.load(.acquire) == .armed) timer.state.wait(l.base, .armed) catch |err| {
+                    if (!wasWoken(l, &timer)) return err;
+                    // The wake was spent on this wait: its caller takes it, and
+                    // meets the cancel at its next cancelation point.
+                    l.base.recancel();
+                    return;
+                };
+                if (!repark(l, &timer)) return;
             }
         },
     }
+}
+
+/// Wakes up to `max_waiters`: the clock's timed waiters on `ptr`, the longest parked first,
+/// then the base's.
+fn futexWake(userdata: ?*anyopaque, ptr: *const u32, max_waiters: u32) void {
+    const l = L.of(userdata);
+    var left = max_waiters;
+    // An update, not a load: it and a waiter's own fall in one order (`futexWait`).
+    if (l.state.parked.fetchAddWrapping(.fromRaw(0), .acq_rel).compare(.fromRaw(0)) != .eq) {
+        var held = acquire(l);
+        defer held.deinit(l.base);
+        const bucket = held.value().bucket(ptr);
+        var next = bucket.first;
+        while (next) |node| {
+            if (left == 0) break;
+            next = node.next;
+            const timer: *Timer = @alignCast(@fieldParentPtr("parked", node)); // safe: only timers are parked
+            if (timer.futex != ptr) continue;
+            bucket.remove(node);
+            timer.woken = true;
+            timer.state.store(.woken, .release);
+            timer.state.wake(l.base, 1);
+            left -= 1;
+        }
+    }
+    if (left != 0) l.base.vtable.futexWake(l.base.userdata, ptr, left);
 }
 
 fn batchAwaitConcurrent(userdata: ?*anyopaque, batch: *Io.Batch, timeout: Io.Timeout) Io.Batch.AwaitConcurrentError!void {
@@ -408,6 +465,7 @@ fn arm(l: *L, timer: *Timer, deadline: Reading) bool {
     t.seq += 1;
     var entry = t.timers[kept].getEntryFor(.{ .deadline = deadline, .seq = t.seq });
     entry.set(&timer.node);
+    if (timer.futex) |word| t.bucket(word).append(&timer.parked);
     _ = s.count.fetchAddWrapping(.fromRaw(1), .release);
     _ = s.arming.fetchAddWrapping(.fromRaw(1), .release);
     s.arming.wake(l.base, std.math.maxInt(u32));
@@ -426,10 +484,30 @@ fn arm(l: *L, timer: *Timer, deadline: Reading) bool {
 fn disarm(l: *L, timer: *Timer) void {
     var held = acquire(l);
     defer held.deinit(l.base);
-    if (timer.state.load(.acquire) == .fired) return;
+    const progress = timer.state.load(.acquire);
+    if (progress == .fired) return;
+    if (progress == .armed) if (timer.futex) |word| held.value().bucket(word).remove(&timer.parked);
     var entry = held.value().timers[@backingInt(timer.clock)].getEntryForExisting(&timer.node);
     entry.set(null);
     _ = l.state.count.fetchSubWrapping(.fromRaw(1), .release);
+}
+
+/// Parks a woken wait again, for a wake that may have changed nothing. False if its timer fired.
+fn repark(l: *L, timer: *Timer) bool {
+    var held = acquire(l);
+    defer held.deinit(l.base);
+    if (timer.state.load(.acquire) == .fired) return false;
+    timer.woken = false;
+    timer.state.store(.armed, .release);
+    held.value().bucket(timer.futex.?).append(&timer.parked);
+    return true;
+}
+
+/// Whether a canceled wait had been woken first. Under the lock, where wakes are given out.
+fn wasWoken(l: *L, timer: *const Timer) bool {
+    var held = acquire(l);
+    defer held.deinit(l.base);
+    return timer.woken;
 }
 
 fn move(l: *L, by: [3]Span) void {
@@ -497,12 +575,9 @@ fn fire(l: *L, t: *Timing, pick: Pick) void {
     _ = l.state.count.fetchSubWrapping(.fromRaw(1), .release);
     timer.rank = t.fired;
     t.fired += 1;
+    if (timer.state.load(.acquire) == .armed) if (timer.futex) |word| t.bucket(word).remove(&timer.parked);
     timer.state.store(.fired, .release);
-    if (timer.futex) |word| {
-        l.base.vtable.futexWake(l.base.userdata, word, std.math.maxInt(u32));
-    } else {
-        timer.state.wake(l.base, 1);
-    }
+    timer.state.wake(l.base, 1);
 }
 
 fn readState(l: *const L, which: Io.Clock) Io.Timestamp {
@@ -545,9 +620,9 @@ test "a fired timer is out of the set, and an expired one is never armed" {
     try std.testing.expect(arm(l, &t, start.saturatingAdd(.fromRaw(5))));
     try std.testing.expectEqual(@as(usize, 1), clock.armed());
     clock.advance(.fromNanoseconds(4));
-    try std.testing.expectEqual(Fired.armed, t.state.load(.acquire));
+    try std.testing.expectEqual(Progress.armed, t.state.load(.acquire));
     clock.advance(.fromNanoseconds(1));
-    try std.testing.expectEqual(Fired.fired, t.state.load(.acquire));
+    try std.testing.expectEqual(Progress.fired, t.state.load(.acquire));
     try std.testing.expectEqual(@as(usize, 0), clock.armed());
     disarm(l, &t);
     try std.testing.expectEqual(@as(usize, 0), clock.armed());
@@ -579,9 +654,117 @@ test "timers fire in the order the clocks reach them, ties in arming order" {
     try std.testing.expectEqual(@as(usize, 1), clock.armed());
     const order = [_]usize{ 1, 2, 3, 0, 5 };
     for (order, 0..) |index, rank| {
-        try std.testing.expectEqual(Fired.fired, timers[index].state.load(.acquire));
+        try std.testing.expectEqual(Progress.fired, timers[index].state.load(.acquire));
         try std.testing.expectEqual(@as(u64, rank), timers[index].rank);
     }
     try std.testing.expectEqual(@as(?Io.Duration, .fromNanoseconds(20)), clock.advanceToNext());
     try std.testing.expectEqual(@as(?Io.Duration, null), clock.advanceToNext());
+}
+
+/// A base that does something to the clock in the gap between a wait's look at its timer and its
+/// block, then blocks as asked, and notes any wait given a timeout: a re-check.
+const Gap = struct {
+    clock: *Clock,
+    word: *u32,
+    /// What each wait in turn meets.
+    acts: []const Act = &.{},
+    rechecks: usize = 0,
+    recanceled: usize = 0,
+
+    pub const Act = enum { advance, wake, change_and_wake, cancel, change_wake_and_cancel, change_wake_advance_and_cancel };
+    const Base = Layer(Gap, .{ .futexWait = meet, .recancel = count });
+
+    fn meet(userdata: ?*anyopaque, ptr: *const u32, expected: u32, timeout: Io.Timeout) Io.Cancelable!void {
+        const base = Base.of(userdata);
+        const g = &base.state;
+        if (timeout != .none) g.rechecks += 1;
+        const act = g.acts[0];
+        g.acts = g.acts[1..];
+        switch (act) {
+            .wake, .advance, .cancel => {},
+            else => g.word.* += 1,
+        }
+        const clock_io = g.clock.io();
+        switch (act) {
+            .advance, .cancel => {},
+            else => clock_io.vtable.futexWake(clock_io.userdata, g.word, 1),
+        }
+        switch (act) {
+            .advance, .change_wake_advance_and_cancel => g.clock.advance(.fromSeconds(1)),
+            else => {},
+        }
+        switch (act) {
+            .cancel, .change_wake_and_cancel, .change_wake_advance_and_cancel => return error.Canceled,
+            else => return base.base.vtable.futexWait(base.base.userdata, ptr, expected, timeout),
+        }
+    }
+
+    fn count(userdata: ?*anyopaque) void {
+        Base.of(userdata).state.recanceled += 1;
+    }
+};
+
+test "a timed futex wait misses no wake, advance or cancel that lands before it blocks, and never re-checks" {
+    for ([_]struct { acts: []const Gap.Act, canceled: bool = false, recanceled: usize = 0 }{
+        .{ .acts = &.{.advance} },
+        .{ .acts = &.{.change_and_wake} },
+        // A wake that changed nothing is waited through.
+        .{ .acts = &.{ .wake, .wake, .advance } },
+        .{ .acts = &.{ .wake, .change_and_wake } },
+        .{ .acts = &.{.cancel}, .canceled = true },
+        .{ .acts = &.{ .wake, .cancel }, .canceled = true },
+        // A wake spent on a canceled wait is its caller's, and the cancel is still to come.
+        .{ .acts = &.{.change_wake_and_cancel}, .recanceled = 1 },
+        .{ .acts = &.{.change_wake_advance_and_cancel}, .recanceled = 1 },
+    }) |case| {
+        var word: u32 = 0;
+        var clock: Clock = undefined;
+        var base: Gap.Base = .init(std.testing.io, .{ .clock = &clock, .word = &word, .acts = case.acts });
+        clock = .init(base.io(), .{});
+        const result = clock.io().futexWaitTimeout(u32, &word, 0, .{ .duration = .{ .raw = .fromSeconds(1), .clock = .awake } });
+        try std.testing.expectEqual(case.canceled, if (result) |_| false else |_| true);
+        try std.testing.expectEqual(@as(usize, 0), base.state.acts.len);
+        try std.testing.expectEqual(case.recanceled, base.state.recanceled);
+        try std.testing.expectEqual(@as(usize, 0), base.state.rechecks);
+        try std.testing.expectEqual(@as(usize, 0), clock.armed());
+        try std.testing.expectEqual(Armed.fromRaw(0), clock.layer.state.parked.load(.acquire));
+        var held = acquire(&clock.layer);
+        defer held.deinit(clock.layer.base);
+        for (held.value().parked) |bucket| try std.testing.expectEqual(null, bucket.first);
+    }
+}
+
+test "a wake goes to the timed waits on its word, the longest parked first, and what is left to the base" {
+    const Left = struct {
+        left: u32 = 0,
+        word: *const u32,
+
+        fn keep(userdata: ?*anyopaque, ptr: *const u32, max_waiters: u32) void {
+            const base = Base.of(userdata);
+            if (ptr == base.state.word) base.state.left += max_waiters else base.base.vtable.futexWake(base.base.userdata, ptr, max_waiters);
+        }
+
+        const Base = Layer(@This(), .{ .futexWake = keep });
+    };
+    const words: [2]u32 = @splat(0);
+    var base: Left.Base = .init(std.testing.io, .{ .word = &words[0] });
+    var clock: Clock = .init(base.io(), .{});
+    const l = &clock.layer;
+    const later = l.state.clocks[@backingInt(Kept.awake)].load(.acquire).saturatingAdd(.fromRaw(5));
+    var timers: [4]Timer = undefined;
+    for (&timers, [_]usize{ 0, 1, 0, 0 }) |*timer, word| {
+        timer.* = .{ .clock = .awake, .futex = &words[word] };
+        _ = l.state.parked.fetchAddWrapping(.fromRaw(1), .acq_rel);
+        try std.testing.expect(arm(l, timer, later));
+    }
+    const clock_io = clock.io();
+    clock_io.vtable.futexWake(clock_io.userdata, &words[0], 2);
+    for (timers, [_]Progress{ .woken, .armed, .woken, .armed }) |timer, progress| try std.testing.expectEqual(progress, timer.state.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 0), base.state.left);
+    clock_io.vtable.futexWake(clock_io.userdata, &words[0], 5);
+    try std.testing.expectEqual(Progress.woken, timers[3].state.load(.acquire));
+    try std.testing.expectEqual(Progress.armed, timers[1].state.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 4), base.state.left);
+    for (&timers) |*timer| disarm(l, timer);
+    try std.testing.expectEqual(@as(usize, 0), clock.armed());
 }
