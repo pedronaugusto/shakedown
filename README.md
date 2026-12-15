@@ -16,7 +16,7 @@ secret, or see a call made while a lock is held.
 
 ## Install
 
-Requires Zig 0.17.0. shakedown is a test dependency: production code never imports
+Requires Zig 0.17.1. shakedown is a test dependency: production code never imports
 it. With [bay](https://github.com/pedronaugusto/bay), it is a dev dependency, which a
 project that depends on yours never sees: `bay add --dev
 git+https://github.com/pedronaugusto/shakedown`, then add the `shakedown` module to the
@@ -733,7 +733,7 @@ quarantines nothing; `Quarantine.supported` says which.
 
 ## Built with
 
-- [Zig](https://ziglang.org) 0.17.0 and its standard library; nothing else is
+- [Zig](https://ziglang.org) 0.17.1 and its standard library; nothing else is
   linked into the module but aegis and shuttle.
 - [shuttle](https://github.com/pedronaugusto/shuttle): the fibers a simulation
   runs its tasks on, their stacks and switch. A consumer fetches it with shakedown.

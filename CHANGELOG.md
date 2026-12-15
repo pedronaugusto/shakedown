@@ -12,6 +12,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- Requires Zig 0.17.1 (`minimum_zig_version`), the family's Zig. A simulation's run of a seed that waits on an `Io.Event` with a timeout differs from 0.17.0's: 0.17.1's `Event.waitTimeout` reads the clock for its deadline before it waits, one more call in the trace.
 - Development on preflight fab26f2, and the workflow generated for its ci, release and nightly tiers.
 - `alloc.Erased.overwritten` (and so the unseen counts of `Erased` and `Unwiped`) judges a block by its bytes in every build, where it first asked std's mode through the deprecated `std.debug.runtime_safety`; this module's own mode would be wrong wherever shakedown builds in another mode than the test. A block the program left with every byte 0xaa, in a build where `Allocator.free` does not fill, is now counted unseen, a skip, where it failed as unerased; never a pass.
 

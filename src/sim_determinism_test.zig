@@ -25,7 +25,8 @@ fn traceHash(seed: u64, executor: Sim.Executor) !u64 {
 // A listing resumes by cookie, so one that removes what it listed skips nothing.
 // The files check reads its file back with aegis's whole-file read: a stat, then reads to the end.
 // The files check makes its scratch directory under .zig-cache/tmp.
-const golden: u64 = 0xb31631f719d29910;
+// Zig 0.17.1's Event.waitTimeout reads the clock for its deadline before it waits.
+const golden: u64 = 0xc08b3056886952d7;
 
 test "a thousand seeds of the conformance workload repeat their runs, and the runs are fixed" {
     var digest: u64 = 0;
