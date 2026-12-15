@@ -18,7 +18,8 @@ const std = @import("std");
 const aegis = @import("aegis");
 const Order = std.lang.AtomicOrder;
 
-/// A cell for `T`, an enum of an integer backing (an aegis unit or id).
+/// A cell for `T`, an aegis unit or id: its value is read and made only through
+/// its own `raw` and `fromRaw`.
 pub fn Atomic(comptime T: type) type {
     if (@bitSizeOf(T) <= @bitSizeOf(usize)) return aegis.Atomic(T);
     return Split(T);
@@ -50,7 +51,7 @@ fn Split(comptime T: type) type {
         const Half = enum(u32) { _ };
 
         pub fn init(value: T) Self {
-            const bits: Bits = @bitCast(@backingInt(value));
+            const bits: Bits = @bitCast(value.raw());
             return .{
                 .aegis_sequence = .init(@fromBackingInt(0)),
                 .aegis_high = .init(@fromBackingInt(@truncate(bits >> 32))),
@@ -85,8 +86,8 @@ fn Split(comptime T: type) type {
             _ = order;
             const at = self.begin();
             const before = join(self.aegis_high.load(.monotonic), self.aegis_low.load(.monotonic));
-            const sum: Bits = @as(Bits, @bitCast(@backingInt(before))) +% @as(Bits, @bitCast(@backingInt(delta)));
-            self.put(@fromBackingInt(@bitCast(sum)));
+            const sum: Bits = @as(Bits, @bitCast(before.raw())) +% @as(Bits, @bitCast(delta.raw()));
+            self.put(.fromRaw(@bitCast(sum)));
             self.end(at);
             return before;
         }
@@ -108,14 +109,14 @@ fn Split(comptime T: type) type {
         }
 
         fn put(self: *Self, value: T) void {
-            const bits: Bits = @bitCast(@backingInt(value));
+            const bits: Bits = @bitCast(value.raw());
             self.aegis_high.store(@fromBackingInt(@truncate(bits >> 32)), .release);
             self.aegis_low.store(@fromBackingInt(@truncate(bits)), .release);
         }
 
         fn join(high: Half, low: Half) T {
             const bits = (@as(Bits, @backingInt(high)) << 32) | @backingInt(low);
-            return @fromBackingInt(@bitCast(bits));
+            return .fromRaw(@bitCast(bits));
         }
     };
 }
