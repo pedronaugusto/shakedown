@@ -1,8 +1,9 @@
 //! One seed, one run: the conformance workload's trace hash repeats for
-//! every seed, is the same on fibers and on threads, and is fixed, so a
-//! change to what a simulation decides, or in what order, fails here and is
-//! made on purpose.
+//! every seed, is the same on fibers and on threads, and is fixed for each
+//! Zig release, so a change to what a simulation decides, or in what order,
+//! fails here and is made on purpose.
 const std = @import("std");
+const builtin = @import("builtin");
 const testing = std.testing;
 const shakedown = @import("shakedown.zig");
 const Sim = shakedown.Sim;
@@ -18,15 +19,20 @@ fn traceHash(seed: u64, executor: Sim.Executor) !u64 {
     return sim.trace().hash();
 }
 
-/// The digest of the first thousand seeds' trace hashes, in order. It
-/// changes only when a simulation's decisions or their order change.
+/// The digest of the first thousand seeds' trace hashes, in order, on each Zig
+/// release shakedown is built with. A digest changes when a simulation's
+/// decisions or their order change, and then on every release; a release's std
+/// may make other calls for the same workload, which is a line of its own here,
+/// with what std changed. A release shakedown no longer builds with has none.
 // B4 extends the fixture with files, hard links and mmap, including input digests.
 // B5 adds the node namespace to each record; scheduler choices are unchanged.
 // A listing resumes by cookie, so one that removes what it listed skips nothing.
 // The files check reads its file back with aegis's whole-file read: a stat, then reads to the end.
 // The files check makes its scratch directory under .zig-cache/tmp.
-// Zig 0.17.1's Event.waitTimeout reads the clock for its deadline before it waits.
-const golden: u64 = 0xc08b3056886952d7;
+const goldens = [_]struct { zig: []const u8, digest: u64 }{
+    // Event.waitTimeout reads the clock for its deadline before it waits, where 0.17.0's did not.
+    .{ .zig = "0.17.1", .digest = 0xc08b3056886952d7 },
+};
 
 test "a thousand seeds of the conformance workload repeat their runs, and the runs are fixed" {
     var digest: u64 = 0;
@@ -35,7 +41,16 @@ test "a thousand seeds of the conformance workload repeat their runs, and the ru
         try testing.expectEqual(hash, try traceHash(seed, .auto));
         digest = std.hash.int(digest ^ hash);
     }
-    try testing.expectEqual(golden, digest);
+    // Zig master's std moves from build to build: its runs repeat, and are fixed at no digest.
+    if (builtin.zig_version.pre != null) return;
+    const zig = builtin.zig_version_string;
+    for (goldens) |golden| if (std.mem.eql(u8, golden.zig, zig)) {
+        if (golden.digest == digest) return;
+        std.debug.print("the runs changed on Zig {s}: their digest is 0x{x:0>16}, fixed at 0x{x:0>16}\n", .{ zig, digest, golden.digest });
+        return error.RunsChanged;
+    };
+    std.debug.print("no digest is fixed for Zig {s}, whose runs have 0x{x:0>16}: a release shakedown is built with has a line in `goldens`\n", .{ zig, digest });
+    return error.NoGoldenForThisZig;
 }
 
 test "fibers and threads make the same run of a seed" {
