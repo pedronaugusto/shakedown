@@ -24,6 +24,14 @@ fn traceHash(seed: u64, executor: Sim.Executor) !u64 {
 /// decisions or their order change, and then on every release; a release's std
 /// may make other calls for the same workload, which is a line of its own here,
 /// with what std changed. A release shakedown no longer builds with has none.
+///
+/// At a new Zig release, run this test on the old one first, with the new
+/// release's changes in place (`ZIG=<the old zig> bay dev test
+/// "-Dtest-filter=a thousand seeds"`). Where the old digest still holds, std
+/// alone moved the runs: add the new release's line, the test naming its
+/// digest, with what std changed, then drop the old release's line once
+/// shakedown requires the new one. Where it does not hold, shakedown's own
+/// runs changed, and that is explained before any digest is written.
 // B4 extends the fixture with files, hard links and mmap, including input digests.
 // B5 adds the node namespace to each record; scheduler choices are unchanged.
 // A listing resumes by cookie, so one that removes what it listed skips nothing.
