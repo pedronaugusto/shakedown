@@ -428,7 +428,8 @@ pub const Foreign = struct {
 /// Takes a step for a seam's raw call and asks the plan about it, as
 /// `.foreign` with `path` as its subject. The seam injects the fault
 /// itself (`fail` as its own error, say), makes or skips the call, then
-/// hands the outcome to `endForeign`.
+/// hands the outcome to `endForeign`. A planned `Canceled` comes only
+/// where a cancel lands: never to a task whose protection is blocked.
 pub fn beginForeign(f: *FaultIo, comptime Call: type, call: Call, path: ?[]const u8) Foreign {
     _ = f.counts[@backingInt(IoCall.foreign)].fetchAddWrapping(.fromRaw(1), .monotonic);
     const event: IoEvent = .{
@@ -436,13 +437,20 @@ pub fn beginForeign(f: *FaultIo, comptime Call: type, call: Call, path: ?[]const
         .subject = .{ .path = path },
         .foreign = .{ .domain = @typeName(Call), .call = foreignIndex(Call, call) },
     };
-    var held = f.acquire();
-    defer held.deinit(f.base);
-    const s = held.value();
     const step = f.steps_.take();
-    var fault: ?IoFault = null;
-    if (s.planned.contains(.foreign)) fault = s.plan.decideAt(step, .foreign, path);
+    var fault: ?IoFault = locked: {
+        var held = f.acquire();
+        defer held.deinit(f.base);
+        const s = held.value();
+        if (!s.planned.contains(.foreign)) break :locked null;
+        break :locked s.plan.decideAt(step, .foreign, path);
+    };
     if (fault) |x| x.check(.foreign) catch {
+        fault = null;
+    };
+    // A planned `Canceled` is a cancel: under blocked protection it does not land, and the
+    // call is made, as `cancel` leaves one of `FaultIo`'s own calls.
+    if (fault) |x| if (x == .fail and x.fail == error.Canceled and !f.land()) {
         fault = null;
     };
     return .{ .step = step, .fault = fault, .event = event };
@@ -625,12 +633,24 @@ fn ahead(f: *FaultIo, fault: ?IoFault) Ahead {
             f.tasks.on_crash.?(f.base);
             return .{ .left = null };
         },
-        .fail, .fail_after, .short, .cancel, .spurious_wake, .stall => return .{ .left = x },
+        // A planned `Canceled` is a cancel, which lands only where the task's protection
+        // lets one (`land`): std promises no `Canceled` under blocked protection.
+        .fail => |err| return .{ .left = if (err == error.Canceled) .cancel else x },
+        .fail_after, .short, .cancel, .spurious_wake, .stall => return .{ .left = x },
     };
     return .{ .left = null };
 }
 
 const Ahead = union(enum) { left: ?IoFault, delay: @FieldType(IoFault, "delay") };
+
+/// Whether `fault` plans a cancel: `cancel`, or a `fail` of `Canceled`, which is one.
+fn plansCancel(fault: IoFault) bool {
+    return switch (fault) {
+        .cancel => true,
+        .fail => |err| err == error.Canceled,
+        else => false,
+    };
+}
 
 /// What a fault does before the call: a callback, then what it leads to,
 /// or a delay. Returns what is left to do to the call itself, or null to
@@ -798,7 +818,7 @@ noinline fn slow(f: *FaultIo, comptime name: []const u8, args: anytype) Return(n
         .fail => |err| return f.unmade(name, args, d.step, &event, err),
         .cancel => if (cancelation_point) {
             if (f.land()) return f.unmade(name, args, d.step, &event, error.Canceled);
-            if (d.fault.? == .cancel) event.fault = null;
+            if (plansCancel(d.fault.?)) event.fault = null;
         },
         .stall => if (cancelation_point) return f.unmade(name, args, d.step, &event, f.stall()),
         .spurious_wake => if (comptime call == .futexWait or call == .futexWaitUncancelable) {
@@ -970,12 +990,11 @@ noinline fn operateSlow(f: *FaultIo, comptime tag: Io.Operation.Tag, op: @FieldT
     if (fault) |x| switch (x) {
         .cancel => {
             if (f.land()) return f.operationFailed(d.step, &event, error.Canceled);
-            if (d.fault.? == .cancel) event.fault = null;
+            if (plansCancel(d.fault.?)) event.fault = null;
         },
         .fail => |err| {
             event.outcome = .{ .err = err };
             f.record(d.step, event);
-            if (err == error.Canceled) return error.Canceled;
             return failedOperation(tag, err);
         },
         .stall => return f.operationFailed(d.step, &event, f.stall()),
@@ -1361,7 +1380,7 @@ fn batchAwait(f: *FaultIo, comptime concurrent: bool, b: *Io.Batch, timeout: Io.
     };
     if (lands) {
         if (f.land()) return f.awaitFailed(concurrent, d.step, &event, error.Canceled);
-        if (d.fault != null and d.fault.? == .cancel) event.fault = null;
+        if (d.fault != null and plansCancel(d.fault.?)) event.fault = null;
     }
     if (f.rearmedLands()) return f.awaitFailed(concurrent, d.step, &event, error.Canceled);
     const result = f.awaitBase(concurrent, b, state, timeout);

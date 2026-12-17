@@ -194,7 +194,9 @@ pub const Hook = struct {
 /// What to do to a call.
 pub const IoFault = union(enum) {
     /// Returned instead of making the call. It must be in the call's error
-    /// set: `FaultIo` refuses a plan where it is not.
+    /// set: `FaultIo` refuses a plan where it is not. `error.Canceled` is a
+    /// `cancel`, a seam's raw call's included: under blocked protection it
+    /// does not land, and the call is made.
     fail: anyerror,
     /// The call is made, and when it succeeds its answer is lost: it
     /// returns this error instead, as a write that reached the disk and

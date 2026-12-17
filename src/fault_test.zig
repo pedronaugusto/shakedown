@@ -904,6 +904,40 @@ test "an operation still pending at a second await is not counted again, and one
     }
 }
 
+test "a planned Canceled is a cancel: under blocked protection it does not land, on a seam's raw call or FaultIo's own" {
+    const entries = [_]IoPlan.Entry{
+        .{ .at = .{ .nth = .{ .call = .foreign, .n = 1 } }, .fault = .{ .fail = error.Canceled } },
+        .{ .at = .{ .nth = .{ .call = .foreign, .n = 2 } }, .fault = .{ .fail = error.Canceled } },
+        .{ .at = .{ .nth = .{ .call = .checkCancel, .n = 1 } }, .fault = .{ .fail = error.Canceled } },
+        .{ .at = .{ .nth = .{ .call = .checkCancel, .n = 2 } }, .fault = .{ .fail = error.Canceled } },
+    };
+    const f = try FaultIo.init(testing.allocator, testing.io, .{ .plan = &entries, .trace = .all });
+    defer f.deinit();
+    const io = f.io();
+    // Blocked: the seam's call is made, as an unlink a cleanup blocks its cancels around is,
+    // and the own call too.
+    const was = io.swapCancelProtection(.blocked);
+    const blocked = f.beginForeign(Raw, .barrier, "leftover");
+    try testing.expectEqual(@as(?shakedown.IoFault, null), blocked.fault);
+    f.endForeign(blocked, .{ .ok = 0 });
+    try io.checkCancel();
+    try testing.expectEqual(Io.CancelProtection.blocked, io.swapCancelProtection(was));
+    // Unblocked: each lands.
+    const unblocked = f.beginForeign(Raw, .barrier, "leftover");
+    try testing.expectEqual(@as(anyerror, error.Canceled), unblocked.fault.?.fail);
+    f.endForeign(unblocked, .{ .err = error.Canceled });
+    try testing.expectError(error.Canceled, io.checkCancel());
+    // The trace marks a fault only where one landed.
+    var marked: [4]bool = undefined;
+    var calls: usize = 0;
+    for (f.trace().records()) |r| if (r.event.call == .foreign or r.event.call == .checkCancel) {
+        marked[calls] = r.event.fault != null;
+        calls += 1;
+    };
+    try testing.expectEqual(@as(usize, 4), calls);
+    try testing.expectEqual([4]bool{ false, false, true, true }, marked);
+}
+
 test "a cancel planned under blocked protection does not land, on a thread no task of the base runs on" {
     // std's `Threaded` keeps no protection for the test's own thread, so
     // FaultIo keeps what each task set through it.

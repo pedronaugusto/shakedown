@@ -6,6 +6,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- A planned `error.Canceled` is a cancel wherever it is planned: a seam's raw call (`FaultIo.beginForeign`) and `FaultIo`'s own calls get it only where the task's cancel protection lets a cancel land, as `.cancel` always did. Under blocked protection the call is made: a seam's cleanup that blocks its cancels around an unlink, as airlock's does, was handed `Canceled` there, which std promises it never gets.
+
 ## [0.8.0] - 2026-12-15
 
 ### Breaking
