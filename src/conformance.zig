@@ -337,7 +337,10 @@ const Protected = struct {
         try io.checkCancel();
         p.waited = true;
         _ = io.swapCancelProtection(old);
-        try io.checkCancel();
+        // Lifted, the cancel lands at the next cancel point: this sleep, whether it was asked
+        // for while the protection held, as it usually is, or only after the lift, as a
+        // canceller slower than the lifter asks it. One check here missed the late one.
+        try io.sleep(.fromSeconds(3600), .awake);
     }
 
     fn lift(p: *Protected, io: Io) Io.Cancelable!void {

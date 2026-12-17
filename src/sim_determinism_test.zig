@@ -37,9 +37,11 @@ fn traceHash(seed: u64, executor: Sim.Executor) !u64 {
 // A listing resumes by cookie, so one that removes what it listed skips nothing.
 // The files check reads its file back with aegis's whole-file read: a stat, then reads to the end.
 // The files check makes its scratch directory under .zig-cache/tmp.
+// The cancel-protection check's task waits for its cancel at a sleep once the protection is
+// lifted, where one check missed a cancel asked for after the lift.
 const goldens = [_]struct { zig: []const u8, digest: u64 }{
     // Event.waitTimeout reads the clock for its deadline before it waits, where 0.17.0's did not.
-    .{ .zig = "0.17.1", .digest = 0xc08b3056886952d7 },
+    .{ .zig = "0.17.1", .digest = 0xfc4fe1deff281ee1 },
 };
 
 test "a thousand seeds of the conformance workload repeat their runs, and the runs are fixed" {

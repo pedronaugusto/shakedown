@@ -8,6 +8,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- The conformance check "cancel protection holds a cancel back until lifted" waits for its cancel at a sleep once the protection is lifted: one check there missed a cancel asked for after the lift, as a canceller slower than the 1 ms lifter asked it on a loaded runner, and an `Io` that conforms was reported as not. The simulation's determinism digest moves with the workload (0.17.1: `0xfc4fe1deff281ee1`).
 - A planned `error.Canceled` is a cancel wherever it is planned: a seam's raw call (`FaultIo.beginForeign`) and `FaultIo`'s own calls get it only where the task's cancel protection lets a cancel land, as `.cancel` always did. Under blocked protection the call is made: a seam's cleanup that blocks its cancels around an unlink, as airlock's does, was handed `Canceled` there, which std promises it never gets.
 
 ## [0.8.0] - 2026-12-15
