@@ -55,6 +55,49 @@ test "a failing property shrinks to its minimal case, with notes, and returns Pr
     try testing.expect(std.mem.find(u8, report.text, "tape: ") != null);
 }
 
+/// Keeps a list of std.testing.allocator from one case to the next, as a
+/// test helper that frees it only when the test ends.
+const Carried = struct {
+    list: std.ArrayList(u8) = .empty,
+    cases: u32 = 0,
+
+    fn body(self: *Carried, c: *Case) !void {
+        self.cases += 1;
+        try self.list.append(testing.allocator, gen.int(c.source, u8));
+    }
+};
+
+test "a case that keeps std.testing.allocator's memory for the next fails as a leak, as under the fuzzer, at that case" {
+    var ctx: Carried = .{};
+    var report: shakedown.CheckReport = undefined;
+    try testing.expectError(error.PropertyFailed, shakedown.check(testing.allocator, &ctx, Carried.body, .{ .cases = 20, .seed = 3, .diagnostics = &report, .fuzz = false }));
+    defer report.deinit();
+    try testing.expectEqual(error.Leaked, report.err);
+    // The first case's list was left live: no case ran after it, and it is
+    // reported as it ran, with the tape that replays it.
+    try testing.expectEqual(@as(u32, 1), ctx.cases);
+    try testing.expectEqual(@as(usize, 1), report.tape.len);
+    try testing.expect(std.mem.find(u8, report.text, "left 1 allocation of its std.testing.allocator live") != null);
+    // The list's memory went with the case's allocator: the test leaves it.
+}
+
+/// Frees what it takes from std.testing.allocator before the case ends,
+/// and works through the case's `Io`.
+fn freesItsOwn(_: void, c: *Case) !void {
+    const bytes = try testing.allocator.alloc(u8, @as(usize, gen.int(c.source, u8)) + 1);
+    defer testing.allocator.free(bytes);
+    var future = c.io().async(widen, .{bytes.len});
+    try testing.expectEqual(@as(u64, bytes.len), future.await(c.io()));
+}
+
+fn widen(n: usize) u64 {
+    return n;
+}
+
+test "a case that frees what it takes from std.testing.allocator passes, its own Io joined before the check" {
+    try shakedown.check(testing.allocator, {}, freesItsOwn, .{ .cases = 50, .seed = 4, .fuzz = false });
+}
+
 test "a regression runs first and fails at once, and a fixed one passes" {
     var report: shakedown.CheckReport = undefined;
     try testing.expectError(error.PropertyFailed, shakedown.check(testing.allocator, {}, sumBelow300, .{ .seed = 7, .diagnostics = &report, .fuzz = false }));

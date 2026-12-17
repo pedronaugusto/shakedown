@@ -6,6 +6,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- `check`, in a test outside the fuzzer and given `std.testing.allocator`, gives each case a `std.testing.allocator` and an `Io` (`Case.io`) of its own, as Zig's fuzzer gives each input, and a case that leaves any of that allocator's memory live at its end fails the run as `error.Leaked`, reported with its tape as it ran: not shrunk, and no case runs after it, since what it kept went with its allocator. Memory one case kept for the next and the test freed at its end, such as a test helper's list, passed every local run and failed only the hosted fuzz job, whose check is per input. Each of the run's allocators has its own canary, so memory made before the run and freed inside a case, or the other way, panics as under the fuzzer. `check`'s own bookkeeping allocates from the test's allocator, set aside while the cases run; given another allocator, `check` runs as before.
+
 ### Fixed
 
 - The conformance check "cancel protection holds a cancel back until lifted" waits for its cancel at a sleep once the protection is lifted: one check there missed a cancel asked for after the lift, as a canceller slower than the 1 ms lifter asked it on a loaded runner, and an `Io` that conforms was reported as not. The simulation's determinism digest moves with the workload (0.17.1: `0xfc4fe1deff281ee1`).

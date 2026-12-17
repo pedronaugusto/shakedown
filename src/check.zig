@@ -13,6 +13,15 @@
 //! as a tape the normal run then shrinks. A test that asserts how `check`
 //! ran (its cases, its seed, the error it returned) sets `.fuzz = false`:
 //! under the fuzzer it would run the fuzzer's inputs instead.
+//!
+//! In a test, outside the fuzzer, with `std.testing.allocator` as its
+//! allocator, `check` gives each case a `std.testing.allocator` and an `Io`
+//! of its own, as the fuzzer gives each input, and a case that leaves any of
+//! that allocator's memory live at its end fails the run as `error.Leaked`:
+//! memory one case keeps for the next, which the test's own check at its end
+//! never sees when the test frees it there. Such a case is reported as it
+//! ran, not shrunk, and no case runs after it: what it kept went with its
+//! allocator.
 const builtin = @import("builtin");
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -36,13 +45,15 @@ pub const Case = struct {
     /// Private: the run this case belongs to.
     runner: *Runner,
 
-    /// The `Io` for the case's own work: `std.testing.io`, except under the
-    /// fuzzer, where each input has an `Io` of its own, joined when the input
-    /// ends. Zig's fuzzing runner keeps one `std.testing.io` for all of a
-    /// target's inputs while `std.testing.allocator` is a new one per input,
-    /// and a group's task is freed by the thread that ran it after the
+    /// The `Io` for the case's own work. Under the fuzzer each input has an
+    /// `Io` of its own, joined when the input ends, and so has each case that
+    /// has a `std.testing.allocator` of its own (`check`); otherwise it is
+    /// `std.testing.io`. Zig's fuzzing runner keeps one `std.testing.io` for
+    /// all of a target's inputs while `std.testing.allocator` is a new one per
+    /// input, and a group's task is freed by the thread that ran it after the
     /// group's await has returned: through the shared `Io`, into the next
-    /// input's allocator.
+    /// input's allocator. A case's own `Io` is joined before its allocator is
+    /// checked.
     pub fn io(c: *const Case) std.Io {
         return c.runner.io orelse std.testing.io;
     }
@@ -182,16 +193,23 @@ pub const CheckError = error{ PropertyFailed, OutOfMemory, Unsatisfiable, Invali
 /// whose body returns `error.Unsatisfiable`, as a failed `gen.filter`
 /// does, is discarded. `SHAKEDOWN_TAPE=<tape>` replays exactly that tape
 /// instead, in every property the test binary runs; select one with
-/// `-Dtest-filter`.
+/// `-Dtest-filter`. With `std.testing.allocator` as `given`, each case has
+/// one of its own, its leaks failing the run (`PerCase`).
 pub fn check(
-    gpa: Allocator,
+    given: Allocator,
     ctx: anytype,
     comptime body: fn (@TypeOf(ctx), *Case) anyerror!void,
     options: CheckOptions,
 ) CheckError!void {
-    if (try fuzzed(gpa, ctx, body, options)) return;
+    if (try fuzzed(given, ctx, body, options)) return;
+    var per_case: PerCase = undefined;
+    const own = PerCase.applies(given);
+    const gpa = if (own) per_case.begin() else given;
+    defer if (own) per_case.end();
     var runner: Runner = try .init(gpa, options);
     defer runner.deinit();
+    runner.report_gpa = given;
+    if (own) runner.per_case = &per_case;
     const Body = Bound(@TypeOf(ctx), body);
     var bound: Body = .{ .ctx = ctx };
     runner.body = .{ .ctx = &bound, .run = Body.run };
@@ -453,6 +471,9 @@ pub const Reach = struct {
 /// arena every case reuses, and the notes of the final run.
 pub const Runner = struct {
     gpa: Allocator,
+    /// What a report is the caller's to free with: the allocator given,
+    /// where `gpa` may be the test's allocator set aside (`PerCase`).
+    report_gpa: Allocator,
     options: CheckOptions,
     source: Source,
     arena: std.heap.ArenaAllocator,
@@ -477,9 +498,17 @@ pub const Runner = struct {
     /// Whether the test runner handed `check`'s fuzz function an input of its
     /// own: it does not fuzz.
     probed: bool = false,
-    /// The fuzzer's input's own `Io`, which `Case.io` hands out; null
-    /// otherwise.
+    /// The fuzzer's input's own `Io`, or the case's own (`PerCase`), which
+    /// `Case.io` hands out; null otherwise.
     io: ?std.Io = null,
+    /// Each case's own `std.testing.allocator` and `Io`, when `check` gives
+    /// them.
+    per_case: ?*PerCase = null,
+    /// The case that left memory of its allocator live at its end: the run
+    /// stops there, and no case runs after it.
+    leaked: ?Leaked = null,
+    /// Whether the cases are the shrinker's replays of a failure.
+    shrinking: bool = false,
     /// The final run's error return trace, taken before the error is
     /// handled and its frames are let go.
     trace: [32]usize = undefined,
@@ -491,6 +520,7 @@ pub const Runner = struct {
         const driver: ?points.Points = if (options.points.len == 0) null else try .init(gpa, options.points);
         return .{
             .gpa = gpa,
+            .report_gpa = gpa,
             .options = options,
             .source = source,
             .arena = .init(gpa),
@@ -514,6 +544,7 @@ pub const Runner = struct {
         if (r.targets) |*t| t.deinit();
         if (r.reach) |*reach| reach.deinit();
         if (r.points) |*p| p.deinit();
+        if (r.leaked) |l| r.gpa.free(l.choices);
         r.* = undefined;
     }
 
@@ -527,6 +558,9 @@ pub const Runner = struct {
 
     /// One case from `backend`. Its tape stays in `r.source` until the next.
     pub fn once(r: *Runner, backend: Source.Backend) error{OutOfMemory}!Outcome {
+        // A case left memory live: it went with the case's allocator, and the
+        // body may still hold it, so nothing runs the body again.
+        if (r.leaked != null) return .discard;
         r.out_of_memory = false;
         r.source.restart(backend);
         _ = r.arena.reset(.retain_capacity);
@@ -535,6 +569,7 @@ pub const Runner = struct {
         var c: Case = .{ .source = &r.source, .gpa = r.arena.allocator(), .runner = r };
         if (@errorReturnTrace()) |t| t.index = 0;
         if (r.points) |*p| p.start(&r.source, &r.sims);
+        if (r.per_case) |p| p.open(r);
         // A case that ends the process (a panic) prints this tape on its way out.
         const outer = crash.enter(&r.source);
         const result = r.body.run(r.body.ctx, &c);
@@ -545,13 +580,25 @@ pub const Runner = struct {
             if (passed) if (r.reach) |*reach| {
                 var fired: std.ArrayList([]const u8) = .empty;
                 defer fired.deinit(r.gpa);
-                try p.firedLabels(&fired, r.gpa);
+                // Out of memory, the case still ends: its simulations, and its
+                // own allocator, are let go before `once` fails.
+                p.firedLabels(&fired, r.gpa) catch |err| r.unkept(err);
                 for (fired.items) |label| reach.mark(label);
             };
         }
         if (r.notes != null) if (result) |_| {} else |_| r.keepTrace();
         for (r.sims.items) |s| s.deinit();
         r.sims.clearRetainingCapacity();
+        if (r.per_case) |p| {
+            // The leaks are logged, each with where it was made, unless the
+            // report is the caller's to read.
+            const leaks = p.close(r, r.options.diagnostics == null);
+            if (leaks != 0) {
+                const choices = try r.gpa.dupe(u64, r.source.tape().choices);
+                r.leaked = .{ .count = leaks, .returned = if (result) |_| null else |err| err, .choices = choices, .shrinking = r.shrinking };
+                return .{ .fail = error.Leaked };
+            }
+        }
         if (r.out_of_memory) return error.OutOfMemory;
         if (r.source.overrun()) return .discard;
         result catch |err| return switch (err) {
@@ -606,7 +653,7 @@ pub const Runner = struct {
             r.gpa.free(tape);
             return error.OutOfMemory;
         };
-        diagnostics.* = .{ .err = err, .tape = tape, .shrink_runs = 0, .text = owned, .gpa = r.gpa };
+        diagnostics.* = .{ .err = err, .tape = tape, .shrink_runs = 0, .text = owned, .gpa = r.report_gpa };
         return error.PropertyFailed;
     }
 
@@ -621,6 +668,7 @@ pub const Runner = struct {
 
     /// Shrinks the failing case in `r.source`, then reports it.
     pub fn failed(r: *Runner, err: anyerror, origin: Origin) CheckError {
+        if (r.leaked) |leak| return r.leakReport(leak, origin);
         const first = r.source.tape();
         const choices = r.gpa.dupe(u64, first.choices) catch return error.OutOfMemory;
         defer r.gpa.free(choices);
@@ -629,8 +677,11 @@ pub const Runner = struct {
         const bounds = r.gpa.dupe(u64, first.bounds) catch return error.OutOfMemory;
         defer r.gpa.free(bounds);
         var same: Same = .{ .runner = r, .err = err };
+        r.shrinking = true;
         const result = shrinker.shrink(r.gpa, .{ .choices = choices, .bounds = bounds, .spans = spans }, .{ .ctx = &same, .run = Same.run }, r.options.max_shrink_runs) catch return error.OutOfMemory;
+        r.shrinking = false;
         defer r.gpa.free(result.choices);
+        if (r.leaked) |leak| return r.leakReport(leak, origin);
         return r.report(err, origin, result.choices, result.runs);
     }
 
@@ -641,6 +692,7 @@ pub const Runner = struct {
         r.notes = .empty;
         r.trace_len = 0;
         const outcome = r.once(.{ .replay = choices }) catch return error.OutOfMemory;
+        if (r.leaked) |leak| return r.leakReport(leak, origin);
         var text: std.Io.Writer.Allocating = .init(r.gpa);
         defer text.deinit();
         print(&text.writer, err, origin, choices, shrink_runs, outcome, r.notes.?.items) catch return error.OutOfMemory;
@@ -658,8 +710,116 @@ pub const Runner = struct {
             r.gpa.free(tape);
             return error.OutOfMemory;
         };
-        diagnostics.* = .{ .err = err, .tape = tape, .shrink_runs = shrink_runs, .text = owned, .gpa = r.gpa };
+        diagnostics.* = .{ .err = err, .tape = tape, .shrink_runs = shrink_runs, .text = owned, .gpa = r.report_gpa };
         return error.PropertyFailed;
+    }
+
+    /// A case left memory of its allocator live at its end: reported as it
+    /// ran, not shrunk, into `diagnostics` when the options name one, to
+    /// the log otherwise.
+    fn leakReport(r: *Runner, leak: Leaked, origin: Origin) CheckError {
+        var text: std.Io.Writer.Allocating = .init(r.gpa);
+        defer text.deinit();
+        printLeak(&text.writer, leak, origin, r.options.diagnostics == null) catch return error.OutOfMemory;
+        const diagnostics = r.options.diagnostics orelse {
+            say(text.written());
+            return error.PropertyFailed;
+        };
+        const tape = r.gpa.dupe(u64, leak.choices) catch return error.OutOfMemory;
+        const owned = text.toOwnedSlice() catch {
+            r.gpa.free(tape);
+            return error.OutOfMemory;
+        };
+        diagnostics.* = .{ .err = error.Leaked, .tape = tape, .shrink_runs = 0, .text = owned, .gpa = r.report_gpa };
+        return error.PropertyFailed;
+    }
+};
+
+/// A case that left memory of its own `std.testing.allocator` live at its
+/// end (`PerCase`).
+pub const Leaked = struct {
+    /// The allocations left.
+    count: usize,
+    /// What the case returned, if it failed.
+    returned: ?anyerror,
+    /// Its tape, which replays it.
+    choices: []u64,
+    /// Whether it was the shrinker's replay of another failure.
+    shrinking: bool,
+};
+
+/// In a test, outside the fuzzer: each case's own `std.testing.allocator`
+/// and `Io`, as Zig's fuzzing runner gives each input its own, so a case
+/// that leaves memory for the next fails as a leak here too, where the
+/// test's check at its end sees only what the test left. The test's
+/// allocator is set aside while the cases run, and `check`'s own
+/// bookkeeping allocates from it; between cases `std.testing.allocator` is
+/// one that is never checked. Each allocator of the run has a canary of its
+/// own, so memory one of them made and another frees panics, as it does
+/// under the fuzzer. It applies when `check` is given
+/// `std.testing.allocator` itself: an allocator over it would carry
+/// `check`'s bookkeeping into the case's.
+pub const PerCase = struct {
+    /// The test's allocator, set aside; the test's again when the run ends.
+    held: std.heap.SafeAllocator,
+    /// `std.testing.allocator` between cases.
+    idle: std.heap.SafeAllocator,
+    /// The current case's `Io`, over its allocator.
+    threaded: std.Io.Threaded,
+
+    const case_canary: u32 = 0x5ca5_e000;
+    const idle_canary: u32 = 0x1d1e_0000;
+
+    fn applies(given: Allocator) bool {
+        return if (comptime builtin.is_test) given.ptr == std.testing.allocator.ptr else false;
+    }
+
+    /// Sets the test's allocator aside; returns it for `check`'s own use.
+    fn begin(p: *PerCase) Allocator {
+        p.held = std.testing.allocator_instance;
+        std.testing.allocator_instance = p.fresh(idle_canary);
+        return p.held.allocator();
+    }
+
+    /// The test's allocator is `std.testing.allocator` again.
+    fn end(p: *PerCase) void {
+        std.testing.allocator_instance = p.held;
+        p.* = undefined;
+    }
+
+    /// An allocator made as the test's is, with its own canary.
+    fn fresh(p: *const PerCase, canary: u32) std.heap.SafeAllocator {
+        const h = &p.held;
+        return .init(h.backing, .{
+            .stack_trace_frames = h.stack_trace_size -| 1,
+            .check_write_after_free = h.check_write_after_free,
+            .canary = h.canary ^ canary,
+            .bucket_size_log2 = h.bucket_size_log2,
+            .block_size_log2 = h.block_size_log2,
+        });
+    }
+
+    /// A case begins with an allocator and an `Io` of its own.
+    fn open(p: *PerCase, r: *Runner) void {
+        // `applies` holds only in a test.
+        if (comptime !builtin.is_test) unreachable;
+        p.idle = std.testing.allocator_instance;
+        std.testing.allocator_instance = p.fresh(case_canary);
+        p.threaded = .init(std.testing.allocator, .{
+            .argv0 = std.testing.io_instance.argv0,
+            .environ = std.testing.io_instance.environ.process_environ,
+        });
+        r.io = p.threaded.io();
+    }
+
+    /// The case ended: its `Io` joined, then its allocator checked and let
+    /// go. Returns the allocations it left live, logged when `log` is set.
+    fn close(p: *PerCase, r: *Runner, log: bool) usize {
+        r.io = null;
+        p.threaded.deinit();
+        const leaks = std.testing.allocator_instance.deinitLog(log);
+        std.testing.allocator_instance = p.idle;
+        return leaks;
     }
 };
 
@@ -673,13 +833,7 @@ fn say(text: []const u8) void {
 }
 
 fn print(w: *std.Io.Writer, err: anyerror, origin: Origin, choices: []const u64, shrink_runs: u32, outcome: Outcome, notes: []const u8) std.Io.Writer.Error!void {
-    switch (origin) {
-        .regression => |i| try w.print("shakedown: property failed on regression {d}", .{i}),
-        .case => |c| try w.print("shakedown: property failed after {d} passing cases (seed 0x{x}, case {d})", .{ c.passed, c.seed, c.index }),
-        .replay => try w.writeAll("shakedown: property failed on SHAKEDOWN_TAPE"),
-        .explored => |run| try w.print("shakedown: property failed on run {d} of the search", .{run}),
-        .targeted => |t| try w.print("shakedown: property failed after {d} passing cases, on run {d} of the climb toward the highest \"{s}\"", .{ t.passed, t.run, t.label }),
-    }
+    try printOrigin(w, origin);
     if (shrink_runs > 0) try w.print(", shrunk in {d} runs", .{shrink_runs});
     try w.print(": error.{t}\n", .{err});
     try w.print("  tape: {f}\n  (SHAKEDOWN_TAPE=<tape> replays it; add it to .regressions to keep it)\n", .{Tape{ .choices = choices }});
@@ -687,6 +841,26 @@ fn print(w: *std.Io.Writer, err: anyerror, origin: Origin, choices: []const u64,
     switch (outcome) {
         .fail => |again| if (again != err) try w.print("  the replay failed with error.{t} instead\n", .{again}),
         .pass, .discard => try w.writeAll("  the replay did not fail again: the property depends on something outside its source\n"),
+    }
+}
+
+/// A case that left memory live: where it came from, what it left, and its tape.
+fn printLeak(w: *std.Io.Writer, leak: Leaked, origin: Origin, logged: bool) std.Io.Writer.Error!void {
+    try printOrigin(w, origin);
+    if (leak.shrinking) try w.writeAll(", on a replay while shrinking that failure");
+    try w.writeAll(": error.Leaked\n");
+    try w.print("  the case left {d} allocation{s} of its std.testing.allocator live at its end{s}: memory one case keeps for the next, which the fuzzer, giving each input an allocator of its own, fails as a leak\n", .{ leak.count, if (leak.count == 1) "" else "s", if (logged) ", logged above with where each was made" else "" });
+    if (leak.returned) |err| try w.print("  the case returned error.{t}\n", .{err});
+    try w.print("  tape: {f}\n  (SHAKEDOWN_TAPE=<tape> replays it; it is not shrunk, and no case ran after it: what it kept went with its allocator, and nothing may touch it after)\n", .{Tape{ .choices = leak.choices }});
+}
+
+fn printOrigin(w: *std.Io.Writer, origin: Origin) std.Io.Writer.Error!void {
+    switch (origin) {
+        .regression => |i| try w.print("shakedown: property failed on regression {d}", .{i}),
+        .case => |c| try w.print("shakedown: property failed after {d} passing cases (seed 0x{x}, case {d})", .{ c.passed, c.seed, c.index }),
+        .replay => try w.writeAll("shakedown: property failed on SHAKEDOWN_TAPE"),
+        .explored => |run| try w.print("shakedown: property failed on run {d} of the search", .{run}),
+        .targeted => |t| try w.print("shakedown: property failed after {d} passing cases, on run {d} of the climb toward the highest \"{s}\"", .{ t.passed, t.run, t.label }),
     }
 }
 
