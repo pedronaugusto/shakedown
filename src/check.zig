@@ -15,9 +15,10 @@
 //! under the fuzzer it would run the fuzzer's inputs instead.
 //!
 //! In a test, outside the fuzzer, with `std.testing.allocator` as its
-//! allocator, `check` gives each case a `std.testing.allocator` and an `Io`
-//! of its own, as the fuzzer gives each input, and a case that leaves any of
-//! that allocator's memory live at its end fails the run as `error.Leaked`:
+//! allocator, `check` gives each case a `std.testing.allocator` and a
+//! `std.testing.io` of its own, as preflight's fuzzer gives each input, and
+//! a case that leaves any of that allocator's memory live at its end fails
+//! the run as `error.Leaked`:
 //! memory one case keeps for the next, which the test's own check at its end
 //! never sees when the test frees it there. Such a case is reported as it
 //! ran, not shrunk, and no case runs after it: what it kept went with its
@@ -45,15 +46,15 @@ pub const Case = struct {
     /// Private: the run this case belongs to.
     runner: *Runner,
 
-    /// The `Io` for the case's own work. Under the fuzzer each input has an
-    /// `Io` of its own, joined when the input ends, and so has each case that
-    /// has a `std.testing.allocator` of its own (`check`); otherwise it is
-    /// `std.testing.io`. Zig's fuzzing runner keeps one `std.testing.io` for
+    /// The `Io` for the case's own work: `std.testing.io`, except under
+    /// Zig's own fuzzing runner, where each input has an `Io` of its own,
+    /// joined when the input ends. That runner keeps one `std.testing.io` for
     /// all of a target's inputs while `std.testing.allocator` is a new one per
     /// input, and a group's task is freed by the thread that ran it after the
     /// group's await has returned: through the shared `Io`, into the next
-    /// input's allocator. A case's own `Io` is joined before its allocator is
-    /// checked.
+    /// input's allocator. A case with a `std.testing.allocator` of its own
+    /// (`check`) has a `std.testing.io` of its own too, ended before its
+    /// allocator is checked.
     pub fn io(c: *const Case) std.Io {
         return c.runner.io orelse std.testing.io;
     }
@@ -498,8 +499,8 @@ pub const Runner = struct {
     /// Whether the test runner handed `check`'s fuzz function an input of its
     /// own: it does not fuzz.
     probed: bool = false,
-    /// The fuzzer's input's own `Io`, or the case's own (`PerCase`), which
-    /// `Case.io` hands out; null otherwise.
+    /// The fuzzer's input's own `Io`, which `Case.io` hands out; null
+    /// otherwise.
     io: ?std.Io = null,
     /// Each case's own `std.testing.allocator` and `Io`, when `check` gives
     /// them.
@@ -569,7 +570,7 @@ pub const Runner = struct {
         var c: Case = .{ .source = &r.source, .gpa = r.arena.allocator(), .runner = r };
         if (@errorReturnTrace()) |t| t.index = 0;
         if (r.points) |*p| p.start(&r.source, &r.sims);
-        if (r.per_case) |p| p.open(r);
+        if (r.per_case) |p| p.open();
         // A case that ends the process (a panic) prints this tape on its way out.
         const outer = crash.enter(&r.source);
         const result = r.body.run(r.body.ctx, &c);
@@ -592,7 +593,7 @@ pub const Runner = struct {
         if (r.per_case) |p| {
             // The leaks are logged, each with where it was made, unless the
             // report is the caller's to read.
-            const leaks = p.close(r, r.options.diagnostics == null);
+            const leaks = p.close(r.options.diagnostics == null);
             if (leaks != 0) {
                 const choices = try r.gpa.dupe(u64, r.source.tape().choices);
                 r.leaked = .{ .count = leaks, .returned = if (result) |_| null else |err| err, .choices = choices, .shrinking = r.shrinking };
@@ -749,23 +750,30 @@ pub const Leaked = struct {
 };
 
 /// In a test, outside the fuzzer: each case's own `std.testing.allocator`
-/// and `Io`, as Zig's fuzzing runner gives each input its own, so a case
-/// that leaves memory for the next fails as a leak here too, where the
-/// test's check at its end sees only what the test left. The test's
-/// allocator is set aside while the cases run, and `check`'s own
-/// bookkeeping allocates from it; between cases `std.testing.allocator` is
-/// one that is never checked. Each allocator of the run has a canary of its
-/// own, so memory one of them made and another frees panics, as it does
-/// under the fuzzer. It applies when `check` is given
-/// `std.testing.allocator` itself: an allocator over it would carry
-/// `check`'s bookkeeping into the case's.
+/// and `std.testing.io`, as preflight's fuzzing runner gives each input its
+/// own, so a case that leaves memory for the next fails as a leak here too,
+/// where the test's check at its end sees only what the test left. The Io
+/// is the case's as well because it allocates from `std.testing.allocator`
+/// and outlives what it runs: a task of an `Io.Group` wakes its awaiter and
+/// only then frees itself on its worker, so the test's own Io could still
+/// hold a case's task when the case's leaks are counted. A case's Io is
+/// ended, its threads joined, first. The test's allocator is set aside while
+/// the cases run, and `check`'s own bookkeeping allocates from it; between
+/// cases `std.testing.allocator` is one that is never checked, with an Io
+/// over it. The test's Io ends when `check` begins, so a task the test
+/// started on it must have ended by then, as under the fuzzer, and the test
+/// has a fresh one when `check` returns. Each allocator of the run has a
+/// canary of its own, so memory one of them made and another frees panics.
+/// It applies when `check` is given `std.testing.allocator` itself: an
+/// allocator over it would carry `check`'s bookkeeping into the case's.
 pub const PerCase = struct {
     /// The test's allocator, set aside; the test's again when the run ends.
     held: std.heap.SafeAllocator,
     /// `std.testing.allocator` between cases.
     idle: std.heap.SafeAllocator,
-    /// The current case's `Io`, over its allocator.
-    threaded: std.Io.Threaded,
+    /// What each `std.testing.io` of the run is made with, the test's own.
+    argv0: std.Io.Threaded.Argv0,
+    environ: std.process.Environ,
 
     const case_canary: u32 = 0x5ca5_e000;
     const idle_canary: u32 = 0x1d1e_0000;
@@ -774,17 +782,33 @@ pub const PerCase = struct {
         return if (comptime builtin.is_test) given.ptr == std.testing.allocator.ptr else false;
     }
 
-    /// Sets the test's allocator aside; returns it for `check`'s own use.
+    /// Ends the test's Io and sets its allocator aside; returns the
+    /// allocator for `check`'s own use.
     fn begin(p: *PerCase) Allocator {
+        // `applies` holds only in a test.
+        if (comptime !builtin.is_test) unreachable;
+        p.argv0 = std.testing.io_instance.argv0;
+        p.environ = std.testing.io_instance.environ.process_environ;
+        std.testing.io_instance.deinit();
         p.held = std.testing.allocator_instance;
         std.testing.allocator_instance = p.fresh(idle_canary);
+        p.renew();
         return p.held.allocator();
     }
 
-    /// The test's allocator is `std.testing.allocator` again.
+    /// The test's allocator is `std.testing.allocator` again, with a fresh
+    /// `std.testing.io` over it.
     fn end(p: *PerCase) void {
+        if (comptime !builtin.is_test) unreachable;
+        std.testing.io_instance.deinit();
         std.testing.allocator_instance = p.held;
+        p.renew();
         p.* = undefined;
+    }
+
+    /// A `std.testing.io` over the current `std.testing.allocator`.
+    fn renew(p: *const PerCase) void {
+        std.testing.io_instance = .init(std.testing.allocator, .{ .argv0 = p.argv0, .environ = p.environ });
     }
 
     /// An allocator made as the test's is, with its own canary.
@@ -799,26 +823,25 @@ pub const PerCase = struct {
         });
     }
 
-    /// A case begins with an allocator and an `Io` of its own.
-    fn open(p: *PerCase, r: *Runner) void {
-        // `applies` holds only in a test.
+    /// A case begins with a `std.testing.allocator` and a `std.testing.io`
+    /// of its own.
+    fn open(p: *PerCase) void {
         if (comptime !builtin.is_test) unreachable;
+        std.testing.io_instance.deinit();
         p.idle = std.testing.allocator_instance;
         std.testing.allocator_instance = p.fresh(case_canary);
-        p.threaded = .init(std.testing.allocator, .{
-            .argv0 = std.testing.io_instance.argv0,
-            .environ = std.testing.io_instance.environ.process_environ,
-        });
-        r.io = p.threaded.io();
+        p.renew();
     }
 
-    /// The case ended: its `Io` joined, then its allocator checked and let
-    /// go. Returns the allocations it left live, logged when `log` is set.
-    fn close(p: *PerCase, r: *Runner, log: bool) usize {
-        r.io = null;
-        p.threaded.deinit();
+    /// The case ended: its Io ended, its threads joined, then its allocator
+    /// checked and let go. Returns the allocations it left live, logged when
+    /// `log` is set.
+    fn close(p: *PerCase, log: bool) usize {
+        if (comptime !builtin.is_test) unreachable;
+        std.testing.io_instance.deinit();
         const leaks = std.testing.allocator_instance.deinitLog(log);
         std.testing.allocator_instance = p.idle;
+        p.renew();
         return leaks;
     }
 };

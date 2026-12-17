@@ -98,6 +98,32 @@ test "a case that frees what it takes from std.testing.allocator passes, its own
     try shakedown.check(testing.allocator, {}, freesItsOwn, .{ .cases = 50, .seed = 4, .fuzz = false });
 }
 
+/// A case that runs its work in an `Io.Group` on `std.testing.io`, as a
+/// parallel decoder under test does: each task frees itself on its worker
+/// after the group's await has returned.
+fn groupOnTestingIo(_: void, c: *Case) !void {
+    const tasks = gen.intRange(c.source, usize, 1, 8);
+    var sums: [8]u64 = @splat(0);
+    var group: std.Io.Group = .init;
+    for (sums[0..tasks], 0..) |*sum, i| group.async(testing.io, addUp, .{ sum, i });
+    try group.await(testing.io);
+    for (sums[0..tasks], 0..) |sum, i| try testing.expectEqual(@as(u64, i * (i + 1) / 2), sum);
+}
+
+fn addUp(sum: *u64, n: usize) void {
+    for (0..n + 1) |k| sum.* += k;
+}
+
+test "a case whose group runs on std.testing.io passes: the case's own Io is ended, its tasks freed, before its leaks are counted" {
+    try shakedown.check(testing.allocator, {}, groupOnTestingIo, .{ .cases = 400, .seed = 5, .fuzz = false });
+    // The test has an Io again once the cases are done.
+    var group: std.Io.Group = .init;
+    var sum: u64 = 0;
+    group.async(testing.io, addUp, .{ &sum, 3 });
+    try group.await(testing.io);
+    try testing.expectEqual(@as(u64, 6), sum);
+}
+
 test "a regression runs first and fails at once, and a fixed one passes" {
     var report: shakedown.CheckReport = undefined;
     try testing.expectError(error.PropertyFailed, shakedown.check(testing.allocator, {}, sumBelow300, .{ .seed = 7, .diagnostics = &report, .fuzz = false }));
