@@ -66,7 +66,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Changed
 
 - Requires Zig 0.17.1 (`minimum_zig_version`), the family's Zig. A simulation's run of a seed that waits on an `Io.Event` with a timeout differs from 0.17.0's: 0.17.1's `Event.waitTimeout` reads the clock for its deadline before it waits, one more call in the trace.
-- Development on preflight 8a44524, and the workflow generated for its ci, release and nightly tiers.
+- Development on preflight 67c59be, and the workflow generated for its ci, release and nightly tiers.
 - `alloc.Erased.overwritten` (and so the unseen counts of `Erased` and `Unwiped`) judges a block by its bytes in every build, where it first asked std's mode through the deprecated `std.debug.runtime_safety`; this module's own mode would be wrong wherever shakedown builds in another mode than the test. A block the program left with every byte 0xaa, in a build where `Allocator.free` does not fill, is now counted unseen, a skip, where it failed as unerased; never a pass.
 - Pins aegis 0.5.0 and shuttle 0.6.0.
 - shakedown's own development holds it to the family's policy: `"policy": "family"` in ci/preflight.json, beside the hardened profile ci/workflow.json declares; the hardened and hardened-tsan legs pass. The release tier also runs the unit suite under ThreadSanitizer.
