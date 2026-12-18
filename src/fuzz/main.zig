@@ -21,7 +21,7 @@ const std = @import("std");
 const Io = std.Io;
 const aegis = @import("aegis");
 const findings = @import("fuzz_findings");
-const expect = findings.expect;
+const expect = @import("shakedown").expect;
 
 const Options = struct {
     package: []const u8 = ".",

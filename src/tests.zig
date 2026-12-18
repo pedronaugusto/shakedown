@@ -5,6 +5,9 @@
 /// quarantine in the hardened run, and finds it as `@import("shakedown")`: in
 /// shakedown's own tests, this module, which is shakedown's sources.
 pub const alloc = @import("alloc.zig");
+/// shakedown's assertions, as `@import("shakedown").expect` finds them from a
+/// file the suite shares with another module (the fuzzing runner's).
+pub const expect = @import("expect.zig");
 
 test {
     _ = @import("b6_test.zig");

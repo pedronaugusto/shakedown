@@ -3,9 +3,7 @@
 //! runner write; and whether the session crashed or ran nothing, read from
 //! the cache it ran on, since Zig exits 0 from a bounded session either way.
 const std = @import("std");
-/// shakedown's assertions, for this module's tests and the runner's, whose
-/// module reaches no file of shakedown's but this one.
-pub const expect = @import("expect.zig");
+const expect = @import("shakedown").expect;
 
 pub const Finding = struct {
     /// The test's name as `-Dtest-filter` selects it (the runner's name
