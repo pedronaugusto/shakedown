@@ -3,6 +3,7 @@
 //! free whose bytes `Allocator.free` hid is counted, never passed.
 const builtin = @import("builtin");
 const std = @import("std");
+const expect = @import("expect.zig");
 const testing = std.testing;
 const shakedown = @import("shakedown.zig");
 const Erased = shakedown.alloc.Erased;
@@ -23,8 +24,8 @@ test "blocks erased before a raw free pass, in every build" {
         wipeAndFree(gpa, try gpa.dupe(u8, &key));
     }
     try erased.expectErased();
-    try testing.expectEqual(@as(usize, 0), erased.unerased());
-    try testing.expectEqual(@as(usize, 0), erased.unseen());
+    try expect.equal(@as(usize, 0), erased.unerased());
+    try expect.equal(@as(usize, 0), erased.unseen());
 }
 
 test "a block freed with a byte left is described, and one never written is told apart" {
@@ -33,13 +34,13 @@ test "a block freed with a byte left is described, and one never written is told
     const block = try gpa.dupe(u8, "token!");
     std.crypto.secureZero(u8, block[0..4]);
     gpa.rawFree(block, .of(u8), @returnAddress());
-    try testing.expectEqual(@as(usize, 1), erased.unerased());
+    try expect.equal(@as(usize, 1), erased.unerased());
     const hit = erased.firstHit().?;
-    try testing.expectEqual(@as(usize, 4), hit.offset);
-    try testing.expectEqual(@as(u8, 'n'), hit.byte);
-    try testing.expectEqual(@as(usize, 6), hit.len);
+    try expect.equal(@as(usize, 4), hit.offset);
+    try expect.equal(@as(u8, 'n'), hit.byte);
+    try expect.equal(@as(usize, 6), hit.len);
     try testing.expect(hit.stack_len > 0);
-    try testing.expectError(error.TestUnexpectedResult, erased.expectErased());
+    try expect.failure(error.TestUnexpectedResult, erased.expectErased());
 
     var untouched: Erased = .init(testing.allocator);
     const other = untouched.allocator();
@@ -47,7 +48,7 @@ test "a block freed with a byte left is described, and one never written is told
     // is on; `rawAlloc` hands it over as the allocator made it.
     const never = (other.rawAlloc(8, .of(u8), @returnAddress()) orelse return error.OutOfMemory)[0..8];
     other.rawFree(never, .of(u8), @returnAddress());
-    try testing.expectEqual(Erased.fresh, untouched.firstHit().?.byte);
+    try expect.equal(Erased.fresh, untouched.firstHit().?.byte);
 }
 
 test "a free through Allocator.free is unseen where runtime safety hides it" {
@@ -57,8 +58,8 @@ test "a free through Allocator.free is unseen where runtime safety hides it" {
     std.crypto.secureZero(u8, block);
     gpa.free(block);
     if (builtin.optimize.runtimeSafety()) {
-        try testing.expectEqual(@as(usize, 1), erased.unseen());
-        try testing.expectError(error.SkipZigTest, erased.expectErased());
+        try expect.equal(@as(usize, 1), erased.unseen());
+        try expect.failure(error.SkipZigTest, erased.expectErased());
     } else try erased.expectErased();
 }
 
@@ -69,5 +70,5 @@ test "a block that shrinks is freed whole and checked whole" {
     try testing.expect(!gpa.resize(block, 4));
     try testing.expect(gpa.remap(block, 4) == null);
     gpa.rawFree(block, .of(u8), @returnAddress());
-    try testing.expectEqual(@as(usize, 1), erased.unerased());
+    try expect.equal(@as(usize, 1), erased.unerased());
 }

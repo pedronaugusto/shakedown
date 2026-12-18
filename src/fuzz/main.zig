@@ -21,6 +21,7 @@ const std = @import("std");
 const Io = std.Io;
 const aegis = @import("aegis");
 const findings = @import("fuzz_findings");
+const expect = findings.expect;
 
 const Options = struct {
     package: []const u8 = ".",
@@ -147,12 +148,12 @@ test "each --build-arg reaches the step's build, in order; an unknown flag is a 
     const o = try parse(a, &.{ "shakedown-fuzz", "--step", "wire", "--build-arg", "-Dci-fuzzing=true", "--limit", "1K", "--build-arg", "-Dsuite=full" });
     try std.testing.expectEqualStrings("wire", o.step);
     try std.testing.expectEqualStrings("1K", o.limit);
-    try std.testing.expectEqual(@as(usize, 2), o.build_args.len);
+    try expect.equal(@as(usize, 2), o.build_args.len);
     try std.testing.expectEqualStrings("-Dci-fuzzing=true", o.build_args[0]);
     try std.testing.expectEqualStrings("-Dsuite=full", o.build_args[1]);
-    try std.testing.expectEqual(@as(usize, 0), (try parse(a, &.{"shakedown-fuzz"})).build_args.len);
-    try std.testing.expectError(error.Usage, parse(a, &.{ "shakedown-fuzz", "--fuzz-arg", "x" }));
-    try std.testing.expectError(error.Usage, parse(a, &.{ "shakedown-fuzz", "--build-arg" }));
+    try expect.equal(@as(usize, 0), (try parse(a, &.{"shakedown-fuzz"})).build_args.len);
+    try expect.failure(error.Usage, parse(a, &.{ "shakedown-fuzz", "--fuzz-arg", "x" }));
+    try expect.failure(error.Usage, parse(a, &.{ "shakedown-fuzz", "--build-arg" }));
 }
 
 /// The finding's test replayed on its tape, which `check` shrinks: the

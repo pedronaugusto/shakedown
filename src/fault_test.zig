@@ -2,6 +2,7 @@
 //! the calls it applies to, paths, traces, allocation and seams.
 const builtin = @import("builtin");
 const std = @import("std");
+const expect = @import("expect.zig");
 const Io = std.Io;
 const testing = std.testing;
 const shakedown = @import("shakedown.zig");
@@ -36,14 +37,14 @@ test "with no plan, FaultIo does what its base does and counts every call" {
         defer fio.deinit();
         var through: [64]u8 = undefined;
         try testing.expectEqualStrings(expected, try fileWork(fio.io(), tmp.dir, &through));
-        try testing.expectEqual(@as(u64, 1), fio.count(.dirCreateFile));
-        try testing.expectEqual(@as(u64, 1), fio.count(.fileSync));
-        try testing.expectEqual(@as(u64, 1), fio.count(.dirRename));
-        try testing.expectEqual(@as(u64, 1), fio.count(.dirDeleteFile));
+        try expect.equal(@as(u64, 1), fio.count(.dirCreateFile));
+        try expect.equal(@as(u64, 1), fio.count(.fileSync));
+        try expect.equal(@as(u64, 1), fio.count(.dirRename));
+        try expect.equal(@as(u64, 1), fio.count(.dirDeleteFile));
         try testing.expect(fio.count(.fileClose) >= 2);
         try testing.expect(fio.steps().peek() >= 8);
         const traced_calls: u64 = if (mode == .off) 0 else fio.steps().peek();
-        try testing.expectEqual(traced_calls, fio.trace().len());
+        try expect.equal(traced_calls, fio.trace().len());
     }
 }
 
@@ -54,11 +55,11 @@ fn expectFails(comptime call: shakedown.IoCall, err: anyerror, work: anytype) !v
     const fio = try FaultIo.init(testing.allocator, testing.io, .{ .plan = &plan, .trace = .all });
     defer fio.deinit();
     var out: [64]u8 = undefined;
-    try testing.expectError(err, work(fio.io(), tmp.dir, &out));
-    try testing.expectEqual(@as(usize, 1), fio.fired().len);
+    try expect.failure(err, work(fio.io(), tmp.dir, &out));
+    try expect.equal(@as(usize, 1), fio.fired().len);
     const last = fio.trace().records()[fio.trace().records().len - 1].event;
-    try testing.expectEqual(call, last.call);
-    try testing.expectEqual(shakedown.IoFault.Tag.fail, last.fault.?);
+    try expect.equal(call, last.call);
+    try expect.equal(shakedown.IoFault.Tag.fail, last.fault.?);
 }
 
 test "fail returns the error at the call it names, on slots and operations" {
@@ -77,29 +78,29 @@ test "a planned cancel that cannot be held for memory is counted as not made, ne
     defer fio.deinit();
     // From here every allocation fails: the cancel cannot be held.
     failing.fail_index = failing.alloc_index;
-    try testing.expectEqual(@as(u32, 0), fio.faultsNotMade());
+    try expect.equal(@as(u32, 0), fio.faultsNotMade());
     _ = Io.Dir.cwd().statFile(fio.io(), ".", .{}) catch |err| try testing.expect(err != error.Canceled);
-    try testing.expectEqual(@as(u32, 1), fio.faultsNotMade());
+    try expect.equal(@as(u32, 1), fio.faultsNotMade());
 }
 
 test "a fault outside the call's error set, or one that cannot apply, is refused" {
     const io = testing.io;
     const gpa = testing.allocator;
-    try testing.expectError(error.FaultNotInErrorSet, FaultIo.init(gpa, io, .{ .plan = &.{
+    try expect.failure(error.FaultNotInErrorSet, FaultIo.init(gpa, io, .{ .plan = &.{
         .{ .at = .{ .nth = .{ .call = .fileReadPositional, .n = 1 } }, .fault = .{ .fail = error.NoSpaceLeft } },
     } }));
-    try testing.expectError(error.FaultNotApplicable, FaultIo.init(gpa, io, .{ .plan = &.{
+    try expect.failure(error.FaultNotApplicable, FaultIo.init(gpa, io, .{ .plan = &.{
         .{ .at = .{ .nth = .{ .call = .futexWaitUncancelable, .n = 1 } }, .fault = .cancel },
     } }));
-    try testing.expectError(error.FaultNotApplicable, FaultIo.init(gpa, io, .{ .plan = &.{
+    try expect.failure(error.FaultNotApplicable, FaultIo.init(gpa, io, .{ .plan = &.{
         .{ .at = .{ .nth = .{ .call = .fileSync, .n = 1 } }, .fault = .{ .short = 1 } },
     } }));
-    try testing.expectError(error.FaultNotApplicable, FaultIo.init(gpa, io, .{ .plan = &.{
+    try expect.failure(error.FaultNotApplicable, FaultIo.init(gpa, io, .{ .plan = &.{
         .{ .at = .{ .step = 3 }, .fault = .crash },
     } }));
     const fio = try FaultIo.init(gpa, io, .{});
     defer fio.deinit();
-    try testing.expectError(error.FaultNotInErrorSet, fio.setPlan(&.{
+    try expect.failure(error.FaultNotInErrorSet, fio.setPlan(&.{
         .{ .at = .{ .nth = .{ .call = .now, .n = 1 } }, .fault = .{ .fail = error.InputOutput } },
     }));
 }
@@ -120,19 +121,19 @@ test "short reads and writes move at most n bytes, and short(0) moves none" {
     defer file.close(io);
     var b: [12]u8 = undefined;
     // One buffer: Windows reads only the first of several, short or not.
-    try testing.expectEqual(@as(usize, 5), try file.readPositional(io, &.{&b}, 0));
+    try expect.equal(@as(usize, 5), try file.readPositional(io, &.{&b}, 0));
     try testing.expectEqualStrings("01234", b[0..5]);
-    try testing.expectEqual(@as(usize, 12), try file.readPositional(io, &.{&b}, 4));
-    try testing.expectEqual(@as(usize, 0), try file.writePositional(io, &.{"moves nothing"}, 0));
+    try expect.equal(@as(usize, 12), try file.readPositional(io, &.{&b}, 4));
+    try expect.equal(@as(usize, 0), try file.writePositional(io, &.{"moves nothing"}, 0));
     // Ten bytes cut to seven. One buffer: Windows writes only the first of
     // several; the cutting of headers, buffers and splats is tested in
     // FaultIo.zig.
-    try testing.expectEqual(@as(usize, 7), try file.writePositional(io, &.{"HDabcdxxxx"}, 0));
+    try expect.equal(@as(usize, 7), try file.writePositional(io, &.{"HDabcdxxxx"}, 0));
     var check: [16]u8 = undefined;
     _ = try tmp.dir.readFile(testing.io, "data", &check);
     try testing.expectEqualStrings("HDabcdx789abcdef", &check);
     const records = fio.trace().records();
-    try testing.expectEqual(@as(u64, 5), records[1].event.outcome.ok);
+    try expect.equal(@as(u64, 5), records[1].event.outcome.ok);
 }
 
 fn writeStreaming(io: Io, file: Io.File, bytes: []const u8) !usize {
@@ -151,7 +152,7 @@ test "a faulted positional read is an error, never the end of the file" {
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "data", .data = "0123456789" });
     // A positional read that moves nothing is the end of the file: short(0)
     // there would fake one, so it is refused.
-    try testing.expectError(error.FaultNotApplicable, FaultIo.init(testing.allocator, testing.io, .{ .plan = &.{
+    try expect.failure(error.FaultNotApplicable, FaultIo.init(testing.allocator, testing.io, .{ .plan = &.{
         .{ .at = .{ .nth = .{ .call = .fileReadPositional, .n = 1 } }, .fault = .{ .short = 0 } },
     } }));
     const plan = [_]IoPlan.Entry{
@@ -164,12 +165,12 @@ test "a faulted positional read is an error, never the end of the file" {
     const file = try tmp.dir.openFile(io, "data", .{});
     defer file.close(io);
     var b: [16]u8 = undefined;
-    try testing.expectError(error.InputOutput, file.readPositional(io, &.{&b}, 0));
-    try testing.expectEqual(@as(usize, 1), try file.readPositional(io, &.{&b}, 0));
+    try expect.failure(error.InputOutput, file.readPositional(io, &.{&b}, 0));
+    try expect.equal(@as(usize, 1), try file.readPositional(io, &.{&b}, 0));
     // Unfaulted: the bytes there, then the real end of the file.
-    try testing.expectEqual(@as(usize, 10), try file.readPositional(io, &.{&b}, 0));
+    try expect.equal(@as(usize, 10), try file.readPositional(io, &.{&b}, 0));
     try testing.expectEqualStrings("0123456789", b[0..10]);
-    try testing.expectEqual(@as(usize, 0), try file.readPositional(io, &.{&b}, 10));
+    try expect.equal(@as(usize, 0), try file.readPositional(io, &.{&b}, 10));
 }
 
 test "operations are faulted one by one through operate" {
@@ -189,13 +190,13 @@ test "operations are faulted one by one through operate" {
     defer file.close(io);
     var buffer: [32]u8 = undefined;
     // A streaming read that moves nothing is not the end of the stream.
-    try testing.expectEqual(@as(usize, 0), try readStreaming(io, file, &buffer));
-    try testing.expectEqual(@as(usize, 3), try readStreaming(io, file, &buffer));
+    try expect.equal(@as(usize, 0), try readStreaming(io, file, &buffer));
+    try expect.equal(@as(usize, 3), try readStreaming(io, file, &buffer));
     try testing.expectEqualStrings("str", buffer[0..3]);
-    try testing.expectError(error.InputOutput, readStreaming(io, file, &buffer));
-    try testing.expectError(error.Canceled, readStreaming(io, file, &buffer));
-    try testing.expectEqual(@as(usize, 12), try readStreaming(io, file, &buffer));
-    try testing.expectEqual(@as(u64, 5), fio.count(.file_read_streaming));
+    try expect.failure(error.InputOutput, readStreaming(io, file, &buffer));
+    try expect.failure(error.Canceled, readStreaming(io, file, &buffer));
+    try expect.equal(@as(usize, 12), try readStreaming(io, file, &buffer));
+    try expect.equal(@as(u64, 5), fio.count(.file_read_streaming));
 }
 
 test "over std's Io.failing, which has no cancelation, a plan's faults and cancels land and the rest is the base's" {
@@ -207,11 +208,11 @@ test "over std's Io.failing, which has no cancelation, a plan's faults and cance
     defer fio.deinit();
     const io = fio.io();
     const cwd = Io.Dir.cwd();
-    try testing.expectError(error.AccessDenied, cwd.openFile(io, "any", .{}));
-    try testing.expectError(error.FileNotFound, cwd.openFile(io, "any", .{}));
-    try testing.expectError(error.Canceled, io.sleep(.fromSeconds(60), .awake));
+    try expect.failure(error.AccessDenied, cwd.openFile(io, "any", .{}));
+    try expect.failure(error.FileNotFound, cwd.openFile(io, "any", .{}));
+    try expect.failure(error.Canceled, io.sleep(.fromSeconds(60), .awake));
     try io.sleep(.fromSeconds(60), .awake);
-    try testing.expectEqual(@as(usize, 4), fio.trace().records().len);
+    try expect.equal(@as(usize, 4), fio.trace().records().len);
 }
 
 test "cancel lands at a cancelation point, and a concurrent call can be refused" {
@@ -222,11 +223,11 @@ test "cancel lands at a cancelation point, and a concurrent call can be refused"
     const fio = try FaultIo.init(testing.allocator, testing.io, .{ .plan = &plan });
     defer fio.deinit();
     const io = fio.io();
-    try testing.expectError(error.Canceled, io.sleep(.fromSeconds(60), .awake));
-    try testing.expectError(error.ConcurrencyUnavailable, io.concurrent(Io.sleep, .{ io, .zero, .awake }));
+    try expect.failure(error.Canceled, io.sleep(.fromSeconds(60), .awake));
+    try expect.failure(error.ConcurrencyUnavailable, io.concurrent(Io.sleep, .{ io, .zero, .awake }));
     var task = try io.concurrent(Io.sleep, .{ io, .zero, .awake });
     try task.await(io);
-    try testing.expectEqual(@as(u64, 2), fio.count(.concurrent));
+    try expect.equal(@as(u64, 2), fio.count(.concurrent));
 }
 
 /// A stat whose result is not kept. A task's result aligned past 8 bytes, as
@@ -248,7 +249,7 @@ test "a delay sleeps on the base, which a Clock makes virtual" {
     defer file.close(testing.io);
     var task = try fio.io().concurrent(statFile, .{ fio.io(), file });
     try clock.awaitArmed(1, .{ .duration = .{ .raw = .fromSeconds(60), .clock = .awake } });
-    try testing.expectEqual(@as(?Io.Duration, .fromSeconds(30)), clock.advanceToNext());
+    try expect.equal(@as(?Io.Duration, .fromSeconds(30)), clock.advanceToNext());
     _ = try task.await(fio.io());
 }
 
@@ -277,9 +278,9 @@ test "a callback runs at its point, on the base, then the call is made" {
     (try tmp.dir.createFile(io, "a.lock", .{})).close(io);
     (try tmp.dir.createFile(io, "b.txt", .{})).close(io);
     (try tmp.dir.createFile(io, "c.lock", .{})).close(io);
-    try testing.expectEqual(@as(u32, 2), probe.calls);
+    try expect.equal(@as(u32, 2), probe.calls);
     // The callback's own call went to the base: nothing here counted it.
-    try testing.expectEqual(@as(u64, 0), fio.count(.now));
+    try expect.equal(@as(u64, 0), fio.count(.now));
 }
 
 test "paths follow opened directories, created files and renames" {
@@ -301,10 +302,10 @@ test "paths follow opened directories, created files and renames" {
     try other.sync(io);
     other.close(io);
     const idx = try objects.createFile(io, "pack.idx", .{});
-    try testing.expectError(error.InputOutput, idx.sync(io));
+    try expect.failure(error.InputOutput, idx.sync(io));
     idx.close(io);
     (try repo.createFile(io, "HEAD.lock", .{})).close(io);
-    try testing.expectError(error.AccessDenied, repo.rename("HEAD.lock", repo, "HEAD", io));
+    try expect.failure(error.AccessDenied, repo.rename("HEAD.lock", repo, "HEAD", io));
     var saw_path = false;
     for (fio.trace().records()) |r| {
         if (r.event.call == .fileClose) {
@@ -328,7 +329,7 @@ test "one task's trace hash is the same run after run" {
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     const first = try traced(testing.allocator, tmp.dir);
-    for (0..100) |_| try testing.expectEqual(first, try traced(testing.allocator, tmp.dir));
+    for (0..100) |_| try expect.equal(first, try traced(testing.allocator, tmp.dir));
 }
 
 test "seeded randomness repeats, and differs between seeds" {
@@ -339,7 +340,7 @@ test "seeded randomness repeats, and differs between seeds" {
         fio.io().random(d[0..8]);
         try fio.io().randomSecure(d[8..]);
     }
-    try testing.expectEqualSlices(u8, &draws[0], &draws[1]);
+    try expect.equalSlices(u8, &draws[0], &draws[1]);
     try testing.expect(!std.mem.eql(u8, &draws[0], &draws[2]));
 }
 
@@ -355,7 +356,7 @@ test "a seeded draw of any length is the start of a longer one" {
         defer fio.deinit();
         var short: [64]u8 = undefined;
         fio.io().random(short[0..len]);
-        try testing.expectEqualSlices(u8, long[0..len], short[0..len]);
+        try expect.equalSlices(u8, long[0..len], short[0..len]);
     }
     // Not one byte repeated over the whole draw: every byte was filled.
     var seen: std.bit_set.Static(256) = .empty;
@@ -373,11 +374,11 @@ test "allocations go through the same plan, trace and counts" {
     var list: std.ArrayList(u32) = .empty;
     defer list.deinit(gpa);
     try list.append(gpa, 1);
-    try testing.expectError(error.OutOfMemory, gpa.alloc(u8, 10));
-    try testing.expectEqual(@as(u64, 3), fio.count(.alloc));
+    try expect.failure(error.OutOfMemory, gpa.alloc(u8, 10));
+    try expect.equal(@as(u64, 3), fio.count(.alloc));
     const last = fio.trace().records()[fio.trace().records().len - 1].event;
-    try testing.expectEqual(shakedown.IoCall.alloc, last.call);
-    try testing.expectEqual(@as(anyerror, error.OutOfMemory), last.outcome.err);
+    try expect.equal(shakedown.IoCall.alloc, last.call);
+    try expect.equal(@as(anyerror, error.OutOfMemory), last.outcome.err);
 }
 
 test "a resize or remap is refused without asking the child, so a growth is the same in every run" {
@@ -397,23 +398,23 @@ test "a resize or remap is refused without asking the child, so a growth is the 
     // child is asked neither.
     try testing.expect(!gpa.resize(block, 64));
     try testing.expect(gpa.remap(block, 188) == null);
-    try testing.expectEqual(@as(u64, 0), counting.resizes + counting.remaps);
+    try expect.equal(@as(u64, 0), counting.resizes + counting.remaps);
     // A growth is then an allocation, a copy and a free.
     block = try gpa.realloc(block, 188);
     defer gpa.free(block);
-    try testing.expectEqual(@as(usize, 188), block.len);
-    try testing.expectEqual(@as(u64, 2), counting.allocations);
+    try expect.equal(@as(usize, 188), block.len);
+    try expect.equal(@as(u64, 2), counting.allocations);
     // Each refusal took its step and is in the trace, as a refusal no fault made.
-    try testing.expectEqual(@as(u64, 1), fio.count(.resize));
-    try testing.expectEqual(@as(u64, 2), fio.count(.remap));
+    try expect.equal(@as(u64, 1), fio.count(.resize));
+    try expect.equal(@as(u64, 2), fio.count(.remap));
     var refusals: usize = 0;
     for (fio.trace().records()) |r| {
         if (r.event.call != .resize and r.event.call != .remap) continue;
-        try testing.expectEqual(@as(anyerror, error.OutOfMemory), r.event.outcome.err);
+        try expect.equal(@as(anyerror, error.OutOfMemory), r.event.outcome.err);
         try testing.expect(r.event.fault == null);
         refusals += 1;
     }
-    try testing.expectEqual(@as(usize, 3), refusals);
+    try expect.equal(@as(usize, 3), refusals);
 }
 
 test "allocator is one shim per child, and refuses with OutOfMemory when it cannot make one" {
@@ -427,21 +428,21 @@ test "allocator is one shim per child, and refuses with OutOfMemory when it cann
         const again = try fio.allocator(testing.allocator);
         try testing.expect(again.ptr == first.ptr and again.vtable == first.vtable);
     }
-    try testing.expectEqual(made, counting.allocations);
+    try expect.equal(made, counting.allocations);
     // Another child is another shim.
     var other: shakedown.alloc.Counting = .init(testing.allocator);
     const second = try fio.allocator(other.allocator());
     try testing.expect(second.ptr != first.ptr);
     const bytes = try second.alloc(u8, 4);
     second.free(bytes);
-    try testing.expectEqual(@as(u64, 1), other.allocations);
+    try expect.equal(@as(u64, 1), other.allocations);
 
     // With nothing left to allocate from, the shim is refused, not a panic.
     var failing: std.testing.FailingAllocator = .init(testing.allocator, .{});
     const tight = try FaultIo.init(failing.allocator(), testing.io, .{});
     defer tight.deinit();
     failing.fail_index = failing.alloc_index;
-    try testing.expectError(error.OutOfMemory, tight.allocator(testing.allocator));
+    try expect.failure(error.OutOfMemory, tight.allocator(testing.allocator));
 }
 
 const Raw = enum { barrier, rename_noreplace };
@@ -452,10 +453,10 @@ test "a seam's calls share the step sequence and the plan" {
     defer fio.deinit();
     _ = Io.Timestamp.now(fio.io(), .awake);
     const first = fio.beginForeign(Raw, .barrier, "a/b");
-    try testing.expectEqual(@as(?shakedown.IoFault, null), first.fault);
+    try expect.equal(@as(?shakedown.IoFault, null), first.fault);
     fio.endForeign(first, .{ .ok = 0 });
     const second = fio.beginForeign(Raw, .rename_noreplace, "a/c");
-    try testing.expectEqual(@as(anyerror, error.InputOutput), second.fault.?.fail);
+    try expect.equal(@as(anyerror, error.InputOutput), second.fault.?.fail);
     fio.endForeign(second, .{ .err = error.InputOutput });
     fio.recordForeign(Raw, .barrier, null, .{ .ok = 0 });
 
@@ -463,13 +464,13 @@ test "a seam's calls share the step sequence and the plan" {
     var counters: [1]u32 = undefined;
     const RawPlan = shakedown.Plan(Raw, anyerror);
     var raw_plan: RawPlan = .init(&.{.{ .at = .{ .step = 4 }, .fault = error.NoSpaceLeft }}, .{ .steps = fio.steps(), .counters = &counters });
-    try testing.expectEqual(@as(?anyerror, error.NoSpaceLeft), raw_plan.decide(.barrier, null));
+    try expect.equal(@as(?anyerror, error.NoSpaceLeft), raw_plan.decide(.barrier, null));
 
     const records = fio.trace().records();
-    try testing.expectEqual(@as(usize, 4), records.len);
-    for (records, 0..) |r, step| try testing.expectEqual(@as(u64, step), r.step);
-    try testing.expectEqual(@as(u32, @backingInt(Raw.rename_noreplace)), records[2].event.foreign.?.call);
-    try testing.expectEqual(@as(u64, 3), fio.count(.foreign));
+    try expect.equal(@as(usize, 4), records.len);
+    for (records, 0..) |r, step| try expect.equal(@as(u64, step), r.step);
+    try expect.equal(@as(u32, @backingInt(Raw.rename_noreplace)), records[2].event.foreign.?.call);
+    try expect.equal(@as(u64, 3), fio.count(.foreign));
     var text: Io.Writer.Allocating = .init(testing.allocator);
     defer text.deinit();
     try fio.trace().format(&text.writer);
@@ -488,9 +489,9 @@ test "a layer over FaultIo forwards to it, as airlock's hooked Io does" {
     defer tmp.cleanup();
     const file = try tmp.dir.createFile(io, "x", .{});
     defer file.close(io);
-    try testing.expectError(error.InputOutput, file.sync(io));
-    try testing.expectEqual(@as(u32, 1), hooked.state.syncs);
-    try testing.expectEqual(@as(u64, 1), fio.count(.dirCreateFile));
+    try expect.failure(error.InputOutput, file.sync(io));
+    try expect.equal(@as(u32, 1), hooked.state.syncs);
+    try expect.equal(@as(u64, 1), fio.count(.dirCreateFile));
 }
 
 const Hooked = shakedown.Layer(struct { syncs: u32 = 0 }, .{ .fileSync = hookedSync });
@@ -523,7 +524,7 @@ test "with no plan and no trace, calls allocate nothing" {
     defer tmp.cleanup();
     var out: [64]u8 = undefined;
     for (0..10) |_| _ = try fileWork(fio.io(), tmp.dir, &out);
-    try testing.expectEqual(warm, counting.allocations);
+    try expect.equal(warm, counting.allocations);
     try testing.expect(fio.count(.dirCreateFile) == 10);
 }
 
@@ -539,22 +540,22 @@ test "a lost answer makes the call, then fails it" {
     defer fio.deinit();
     const io = fio.io();
     const file = try tmp.dir.createFile(io, "a", .{ .read = true });
-    try testing.expectError(error.NoSpaceLeft, writeStreaming(io, file, "written"));
-    try testing.expectError(error.InputOutput, file.writePositional(io, &.{" too"}, 7));
+    try expect.failure(error.NoSpaceLeft, writeStreaming(io, file, "written"));
+    try expect.failure(error.InputOutput, file.writePositional(io, &.{" too"}, 7));
     file.close(io);
-    try testing.expectError(error.AccessDenied, tmp.dir.rename("a", tmp.dir, "b", io));
+    try expect.failure(error.AccessDenied, tmp.dir.rename("a", tmp.dir, "b", io));
     // Every one of them happened.
     var buffer: [16]u8 = undefined;
     try testing.expectEqualStrings("written too", try tmp.dir.readFile(testing.io, "b", &buffer));
     var lost: usize = 0;
     for (fio.trace().records()) |r| if (r.event.fault) |tag| {
-        try testing.expectEqual(shakedown.IoFault.Tag.fail_after, tag);
+        try expect.equal(shakedown.IoFault.Tag.fail_after, tag);
         try testing.expect(r.event.outcome == .err);
         lost += 1;
     };
-    try testing.expectEqual(@as(usize, 3), lost);
+    try expect.equal(@as(usize, 3), lost);
     // Nothing is left to release when it is refused: an open, a lock, a task.
-    try testing.expectError(error.FaultNotApplicable, fio.setPlan(&.{
+    try expect.failure(error.FaultNotApplicable, fio.setPlan(&.{
         .{ .at = .{ .nth = .{ .call = .dirOpenFile, .n = 1 } }, .fault = .{ .fail_after = error.AccessDenied } },
     }));
 }
@@ -569,7 +570,7 @@ fn writeProtected(io: Io, file: Io.File) !void {
         else => return err,
     };
     _ = io.swapCancelProtection(was);
-    try testing.expectError(error.Canceled, file.writePositionalAll(io, "lost", 4));
+    try expect.failure(error.Canceled, file.writePositionalAll(io, "lost", 4));
 }
 
 test "a cancel lands only where cancel protection lets one land" {
@@ -593,20 +594,20 @@ test "a cancel lands only where cancel protection lets one land" {
         landed[writes] = r.event.fault != null;
         writes += 1;
     };
-    try testing.expectEqual(@as(usize, 2), writes);
-    try testing.expectEqual([2]bool{ false, true }, landed);
+    try expect.equal(@as(usize, 2), writes);
+    try expect.equal([2]bool{ false, true }, landed);
 }
 
 /// Takes a cancel at a sleep, re-arms it as std's own `Queue` does when it
 /// reports progress first, and meets it again at the next point the
 /// protection lets it land.
 fn recancelAfterFault(io: Io) !void {
-    try testing.expectError(error.Canceled, io.sleep(.fromSeconds(60), .awake));
+    try expect.failure(error.Canceled, io.sleep(.fromSeconds(60), .awake));
     io.recancel();
     const was = io.swapCancelProtection(.blocked);
     try io.checkCancel();
     _ = io.swapCancelProtection(was);
-    try testing.expectError(error.Canceled, io.checkCancel());
+    try expect.failure(error.Canceled, io.checkCancel());
     // Delivered: it does not land twice.
     try io.checkCancel();
 }
@@ -619,7 +620,7 @@ test "recancel re-arms a cancel the plan landed" {
     const io = fio.io();
     var task = try io.concurrent(recancelAfterFault, .{io});
     try task.await(io);
-    try testing.expectEqual(@as(u64, 1), fio.count(.recancel));
+    try expect.equal(@as(u64, 1), fio.count(.recancel));
 }
 
 /// An allocator that, as a Debug allocator on Darwin does through std's
@@ -675,15 +676,15 @@ test "a call's record keeps a cancel pending for the task, though an allocation 
     group.concurrent(testing.io, recordWithCancelPending, .{ testing.io, fio, &kept }) catch return error.SkipZigTest;
     group.cancel(testing.io);
     try testing.expect(kept);
-    try testing.expectEqual(@as(usize, 1), fio.trace().records().len);
+    try expect.equal(@as(usize, 1), fio.trace().records().len);
 }
 
 /// Puts two items in a queue with room for one: the first goes in, then
 /// the wait for room takes a cancel, and the put reports its progress and
 /// re-arms the cancel.
 fn putTwo(io: Io, queue: *Io.Queue(u8)) !void {
-    try testing.expectEqual(@as(usize, 1), try queue.put(io, &.{ 1, 2 }, 2));
-    try testing.expectError(error.Canceled, io.checkCancel());
+    try expect.equal(@as(usize, 1), try queue.put(io, &.{ 1, 2 }, 2));
+    try expect.failure(error.Canceled, io.checkCancel());
 }
 
 test "std's Queue re-arms a cancel the plan landed in its wait" {
@@ -696,7 +697,7 @@ test "std's Queue re-arms a cancel the plan landed in its wait" {
     var queue: Io.Queue(u8) = .init(&room);
     var task = try io.concurrent(putTwo, .{ io, &queue });
     try task.await(io);
-    try testing.expectEqual(@as(u8, 1), try queue.getOne(io));
+    try expect.equal(@as(u8, 1), try queue.getOne(io));
 }
 
 fn waitOnce(io: Io, word: *const std.atomic.Value(u32)) Io.Cancelable!void {
@@ -713,9 +714,9 @@ test "a spurious wake returns a futex wait at once, with no one waking it" {
     const word: std.atomic.Value(u32) = .init(0);
     try waitOnce(io, &word);
     io.futexWaitUncancelable(u32, &word.raw, 0);
-    try testing.expectEqual(@as(u64, 1), fio.count(.futexWait));
-    try testing.expectEqual(shakedown.IoFault.Tag.spurious_wake, fio.trace().records()[0].event.fault.?);
-    try testing.expectError(error.FaultNotApplicable, fio.setPlan(&.{
+    try expect.equal(@as(u64, 1), fio.count(.futexWait));
+    try expect.equal(shakedown.IoFault.Tag.spurious_wake, fio.trace().records()[0].event.fault.?);
+    try expect.failure(error.FaultNotApplicable, fio.setPlan(&.{
         .{ .at = .{ .nth = .{ .call = .sleep, .n = 1 } }, .fault = .spurious_wake },
     }));
 }
@@ -753,8 +754,8 @@ test "a callback runs, then what it leads to happens to the call" {
     const io = fio.io();
     const start = clock.read(.awake);
     try waitUntil(io, start.addDuration(.fromMilliseconds(30)));
-    try testing.expectEqual(@as(u64, 3), fio.count(.futexWait));
-    try testing.expectEqual(Io.Duration.fromMilliseconds(30), start.durationTo(clock.read(.awake)));
+    try expect.equal(@as(u64, 3), fio.count(.futexWait));
+    try expect.equal(Io.Duration.fromMilliseconds(30), start.durationTo(clock.read(.awake)));
 
     // A callback that also fails the call: it sees the moment, then the
     // call is refused.
@@ -763,10 +764,10 @@ test "a callback runs, then what it leads to happens to the call" {
         .at = .{ .nth = .{ .call = .concurrent, .n = 1 } },
         .fault = .{ .call = .{ .hook = &probe.hook, .then = &.{ .fail = error.ConcurrencyUnavailable } } },
     }});
-    try testing.expectError(error.ConcurrencyUnavailable, io.concurrent(Io.sleep, .{ io, .zero, .awake }));
-    try testing.expectEqual(@as(u32, 1), probe.calls);
+    try expect.failure(error.ConcurrencyUnavailable, io.concurrent(Io.sleep, .{ io, .zero, .awake }));
+    try expect.equal(@as(u32, 1), probe.calls);
     // What it leads to is checked with the plan.
-    try testing.expectError(error.FaultNotInErrorSet, fio.setPlan(&.{.{
+    try expect.failure(error.FaultNotInErrorSet, fio.setPlan(&.{.{
         .at = .{ .nth = .{ .call = .concurrent, .n = 1 } },
         .fault = .{ .call = .{ .hook = &probe.hook, .then = &.{ .fail = error.InputOutput } } },
     }}));
@@ -789,8 +790,8 @@ test "a stalled call waits until a cancel ends it" {
     const file = try tmp.dir.openFile(testing.io, "data", .{});
     defer file.close(testing.io);
     var task = try io.concurrent(readStalled, .{ io, file });
-    try testing.expectError(error.Canceled, task.cancel(io));
-    try testing.expectError(error.FaultNotApplicable, fio.setPlan(&.{
+    try expect.failure(error.Canceled, task.cancel(io));
+    try expect.failure(error.FaultNotApplicable, fio.setPlan(&.{
         .{ .at = .{ .nth = .{ .call = .fileClose, .n = 1 } }, .fault = .stall },
     }));
 }
@@ -831,15 +832,15 @@ test "a batch's operations are calls, each counted and decided once" {
     var buffers: [4][4]u8 = undefined;
     var results: [4]anyerror!usize = undefined;
     try readBatch(io, file, &buffers, &results);
-    try testing.expectEqual(@as(u64, 4), fio.count(.file_read_streaming));
-    try testing.expectEqual(@as(usize, 4), try results[0]);
-    try testing.expectError(error.InputOutput, results[1]);
-    try testing.expectEqual(@as(usize, 1), try results[2]);
-    try testing.expectError(error.InputOutput, results[3]);
-    try testing.expectEqual(@as(u64, 1), fio.count(.batchCancel));
+    try expect.equal(@as(u64, 4), fio.count(.file_read_streaming));
+    try expect.equal(@as(usize, 4), try results[0]);
+    try expect.failure(error.InputOutput, results[1]);
+    try expect.equal(@as(usize, 1), try results[2]);
+    try expect.failure(error.InputOutput, results[3]);
+    try expect.equal(@as(u64, 1), fio.count(.batchCancel));
     // Five bytes were read: four, then one; the lost answer read its four.
     var rest: [16]u8 = undefined;
-    try testing.expectEqual(@as(usize, 7), try file.readStreaming(testing.io, &.{&rest}));
+    try expect.equal(@as(usize, 7), try file.readStreaming(testing.io, &.{&rest}));
 }
 
 /// A wait on a read that never answers, with a deadline: what a terminal's
@@ -864,11 +865,11 @@ test "a stalled batched read is kept from the base, and the await times out on t
     // No descriptor: the read never reaches the system.
     const nothing: Io.File = .{ .handle = if (builtin.target.os.tag == .windows) std.os.windows.INVALID_HANDLE_VALUE else -1, .flags = .{ .nonblocking = false } };
     const start = clock.read(.awake);
-    try testing.expectError(error.Timeout, waitSilent(io, nothing, .{ .duration = .{ .raw = .fromMilliseconds(20), .clock = .awake } }));
-    try testing.expectEqual(Io.Duration.fromMilliseconds(20), start.durationTo(clock.read(.awake)));
-    try testing.expectEqual(@as(u64, 1), fio.count(.file_read_streaming));
-    try testing.expectEqual(@as(u64, 1), fio.count(.batchAwaitConcurrent));
-    try testing.expectEqual(@as(u64, 1), fio.count(.batchCancel));
+    try expect.failure(error.Timeout, waitSilent(io, nothing, .{ .duration = .{ .raw = .fromMilliseconds(20), .clock = .awake } }));
+    try expect.equal(Io.Duration.fromMilliseconds(20), start.durationTo(clock.read(.awake)));
+    try expect.equal(@as(u64, 1), fio.count(.file_read_streaming));
+    try expect.equal(@as(u64, 1), fio.count(.batchAwaitConcurrent));
+    try expect.equal(@as(u64, 1), fio.count(.batchCancel));
 }
 
 test "an operation still pending at a second await is not counted again, and one called off is forgotten" {
@@ -897,10 +898,10 @@ test "an operation still pending at a second await is not counted again, and one
         batch.addAt(0, .{ .file_read_streaming = .{ .file = silent, .data = &never_data } });
         batch.addAt(1, .{ .file_read_streaming = .{ .file = file, .data = &ready_data } });
         try batch.awaitConcurrent(io, .none);
-        try testing.expectEqual(@as(u32, 1), batch.next().?.index);
-        try testing.expectError(error.Timeout, batch.awaitConcurrent(io, now));
+        try expect.equal(@as(u32, 1), batch.next().?.index);
+        try expect.failure(error.Timeout, batch.awaitConcurrent(io, now));
         batch.cancel(io);
-        try testing.expectEqual(@as(u64, 2 * (round + 1)), fio.count(.file_read_streaming));
+        try expect.equal(@as(u64, 2 * (round + 1)), fio.count(.file_read_streaming));
     }
 }
 
@@ -918,15 +919,15 @@ test "a planned Canceled is a cancel: under blocked protection it does not land,
     // and the own call too.
     const was = io.swapCancelProtection(.blocked);
     const blocked = f.beginForeign(Raw, .barrier, "leftover");
-    try testing.expectEqual(@as(?shakedown.IoFault, null), blocked.fault);
+    try expect.equal(@as(?shakedown.IoFault, null), blocked.fault);
     f.endForeign(blocked, .{ .ok = 0 });
     try io.checkCancel();
-    try testing.expectEqual(Io.CancelProtection.blocked, io.swapCancelProtection(was));
+    try expect.equal(Io.CancelProtection.blocked, io.swapCancelProtection(was));
     // Unblocked: each lands.
     const unblocked = f.beginForeign(Raw, .barrier, "leftover");
-    try testing.expectEqual(@as(anyerror, error.Canceled), unblocked.fault.?.fail);
+    try expect.equal(@as(anyerror, error.Canceled), unblocked.fault.?.fail);
     f.endForeign(unblocked, .{ .err = error.Canceled });
-    try testing.expectError(error.Canceled, io.checkCancel());
+    try expect.failure(error.Canceled, io.checkCancel());
     // The trace marks a fault only where one landed.
     var marked: [4]bool = undefined;
     var calls: usize = 0;
@@ -934,8 +935,8 @@ test "a planned Canceled is a cancel: under blocked protection it does not land,
         marked[calls] = r.event.fault != null;
         calls += 1;
     };
-    try testing.expectEqual(@as(usize, 4), calls);
-    try testing.expectEqual([4]bool{ false, false, true, true }, marked);
+    try expect.equal(@as(usize, 4), calls);
+    try expect.equal([4]bool{ false, false, true, true }, marked);
 }
 
 test "a cancel planned under blocked protection does not land, on a thread no task of the base runs on" {
@@ -947,7 +948,7 @@ test "a cancel planned under blocked protection does not land, on a thread no ta
     const io = f.io();
     const was = io.swapCancelProtection(.blocked);
     try io.checkCancel();
-    try testing.expectEqual(Io.CancelProtection.blocked, io.swapCancelProtection(was));
+    try expect.equal(Io.CancelProtection.blocked, io.swapCancelProtection(was));
     // The second asks after protection is lifted, and nothing was planned there.
     try io.checkCancel();
 }

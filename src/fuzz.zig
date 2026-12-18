@@ -3,6 +3,9 @@
 //! runner write; and whether the session crashed or ran nothing, read from
 //! the cache it ran on, since Zig exits 0 from a bounded session either way.
 const std = @import("std");
+/// shakedown's assertions, for this module's tests and the runner's, whose
+/// module reaches no file of shakedown's but this one.
+pub const expect = @import("expect.zig");
 
 pub const Finding = struct {
     /// The test's name as `-Dtest-filter` selects it (the runner's name
@@ -56,7 +59,7 @@ test "a fuzzer's failure reads back as its test, its error and its tape" {
     ;
     const found = try parse(std.testing.allocator, output);
     defer std.testing.allocator.free(found);
-    try std.testing.expectEqual(@as(usize, 1), found.len);
+    try expect.equal(@as(usize, 1), found.len);
     try std.testing.expectEqualStrings("check fuzz", found[0].filter);
     try std.testing.expectEqualStrings("Found", found[0].err);
     try std.testing.expectEqualStrings("309", found[0].tape);
@@ -272,10 +275,10 @@ test "a test the session ended reads back as its name, its ending, its saved inp
     const d = crash(drawn).?;
     try std.testing.expectEqualStrings("3:0:ff87", d.tape.?);
     try std.testing.expectEqualStrings("thread 9 panic: reached unreachable code\nsrc/proof.zig:12:5: 0x1 in walk (riverrun-tests)\n    unreachable;\n    ^\n", d.stack.?);
-    try std.testing.expectEqual(@as(?[]const u8, null), c.tape);
+    try expect.equal(@as(?[]const u8, null), c.tape);
 
-    try std.testing.expectEqual(@as(?Crash, null), crash("error: step run test failed\nthread x panic: no\n"));
-    try std.testing.expectEqual(@as(?[]const u8, null), panicMessage("thread  panic: no id\nthreads panic: none\n"));
+    try expect.equal(@as(?Crash, null), crash("error: step run test failed\nthread x panic: no\n"));
+    try expect.equal(@as(?[]const u8, null), panicMessage("thread  panic: no id\nthreads panic: none\n"));
 }
 
 test "a case the leak check ended reads back as a leak, with each allocation's stack" {
@@ -312,7 +315,7 @@ test "a case the leak check ended reads back as a leak, with each allocation's s
     const both = crash("thread 3 panic: overflow\nerror(gpa): memory address 0x1 leaked:\nerror: test 'm.test.t' terminated with signal ABRT\n").?;
     try std.testing.expect(!both.leaked);
     try std.testing.expectEqualStrings("overflow", both.message.?);
-    try std.testing.expectEqual(@as(?[]const u8, null), leakMessage("error(gpa): something else\n"));
+    try expect.equal(@as(?[]const u8, null), leakMessage("error(gpa): something else\n"));
 }
 
 test "a saved input reads as the tape that replays it" {
@@ -386,17 +389,17 @@ pub fn judge(before: Cache, after: Cache) Session {
 test "a crash saved during the session is one, a crash from before is not" {
     const old: std.Io.Timestamp = .{ .nanoseconds = 1 };
     const new: std.Io.Timestamp = .{ .nanoseconds = 2 };
-    try std.testing.expectEqual(Session.crashed, judge(.{}, .{ .runs = 10, .crash = new }));
-    try std.testing.expectEqual(Session.crashed, judge(.{ .crash = old }, .{ .runs = 10, .crash = new }));
-    try std.testing.expectEqual(Session.ran, judge(.{ .runs = 4, .crash = old }, .{ .runs = 10, .crash = old }));
-    try std.testing.expectEqual(Session.idle, judge(.{ .runs = 10 }, .{ .runs = 10 }));
+    try expect.equal(Session.crashed, judge(.{}, .{ .runs = 10, .crash = new }));
+    try expect.equal(Session.crashed, judge(.{ .crash = old }, .{ .runs = 10, .crash = new }));
+    try expect.equal(Session.ran, judge(.{ .runs = 4, .crash = old }, .{ .runs = 10, .crash = old }));
+    try expect.equal(Session.idle, judge(.{ .runs = 10 }, .{ .runs = 10 }));
 }
 
 test "a cache reads as its coverage files' runs and its saved crash" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try std.testing.expectEqual(Cache{}, try Cache.read(io, tmp.dir));
+    try expect.equal(Cache{}, try Cache.read(io, tmp.dir));
     try tmp.dir.createDirPath(io, "v");
     for ([_]usize{ 7, 35 }, [_][]const u8{ "v/1a", "v/2b" }) |runs, name| {
         const header: std.Build.abi.fuzz.SeenPcsHeader = .{ .n_runs = runs, .unique_runs = 1, .pcs_len = 1 };
@@ -406,11 +409,11 @@ test "a cache reads as its coverage files' runs and its saved crash" {
     try tmp.dir.createDirPath(io, "f");
     try tmp.dir.writeFile(io, .{ .sub_path = "f/crash", .data = "input" });
     const found = try Cache.read(io, tmp.dir);
-    try std.testing.expectEqual(@as(u64, 42), found.runs);
+    try expect.equal(@as(u64, 42), found.runs);
     try std.testing.expect(found.crash != null);
-    try std.testing.expectEqual(@as(u32, 0), found.uninstrumented);
+    try expect.equal(@as(u32, 0), found.uninstrumented);
     // A binary built without the fuzzer's instrumentation (gantry's run 43684532407).
     const blind: std.Build.abi.fuzz.SeenPcsHeader = .{ .n_runs = 0, .unique_runs = 0, .pcs_len = 0 };
     try tmp.dir.writeFile(io, .{ .sub_path = "v/3c", .data = std.mem.asBytes(&blind) });
-    try std.testing.expectEqual(@as(u32, 1), (try Cache.read(io, tmp.dir)).uninstrumented);
+    try expect.equal(@as(u32, 1), (try Cache.read(io, tmp.dir)).uninstrumented);
 }

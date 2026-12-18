@@ -2,6 +2,7 @@
 //! from each clock's zero, which past ±292 years saturate. std's spans and
 //! timestamps come in here, by aegis's checked conversions, and go back out.
 const std = @import("std");
+const expect = @import("expect.zig");
 const aegis = @import("aegis");
 const Io = std.Io;
 
@@ -45,12 +46,12 @@ pub fn reading(comptime ClockTag: anytype, t: Io.Timestamp) Reading(ClockTag) {
 
 test "spans and readings past an i64 saturate, and those within come back as they went" {
     const T = enum { clock };
-    try std.testing.expectEqual(@as(i64, -5), span(.fromNanoseconds(-5)).raw());
-    try std.testing.expectEqual(@as(i64, std.math.maxInt(i64)), span(.max).raw());
-    try std.testing.expectEqual(@as(i64, std.math.minInt(i64)), span(.fromNanoseconds(std.math.minInt(i96))).raw());
+    try expect.equal(@as(i64, -5), span(.fromNanoseconds(-5)).raw());
+    try expect.equal(@as(i64, std.math.maxInt(i64)), span(.max).raw());
+    try expect.equal(@as(i64, std.math.minInt(i64)), span(.fromNanoseconds(std.math.minInt(i96))).raw());
     const t: Io.Timestamp = .fromNanoseconds(1_767_225_600_000_000_000);
     try std.testing.expect(reading(T.clock, t).toTimestamp().compare(.eq, t));
-    try std.testing.expectEqual(@as(i64, std.math.maxInt(i64)), reading(T.clock, .fromNanoseconds(std.math.maxInt(i96))).raw());
+    try expect.equal(@as(i64, std.math.maxInt(i64)), reading(T.clock, .fromNanoseconds(std.math.maxInt(i96))).raw());
 }
 
 test "a start in seconds and a kept reading go out as the timestamps they name" {

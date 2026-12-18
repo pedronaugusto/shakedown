@@ -4,6 +4,7 @@
 //! dead process's memory. A program killed mid-way then leaks nothing into
 //! the test's own allocator.
 const std = @import("std");
+const expect = @import("../../expect.zig");
 const Allocator = std.mem.Allocator;
 const Heap = @This();
 
@@ -81,7 +82,7 @@ test "what a process leaves behind is given back when it ends" {
     gpa.free(freed);
     const grown = try gpa.realloc(kept, 5000);
     _ = try gpa.create(u64);
-    try std.testing.expectEqual(@as(usize, 2), h.count());
+    try expect.equal(@as(usize, 2), h.count());
     _ = grown;
     h.deinit();
 }

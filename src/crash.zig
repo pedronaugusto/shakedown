@@ -9,6 +9,7 @@
 //! `shakedown-fuzz` reads the line; by hand, the tape replays the crash under
 //! `-Dtest-filter`. POSIX hosts in test builds; elsewhere nothing is installed.
 const std = @import("std");
+const expect = @import("expect.zig");
 const builtin = @import("builtin");
 const aegis = @import("aegis");
 const Source = @import("Source.zig");
@@ -122,11 +123,11 @@ test "a case's source is the running one until it leaves, and a nested case rest
     var inner: Source = try .init(std.testing.allocator, .{ .prng = 2 });
     defer inner.deinit();
     const before = enter(&outer);
-    try std.testing.expectEqual(@as(?*const Source, &outer), running.load(.acquire));
+    try expect.equal(@as(?*const Source, &outer), running.load(.acquire));
     const interrupted = enter(&inner);
-    try std.testing.expectEqual(@as(?*const Source, &outer), interrupted);
+    try expect.equal(@as(?*const Source, &outer), interrupted);
     leave(interrupted);
-    try std.testing.expectEqual(@as(?*const Source, &outer), running.load(.acquire));
+    try expect.equal(@as(?*const Source, &outer), running.load(.acquire));
     leave(before);
-    try std.testing.expectEqual(before, running.load(.acquire));
+    try expect.equal(before, running.load(.acquire));
 }

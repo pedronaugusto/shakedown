@@ -3,6 +3,7 @@
 //! Zig release, so a change to what a simulation decides, or in what order,
 //! fails here and is made on purpose.
 const std = @import("std");
+const expect = @import("expect.zig");
 const builtin = @import("builtin");
 const testing = std.testing;
 const shakedown = @import("shakedown.zig");
@@ -15,7 +16,7 @@ fn workload(io: std.Io) !void {
 fn traceHash(seed: u64, executor: Sim.Executor) !u64 {
     const sim = try Sim.init(testing.allocator, .{ .seed = seed, .executor = executor, .yield_per_million = 50_000 });
     defer sim.deinit();
-    try testing.expectEqual(Sim.Outcome.finished, sim.run(workload, .{sim.io()}));
+    try expect.equal(Sim.Outcome.finished, sim.run(workload, .{sim.io()}));
     return sim.trace().hash();
 }
 
@@ -48,7 +49,7 @@ test "a thousand seeds of the conformance workload repeat their runs, and the ru
     var digest: u64 = 0;
     for (0..1000) |seed| {
         const hash = try traceHash(seed, .auto);
-        try testing.expectEqual(hash, try traceHash(seed, .auto));
+        try expect.equal(hash, try traceHash(seed, .auto));
         digest = std.hash.int(digest ^ hash);
     }
     // Zig master's std moves from build to build: its runs repeat, and are fixed at no digest.
@@ -64,5 +65,5 @@ test "a thousand seeds of the conformance workload repeat their runs, and the ru
 }
 
 test "fibers and threads make the same run of a seed" {
-    for (0..20) |seed| try testing.expectEqual(try traceHash(seed, .auto), try traceHash(seed, .threads));
+    for (0..20) |seed| try expect.equal(try traceHash(seed, .auto), try traceHash(seed, .threads));
 }

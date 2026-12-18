@@ -3,6 +3,7 @@
 //! minimal counterexample, from each of nine seeds. These are the quality
 //! gate for shrinking: a change that makes any result larger fails here.
 const std = @import("std");
+const expect = @import("expect.zig");
 const Allocator = std.mem.Allocator;
 const testing = std.testing;
 const shakedown = @import("shakedown.zig");
@@ -18,7 +19,7 @@ fn minimal(comptime T: type, comptime body: fn (void, *Case) anyerror!void, comp
     var out: [seeds.len]T = undefined;
     for (&out, seeds) |*o, seed| {
         var report: shakedown.CheckReport = undefined;
-        try testing.expectError(error.PropertyFailed, shakedown.check(testing.allocator, {}, body, .{ .seed = seed, .cases = 2000, .diagnostics = &report, .fuzz = false }));
+        try expect.failure(error.PropertyFailed, shakedown.check(testing.allocator, {}, body, .{ .seed = seed, .cases = 2000, .diagnostics = &report, .fuzz = false }));
         defer report.deinit();
         var s: Source = try .init(arena, .{ .replay = report.tape });
         o.* = try decode(arena, &s);
@@ -50,7 +51,7 @@ fn reverse(_: void, c: *Case) !void {
 test "reverse shrinks to [0, 1]" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    for (try minimal([]i32, reverse, ints, arena.allocator())) |got| try testing.expectEqualSlices(i32, &.{ 0, 1 }, got);
+    for (try minimal([]i32, reverse, ints, arena.allocator())) |got| try expect.equalSlices(i32, &.{ 0, 1 }, got);
 }
 
 // bound5: five lists of 16-bit integers each summing below 256 sum below
@@ -96,7 +97,7 @@ test "bound5 shrinks to two one-element lists" {
             try testing.expect(list.len <= 1);
             nonempty += list.len;
         }
-        try testing.expectEqual(@as(usize, 2), nonempty);
+        try expect.equal(@as(usize, 2), nonempty);
     }
 }
 
@@ -133,8 +134,8 @@ test "large union list shrinks to one list of 0, 1, -1, 2, -2" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     for (try minimal([][]i32, largeUnion, intLists, arena.allocator())) |got| {
-        try testing.expectEqual(@as(usize, 1), got.len);
-        try testing.expectEqualSlices(i32, &.{ 0, 1, -1, 2, -2 }, got[0]);
+        try expect.equal(@as(usize, 1), got.len);
+        try expect.equalSlices(i32, &.{ 0, 1, -1, 2, -2 }, got[0]);
     }
 }
 
@@ -225,7 +226,7 @@ fn maxBelow900(_: void, c: *Case) !void {
 test "length list shrinks to [900]" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    for (try minimal([]u16, maxBelow900, lengthList, arena.allocator())) |got| try testing.expectEqualSlices(u16, &.{900}, got);
+    for (try minimal([]u16, maxBelow900, lengthList, arena.allocator())) |got| try expect.equalSlices(u16, &.{900}, got);
 }
 
 // difference: three properties of a pair of positive integers.
@@ -255,9 +256,9 @@ fn difference3(_: void, c: *Case) !void {
 test "the differences shrink to (10, 10), (10, 6) and (10, 9)" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    for (try minimal(Pair, difference1, pair, arena.allocator())) |got| try testing.expectEqual(Pair{ .x = 10, .y = 10 }, got);
-    for (try minimal(Pair, difference2, pair, arena.allocator())) |got| try testing.expectEqual(Pair{ .x = 10, .y = 6 }, got);
-    for (try minimal(Pair, difference3, pair, arena.allocator())) |got| try testing.expectEqual(Pair{ .x = 10, .y = 9 }, got);
+    for (try minimal(Pair, difference1, pair, arena.allocator())) |got| try expect.equal(Pair{ .x = 10, .y = 10 }, got);
+    for (try minimal(Pair, difference2, pair, arena.allocator())) |got| try expect.equal(Pair{ .x = 10, .y = 6 }, got);
+    for (try minimal(Pair, difference3, pair, arena.allocator())) |got| try expect.equal(Pair{ .x = 10, .y = 9 }, got);
 }
 
 // coupling: in a list of indices into itself, whenever l[i] = j != i,
@@ -283,7 +284,7 @@ fn coupling(_: void, c: *Case) !void {
 test "coupling shrinks to [1, 0]" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    for (try minimal([]u8, coupling, indices, arena.allocator())) |got| try testing.expectEqualSlices(u8, &.{ 1, 0 }, got);
+    for (try minimal([]u8, coupling, indices, arena.allocator())) |got| try expect.equalSlices(u8, &.{ 1, 0 }, got);
 }
 
 // deletion: removing an element of a list leaves no copy of it.
@@ -308,8 +309,8 @@ test "deletion shrinks to [0, 0] at 0" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     for (try minimal(Deletion, deletion, deletionInput, arena.allocator())) |got| {
-        try testing.expectEqualSlices(i32, &.{ 0, 0 }, got.list);
-        try testing.expectEqual(@as(usize, 0), got.index);
+        try expect.equalSlices(i32, &.{ 0, 0 }, got.list);
+        try expect.equal(@as(usize, 0), got.index);
     }
 }
 
@@ -323,7 +324,7 @@ fn distinct(_: void, c: *Case) !void {
 test "distinct shrinks to [0, 1, -1]" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    for (try minimal([]i32, distinct, ints, arena.allocator())) |got| try testing.expectEqualSlices(i32, &.{ 0, 1, -1 }, got);
+    for (try minimal([]i32, distinct, ints, arena.allocator())) |got| try expect.equalSlices(i32, &.{ 0, 1, -1 }, got);
 }
 
 // nested lists: the lists of a list of lists hold at most ten elements.
@@ -339,7 +340,7 @@ test "nested lists shrink to one list of eleven zeros" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     for (try minimal([][]i32, nestedLists, intLists, arena.allocator())) |got| {
-        try testing.expectEqual(@as(usize, 1), got.len);
-        try testing.expectEqualSlices(i32, &(@as([11]i32, @splat(0))), got[0]);
+        try expect.equal(@as(usize, 1), got.len);
+        try expect.equalSlices(i32, &(@as([11]i32, @splat(0))), got[0]);
     }
 }

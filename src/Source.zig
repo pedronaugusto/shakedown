@@ -19,6 +19,7 @@
 //! reads an integer, so a tape written as Smith input (`corpus.fromTape`)
 //! replays the same draws.
 const std = @import("std");
+const expect = @import("expect.zig");
 const Allocator = std.mem.Allocator;
 
 const Source = @This();
@@ -450,7 +451,7 @@ test "the same seed gives the same draws, and another seed others" {
     for (0..1000) |i| {
         const max: u64 = i * 7919;
         const x = a.below(max);
-        try std.testing.expectEqual(x, b.below(max));
+        try expect.equal(x, b.below(max));
         try std.testing.expect(x <= max);
         differs = differs or x != c.below(max);
     }
@@ -462,7 +463,7 @@ test "draws are fixed for a seed: a change here breaks every recorded seed" {
     defer s.deinit();
     var got: [6]u64 = undefined;
     for (&got) |*g| g.* = s.below(1_000_000);
-    try std.testing.expectEqualSlices(u64, &golden, &got);
+    try expect.equalSlices(u64, &golden, &got);
 }
 
 /// The first six draws below a million from seed 0.
@@ -471,7 +472,7 @@ const golden = [_]u64{ 324575, 382239, 359617, 11455, 495270, 20565 };
 test "bounds hold at the edges" {
     var s: Source = try .init(std.testing.allocator, .{ .prng = 7 });
     defer s.deinit();
-    for (0..100) |_| try std.testing.expectEqual(@as(u64, 0), s.below(0));
+    for (0..100) |_| try expect.equal(@as(u64, 0), s.below(0));
     var seen = [_]bool{ false, false };
     for (0..100) |_| seen[s.belowIndex(1)] = true;
     try std.testing.expect(seen[0] and seen[1]);
@@ -504,19 +505,19 @@ test "a recording keeps every draw, and its replay draws them again" {
     const c = s.chance(500_000);
     s.end(outer);
     const t = s.tape();
-    try std.testing.expectEqual(@as(usize, 3), t.choices.len);
-    try std.testing.expectEqualSlices(Tape.Span, &.{
+    try expect.equal(@as(usize, 3), t.choices.len);
+    try expect.equalSlices(Tape.Span, &.{
         .{ .start = 0, .end = 3, .depth = 0 },
         .{ .start = 1, .end = 2, .depth = 1 },
     }, t.spans);
 
     var replay: Source = try .init(std.testing.allocator, .{ .replay = t.choices });
     defer replay.deinit();
-    try std.testing.expectEqual(a, replay.below(100));
-    try std.testing.expectEqual(b, replay.below(1 << 40));
-    try std.testing.expectEqual(c, replay.chance(500_000));
+    try expect.equal(a, replay.below(100));
+    try expect.equal(b, replay.below(1 << 40));
+    try expect.equal(c, replay.chance(500_000));
     // Past the tape every draw is the simplest.
-    try std.testing.expectEqual(@as(u64, 0), replay.below(9));
+    try expect.equal(@as(u64, 0), replay.below(9));
     try std.testing.expect(!replay.chance(999_999));
     try std.testing.expect(!replay.more(1000));
 }
@@ -524,8 +525,8 @@ test "a recording keeps every draw, and its replay draws them again" {
 test "a replayed choice too large for its draw is 0, as Smith reads it" {
     var s: Source = try .init(std.testing.allocator, .{ .replay = &.{ 7, 3 } });
     defer s.deinit();
-    try std.testing.expectEqual(@as(u64, 0), s.below(5));
-    try std.testing.expectEqual(@as(u64, 3), s.below(5));
+    try expect.equal(@as(u64, 0), s.below(5));
+    try expect.equal(@as(u64, 3), s.below(5));
 }
 
 test "a recording past its limit draws zeros and says so" {
@@ -533,12 +534,12 @@ test "a recording past its limit draws zeros and says so" {
     defer s.deinit();
     for (0..4) |_| _ = s.below(1 << 50);
     try std.testing.expect(!s.overrun());
-    try std.testing.expectEqual(@as(u64, 0), s.below(1 << 50));
+    try expect.equal(@as(u64, 0), s.below(1 << 50));
     try std.testing.expect(s.overrun());
-    try std.testing.expectEqual(@as(usize, 4), s.tape().choices.len);
+    try expect.equal(@as(usize, 4), s.tape().choices.len);
     s.restart(.{ .prng = 2 });
     try std.testing.expect(!s.overrun());
-    try std.testing.expectEqual(@as(usize, 0), s.tape().choices.len);
+    try expect.equal(@as(usize, 0), s.tape().choices.len);
 }
 
 test "a tape round-trips through its text" {
@@ -549,12 +550,12 @@ test "a tape round-trips through its text" {
     try std.testing.expectEqualStrings("0:a03:2:ffffffffffffffff", w.buffered());
     const parsed = try Tape.parse(std.testing.allocator, w.buffered());
     defer std.testing.allocator.free(parsed);
-    try std.testing.expectEqualSlices(u64, &choices, parsed);
+    try expect.equalSlices(u64, &choices, parsed);
     const empty = try Tape.parse(std.testing.allocator, " \n");
     defer std.testing.allocator.free(empty);
-    try std.testing.expectEqual(@as(usize, 0), empty.len);
-    try std.testing.expectError(error.InvalidTape, Tape.parse(std.testing.allocator, "1:x"));
-    try std.testing.expectError(error.InvalidTape, Tape.parse(std.testing.allocator, "1::2"));
+    try expect.equal(@as(usize, 0), empty.len);
+    try expect.failure(error.InvalidTape, Tape.parse(std.testing.allocator, "1:x"));
+    try expect.failure(error.InvalidTape, Tape.parse(std.testing.allocator, "1::2"));
 }
 
 test "a list drawn with more is about its average long" {
@@ -578,14 +579,14 @@ test "an extended tape replays its choices, then draws from its seed past them" 
     defer b.deinit();
     var fresh: Source = try .init(std.testing.allocator, .{ .prng = 11 });
     defer fresh.deinit();
-    try std.testing.expectEqual(@as(u64, 3), a.below(5));
+    try expect.equal(@as(u64, 3), a.below(5));
     // A choice too large for its draw is 0, as in a replay.
-    try std.testing.expectEqual(@as(u64, 0), a.below(5));
+    try expect.equal(@as(u64, 0), a.below(5));
     _ = b.below(5);
     _ = b.below(5);
     for (0..8) |_| {
         const x = a.below(1 << 40);
-        try std.testing.expectEqual(x, b.below(1 << 40));
-        try std.testing.expectEqual(fresh.below(1 << 40), x);
+        try expect.equal(x, b.below(1 << 40));
+        try expect.equal(fresh.below(1 << 40), x);
     }
 }

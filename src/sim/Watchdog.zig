@@ -22,6 +22,7 @@
 //! (the watchdog's own thread descheduled) leaves the task the whole time
 //! to reach its call.
 const std = @import("std");
+const expect = @import("../expect.zig");
 const aegis = @import("aegis");
 const wide = @import("../wide.zig");
 const Io = std.Io;
@@ -302,46 +303,46 @@ test "a task marked stuck has a whole watchdog time from the mark to reach its c
     var f: Fixture = .{};
     f.init();
     const ms = Fixture.ms;
-    try std.testing.expectEqual(Verdict.running, f.at(0, 0, 0, false));
+    try expect.equal(Verdict.running, f.at(0, 0, 0, false));
     // A late sample marks it at 95 ms; the next, at 101 ms, is not past the grace.
-    try std.testing.expectEqual(Verdict{ .marked = ms(95) }, f.at(0, 95, 95, false));
+    try expect.equal(Verdict{ .marked = ms(95) }, f.at(0, 95, 95, false));
     try std.testing.expect(f.stuck.load(.monotonic) == .stuck);
-    try std.testing.expectEqual(Verdict.running, f.at(0, 101, 101, false));
-    try std.testing.expectEqual(Verdict{ .unstoppable = ms(145) }, f.at(0, 145, 145, false));
+    try expect.equal(Verdict.running, f.at(0, 101, 101, false));
+    try expect.equal(Verdict{ .unstoppable = ms(145) }, f.at(0, 145, 145, false));
     // A call clears the mark.
-    try std.testing.expectEqual(Verdict.running, f.at(1, 150, 150, false));
-    try std.testing.expectEqual(Verdict.running, f.at(1, 199, 199, false));
+    try expect.equal(Verdict.running, f.at(1, 150, 150, false));
+    try expect.equal(Verdict.running, f.at(1, 199, 199, false));
 }
 
 test "a task whose thread waits for a CPU is not charged the wait" {
     var f: Fixture = .{};
     f.init();
     const ms = Fixture.ms;
-    try std.testing.expectEqual(Verdict.running, f.at(0, 0, 0, false));
-    try std.testing.expectEqual(Verdict{ .marked = ms(60) }, f.at(0, 60, 60, false));
+    try expect.equal(Verdict.running, f.at(0, 0, 0, false));
+    try expect.equal(Verdict{ .marked = ms(60) }, f.at(0, 60, 60, false));
     // Off the CPU for most of 140 ms after the mark: it had 2 ms of them.
-    try std.testing.expectEqual(Verdict.running, f.at(0, 200, 62, false));
-    try std.testing.expectEqual(Verdict.running, f.at(0, 300, 100, false));
-    try std.testing.expectEqual(Verdict{ .unstoppable = ms(320) }, f.at(0, 320, 112, false));
+    try expect.equal(Verdict.running, f.at(0, 200, 62, false));
+    try expect.equal(Verdict.running, f.at(0, 300, 100, false));
+    try expect.equal(Verdict{ .unstoppable = ms(320) }, f.at(0, 320, 112, false));
 }
 
 test "a task blocked in the kernel is charged all the time it is blocked" {
     var f: Fixture = .{};
     f.init();
     const ms = Fixture.ms;
-    try std.testing.expectEqual(Verdict.running, f.at(0, 0, 0, true));
-    try std.testing.expectEqual(Verdict.running, f.at(0, 30, 0, true));
-    try std.testing.expectEqual(Verdict{ .marked = ms(60) }, f.at(0, 60, 0, true));
-    try std.testing.expectEqual(Verdict{ .unstoppable = ms(110) }, f.at(0, 110, 0, true));
+    try expect.equal(Verdict.running, f.at(0, 0, 0, true));
+    try expect.equal(Verdict.running, f.at(0, 30, 0, true));
+    try expect.equal(Verdict{ .marked = ms(60) }, f.at(0, 60, 0, true));
+    try expect.equal(Verdict{ .unstoppable = ms(110) }, f.at(0, 110, 0, true));
 }
 
 test "a task on another thread starts its time again" {
     var f: Fixture = .{};
     f.init();
-    try std.testing.expectEqual(Verdict.running, f.at(0, 0, 0, false));
-    try std.testing.expectEqual(Verdict.running, f.at(0, 40, 40, false));
-    try std.testing.expectEqual(Verdict.running, verdict(&f.watched, Fixture.task, 0, @fromBackingInt(@intCast(8)), Fixture.moment(45), .{ .cpu = Fixture.ms(0), .blocked = false }));
-    try std.testing.expectEqual(Verdict.running, verdict(&f.watched, Fixture.task, 0, @fromBackingInt(@intCast(8)), Fixture.moment(90), .{ .cpu = Fixture.ms(45), .blocked = false }));
+    try expect.equal(Verdict.running, f.at(0, 0, 0, false));
+    try expect.equal(Verdict.running, f.at(0, 40, 40, false));
+    try expect.equal(Verdict.running, verdict(&f.watched, Fixture.task, 0, @fromBackingInt(@intCast(8)), Fixture.moment(45), .{ .cpu = Fixture.ms(0), .blocked = false }));
+    try expect.equal(Verdict.running, verdict(&f.watched, Fixture.task, 0, @fromBackingInt(@intCast(8)), Fixture.moment(90), .{ .cpu = Fixture.ms(45), .blocked = false }));
 }
 
 /// What the watchdog saw goes through `std.log`, scope `.shakedown`, as a

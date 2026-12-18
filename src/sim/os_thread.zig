@@ -10,6 +10,7 @@
 //! nothing can be read, and `read` returns null.
 const builtin = @import("builtin");
 const std = @import("std");
+const expect = @import("../expect.zig");
 const aegis = @import("aegis");
 const Span = @import("../nanoseconds.zig").Span;
 const windows = std.os.windows;
@@ -199,10 +200,10 @@ fn findThread(snapshot: []align(@alignOf(ProcessInformation)) const u8, id: u32)
 }
 
 test "a blocked state is read past a name that holds parentheses and states" {
-    try std.testing.expectEqual(@as(?bool, true), blockedState("12 (a) R (b)) S 1 2"));
-    try std.testing.expectEqual(@as(?bool, false), blockedState("12 (x) R 1"));
-    try std.testing.expectEqual(@as(?bool, false), blockedState("12 (x) t 1"));
-    try std.testing.expectEqual(@as(?bool, null), blockedState("12 (x"));
+    try expect.equal(@as(?bool, true), blockedState("12 (a) R (b)) S 1 2"));
+    try expect.equal(@as(?bool, false), blockedState("12 (x) R 1"));
+    try expect.equal(@as(?bool, false), blockedState("12 (x) t 1"));
+    try expect.equal(@as(?bool, null), blockedState("12 (x"));
 }
 
 test "a thread reads its own CPU time going up while it spins" {
@@ -252,16 +253,16 @@ test "a thread blocked in the kernel reads as blocked, its CPU time still" {
     const again = read(id).?;
     try std.testing.expect(settled.blocked);
     try std.testing.expect(again.blocked);
-    try std.testing.expectEqual(settled.cpu, again.cpu);
+    try expect.equal(settled.cpu, again.cpu);
 }
 
 test "a thread could run all of an interval it spent blocked, and only its CPU time of one it did not" {
     const ms = testMs;
-    try std.testing.expectEqual(ms(50), couldRun(.{ .cpu = ms(0), .blocked = true }, .{ .cpu = ms(0), .blocked = true }, ms(50)));
-    try std.testing.expectEqual(ms(2), couldRun(.{ .cpu = ms(0), .blocked = false }, .{ .cpu = ms(2), .blocked = false }, ms(50)));
-    try std.testing.expectEqual(ms(2), couldRun(.{ .cpu = ms(0), .blocked = true }, .{ .cpu = ms(2), .blocked = false }, ms(50)));
-    try std.testing.expectEqual(ms(50), couldRun(.{ .cpu = ms(0), .blocked = false }, .{ .cpu = ms(60), .blocked = false }, ms(50)));
-    try std.testing.expectEqual(ms(50), couldRun(null, .{ .cpu = ms(0), .blocked = false }, ms(50)));
+    try expect.equal(ms(50), couldRun(.{ .cpu = ms(0), .blocked = true }, .{ .cpu = ms(0), .blocked = true }, ms(50)));
+    try expect.equal(ms(2), couldRun(.{ .cpu = ms(0), .blocked = false }, .{ .cpu = ms(2), .blocked = false }, ms(50)));
+    try expect.equal(ms(2), couldRun(.{ .cpu = ms(0), .blocked = true }, .{ .cpu = ms(2), .blocked = false }, ms(50)));
+    try expect.equal(ms(50), couldRun(.{ .cpu = ms(0), .blocked = false }, .{ .cpu = ms(60), .blocked = false }, ms(50)));
+    try expect.equal(ms(50), couldRun(null, .{ .cpu = ms(0), .blocked = false }, ms(50)));
 }
 
 /// `n` milliseconds, as a test writes its times.

@@ -2,6 +2,7 @@
 //! addresses are never handed out again.
 const builtin = @import("builtin");
 const std = @import("std");
+const expect = @import("expect.zig");
 const testing = std.testing;
 const Quarantine = @import("shakedown.zig").alloc.Quarantine;
 
@@ -131,8 +132,8 @@ test "reuse_after gives the oldest freed ranges back past its limit" {
     var held = q.state.acquire();
     defer held.deinit();
     const state = held.value();
-    try testing.expectEqual(@as(usize, 2 * page), state.quarantined);
-    try testing.expectEqual(@as(u32, 2), state.mappings.count());
+    try expect.equal(@as(usize, 2 * page), state.quarantined);
+    try expect.equal(@as(u32, 2), state.mappings.count());
     try testing.expect(state.mappings.contains(@intFromPtr(blocks[2].ptr)));
     try testing.expect(state.mappings.contains(@intFromPtr(blocks[3].ptr)));
 }
@@ -146,8 +147,8 @@ test "a safe allocator over a quarantine finds no leak and reuses nothing" {
     for (0..10_000) |i| try list.append(gpa, i);
     var map: std.AutoHashMapUnmanaged(u64, u64) = .empty;
     for (list.items) |i| try map.put(gpa, i, i * i);
-    try testing.expectEqual(@as(u64, 81), map.get(9).?);
+    try expect.equal(@as(u64, 81), map.get(9).?);
     map.deinit(gpa);
     list.deinit(gpa);
-    try testing.expectEqual(@as(usize, 0), safe.deinit());
+    try expect.equal(@as(usize, 0), safe.deinit());
 }

@@ -26,6 +26,7 @@
 //! values in their own range. A null device (`StdIo.ignore`) is an end too:
 //! it reads as an empty stream and takes every write.
 const std = @import("std");
+const expect = @import("../../expect.zig");
 const builtin = @import("builtin");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -340,18 +341,18 @@ test "bytes cross a pipe in order, and a closed writer ends the stream" {
     var p: Pipes = .init(std.testing.allocator, 8);
     defer p.deinit();
     const ends = try p.create(0, 0);
-    try std.testing.expectEqual(@as(?usize, 5), try p.write(ends[1], "ab", &.{ "c", "de" }, 1));
-    try std.testing.expectEqual(@as(?usize, 3), try p.write(ends[1], "", &.{"xy"}, 2));
-    try std.testing.expectEqual(@as(?usize, null), try p.write(ends[1], "z", &.{}, 1));
+    try expect.equal(@as(?usize, 5), try p.write(ends[1], "ab", &.{ "c", "de" }, 1));
+    try expect.equal(@as(?usize, 3), try p.write(ends[1], "", &.{"xy"}, 2));
+    try expect.equal(@as(?usize, null), try p.write(ends[1], "z", &.{}, 1));
     var a: [3]u8 = undefined;
     var b: [10]u8 = undefined;
-    try std.testing.expectEqual(@as(?usize, 8), try p.read(ends[0], &.{ &a, &b }));
+    try expect.equal(@as(?usize, 8), try p.read(ends[0], &.{ &a, &b }));
     try std.testing.expectEqualStrings("abc", &a);
     try std.testing.expectEqualStrings("dexyx", b[0..5]);
-    try std.testing.expectEqual(@as(?usize, null), try p.read(ends[0], &.{&b}));
+    try expect.equal(@as(?usize, null), try p.read(ends[0], &.{&b}));
     p.close(ends[1]);
-    try std.testing.expectError(error.EndOfStream, p.read(ends[0], &.{&b}));
-    try std.testing.expectError(error.BadHandle, p.write(ends[1], "a", &.{}, 1));
+    try expect.failure(error.EndOfStream, p.read(ends[0], &.{&b}));
+    try expect.failure(error.BadHandle, p.write(ends[1], "a", &.{}, 1));
 }
 
 test "a closed reader breaks the pipe, and handles never decode as another's" {
@@ -359,14 +360,14 @@ test "a closed reader breaks the pipe, and handles never decode as another's" {
     defer p.deinit();
     const ends = try p.create(7, 7);
     const null_end = try p.nullDevice(0);
-    try std.testing.expectEqual(@as(?usize, 3), try p.write(null_end, "abc", &.{}, 1));
+    try expect.equal(@as(?usize, 3), try p.write(null_end, "abc", &.{}, 1));
     var b: [4]u8 = undefined;
-    try std.testing.expectError(error.EndOfStream, p.read(null_end, &.{&b}));
+    try expect.failure(error.EndOfStream, p.read(null_end, &.{&b}));
     p.closeOwned(7);
-    try std.testing.expectError(error.BadHandle, p.write(ends[1], "a", &.{}, 1));
+    try expect.failure(error.BadHandle, p.write(ends[1], "a", &.{}, 1));
     const again = try p.create(0, 0);
     p.close(again[0]);
-    try std.testing.expectError(error.BrokenPipe, p.write(again[1], "a", &.{}, 1));
+    try expect.failure(error.BrokenPipe, p.write(again[1], "a", &.{}, 1));
     try std.testing.expect(!owns(Io.File.stdout().handle));
     try std.testing.expect(owns(again[1]));
 }
@@ -378,27 +379,27 @@ test "a copy of an end keeps its side open, and a terminal crosses both ways" {
     const copy = try p.dup(ends[1], 3);
     p.close(ends[1]);
     var b: [4]u8 = undefined;
-    try std.testing.expectEqual(@as(?usize, null), try p.read(ends[0], &.{&b}));
-    try std.testing.expectEqual(@as(?usize, 2), try p.write(copy, "hi", &.{}, 1));
+    try expect.equal(@as(?usize, null), try p.read(ends[0], &.{&b}));
+    try expect.equal(@as(?usize, 2), try p.write(copy, "hi", &.{}, 1));
     p.closeOwned(3);
-    try std.testing.expectEqual(@as(?usize, 2), try p.read(ends[0], &.{&b}));
-    try std.testing.expectError(error.EndOfStream, p.read(ends[0], &.{&b}));
+    try expect.equal(@as(?usize, 2), try p.read(ends[0], &.{&b}));
+    try expect.failure(error.EndOfStream, p.read(ends[0], &.{&b}));
 
     const t = try p.terminal(0, .{ .rows = 24, .cols = 80 });
-    try std.testing.expectEqual(@as(?usize, 1), try p.write(t.master, "a", &.{}, 1));
-    try std.testing.expectEqual(@as(?usize, 1), try p.read(t.slave, &.{&b}));
-    try std.testing.expectEqual(@as(?usize, 1), try p.write(t.slave, "b", &.{}, 1));
-    try std.testing.expectEqual(@as(?usize, 1), try p.read(t.master, &.{&b}));
-    try std.testing.expectEqual(@as(u8, 'b'), b[0]);
+    try expect.equal(@as(?usize, 1), try p.write(t.master, "a", &.{}, 1));
+    try expect.equal(@as(?usize, 1), try p.read(t.slave, &.{&b}));
+    try expect.equal(@as(?usize, 1), try p.write(t.slave, "b", &.{}, 1));
+    try expect.equal(@as(?usize, 1), try p.read(t.master, &.{&b}));
+    try expect.equal(@as(u8, 'b'), b[0]);
     try std.testing.expect(try p.isTerminal(t.slave));
     try std.testing.expect(!try p.isTerminal(t.master));
     try p.setWindowSize(t.master, .{ .rows = 50, .cols = 132 });
-    try std.testing.expectEqual(@as(u16, 132), (try p.windowSize(t.slave)).cols);
-    try std.testing.expectError(error.NotTerminalDevice, p.windowSize(ends[0]));
+    try expect.equal(@as(u16, 132), (try p.windowSize(t.slave)).cols);
+    try expect.failure(error.NotTerminalDevice, p.windowSize(ends[0]));
     // The master reads the end once every copy of the slave is closed.
     _ = try p.dup(t.slave, 5);
     p.close(t.slave);
-    try std.testing.expectEqual(@as(?usize, null), try p.read(t.master, &.{&b}));
+    try expect.equal(@as(?usize, null), try p.read(t.master, &.{&b}));
     p.closeOwned(5);
-    try std.testing.expectError(error.EndOfStream, p.read(t.master, &.{&b}));
+    try expect.failure(error.EndOfStream, p.read(t.master, &.{&b}));
 }

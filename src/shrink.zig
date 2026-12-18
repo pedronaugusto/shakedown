@@ -15,6 +15,7 @@
 //! of the same length, and move value from one choice to a later one of the
 //! same bound. Every replayed tape is remembered, so none is replayed twice.
 const std = @import("std");
+const expect = @import("expect.zig");
 const Allocator = std.mem.Allocator;
 const Source = @import("Source.zig");
 const Tape = Source.Tape;
@@ -449,5 +450,5 @@ test "a failing list shrinks to the fewest, smallest elements that still fail" {
     defer gpa.free(result.choices);
     // Two elements at the smallest "continue" choice: 45 + 255 = 300.
     const stop = 1_000_000 / 5;
-    try std.testing.expectEqualSlices(u64, &.{ stop, 45, stop, 255 }, result.choices);
+    try expect.equalSlices(u64, &.{ stop, 45, stop, 255 }, result.choices);
 }

@@ -1,6 +1,7 @@
 //! `Layer` from outside: every slot forwards, overrides keep their own
 //! state, and layers stack.
 const std = @import("std");
+const expect = @import("expect.zig");
 const Io = std.Io;
 const testing = std.testing;
 const shakedown = @import("shakedown.zig");
@@ -125,8 +126,8 @@ test "an empty layer behaves as its base" {
     var buf: [64]u8 = undefined;
     try testing.expectEqualStrings("through the layer", try tmp.dir.readFile(io, "a", &buf));
     try tmp.dir.rename("a", tmp.dir, "b", io);
-    try testing.expectEqual(@as(u64, 17), (try tmp.dir.statFile(io, "b", .{})).size);
-    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "a", .{}));
+    try expect.equal(@as(u64, 17), (try tmp.dir.statFile(io, "b", .{})).size);
+    try expect.failure(error.FileNotFound, tmp.dir.statFile(io, "a", .{}));
 
     // Time and randomness.
     const before = Io.Timestamp.now(testing.io, .awake);
@@ -147,7 +148,7 @@ test "an empty layer behaves as its base" {
     var total: u32 = 0;
     for (0..8) |_| group.async(io, addLocked, .{ io, &mutex, &total });
     try group.await(io);
-    try testing.expectEqual(@as(u32, 8), total);
+    try expect.equal(@as(u32, 8), total);
 }
 
 fn setAfter(io: Io, event: *Io.Event) Io.Cancelable!void {
@@ -188,14 +189,14 @@ test "layers keep their own state and stack in either order" {
     _ = Io.Timestamp.now(io, .real);
     var bytes: [4]u8 = undefined;
     io.random(&bytes);
-    try testing.expectEqualSlices(u8, &.{ 0xab, 0xab, 0xab, 0xab }, &bytes);
-    try testing.expectEqual(@as(u32, 2), counts.state.calls);
+    try expect.equalSlices(u8, &.{ 0xab, 0xab, 0xab, 0xab }, &bytes);
+    try expect.equal(@as(u32, 2), counts.state.calls);
 
     // Two layers of one type are two states.
     var outer: CountNow = .init(counts.io(), .{});
     _ = Io.Timestamp.now(outer.io(), .awake);
-    try testing.expectEqual(@as(u32, 1), outer.state.calls);
-    try testing.expectEqual(@as(u32, 3), counts.state.calls);
+    try expect.equal(@as(u32, 1), outer.state.calls);
+    try expect.equal(@as(u32, 3), counts.state.calls);
 }
 
 test "a clock under a layer and a layer under a clock both keep the clock's time" {
@@ -203,11 +204,11 @@ test "a clock under a layer and a layer under a clock both keep the clock's time
     var counts: CountNow = .init(clock.io(), .{});
     const start = Io.Timestamp.now(counts.io(), .awake);
     clock.advance(.fromSeconds(5));
-    try testing.expectEqual(@as(i96, 5 * std.time.ns_per_s), start.durationTo(Io.Timestamp.now(counts.io(), .awake)).nanoseconds);
+    try expect.equal(@as(i96, 5 * std.time.ns_per_s), start.durationTo(Io.Timestamp.now(counts.io(), .awake)).nanoseconds);
 
     var under: CountNow = .init(testing.io, .{});
     var over: shakedown.Clock = .init(under.io(), .{});
     _ = Io.Timestamp.now(over.io(), .awake);
-    try testing.expectEqual(@as(u32, 0), under.state.calls);
+    try expect.equal(@as(u32, 0), under.state.calls);
     try over.io().sleep(.zero, .awake);
 }

@@ -1,5 +1,6 @@
 //! Crash before every Io call, and after return; recover every allowed disk image.
 const std = @import("std");
+const expect = @import("../expect.zig");
 const Io = std.Io;
 const Sim = @import("../Sim.zig");
 const reports = @import("fault.zig");
@@ -345,12 +346,12 @@ test "a crash point whose storage is the previous point's draws no state, and th
         const options: EveryCrashOptions = .{ .sim = .{ .watchdog = null }, .max_states = 64, .lying_syncs = lying_syncs };
         var drawing: Quiet = .{};
         const reference = try sweepAll(testing.allocator, &drawing, options, false);
-        try testing.expectEqual(@as(u32, 0), reference.skipped);
+        try expect.equal(@as(u32, 0), reference.skipped);
         var skipping: Quiet = .{};
         const swept = try sweepAll(testing.allocator, &skipping, options, true);
         // The clock reads change nothing stored: at least each one's point after the first of a run of them.
         try testing.expect(swept.skipped >= 6);
-        try testing.expectEqual(reference.report, swept.report);
-        try testing.expectEqual(drawing.recovered, skipping.recovered);
+        try expect.equal(reference.report, swept.report);
+        try expect.equal(drawing.recovered, skipping.recovered);
     }
 }

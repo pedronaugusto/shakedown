@@ -15,6 +15,7 @@
 //! `fetchAddWrapping`, with aegis.Atomic's signatures. The split cell orders
 //! each as acquire and release, at least what any caller here asks for.
 const std = @import("std");
+const expect = @import("expect.zig");
 const aegis = @import("aegis");
 const Order = std.lang.AtomicOrder;
 
@@ -125,11 +126,11 @@ const TestCount = aegis.units.Count(struct {}, u64);
 
 test "a split cell carries across its halves and wraps at 64 bits" {
     var cell: Split(TestCount) = .init(.fromRaw(0xffff_ffff));
-    try std.testing.expectEqual(@as(u64, 0xffff_ffff), cell.fetchAddWrapping(.fromRaw(1), .monotonic).raw());
-    try std.testing.expectEqual(@as(u64, 0x1_0000_0000), cell.load(.monotonic).raw());
+    try expect.equal(@as(u64, 0xffff_ffff), cell.fetchAddWrapping(.fromRaw(1), .monotonic).raw());
+    try expect.equal(@as(u64, 0x1_0000_0000), cell.load(.monotonic).raw());
     cell.store(.fromRaw(std.math.maxInt(u64)), .monotonic);
     _ = cell.fetchAddWrapping(.fromRaw(2), .monotonic);
-    try std.testing.expectEqual(@as(u64, 1), cell.load(.monotonic).raw());
+    try expect.equal(@as(u64, 1), cell.load(.monotonic).raw());
 }
 
 test "a split cell loses no add made from several threads" {
@@ -144,5 +145,5 @@ test "a split cell loses no add made from several threads" {
     var threads: [4]std.Thread = undefined;
     for (&threads) |*t| t.* = try std.Thread.spawn(.{}, Adder.run, .{&cell});
     for (threads) |t| t.join();
-    try std.testing.expectEqual(@as(u64, 0xffff_f000 + 4 * each), cell.load(.monotonic).raw());
+    try expect.equal(@as(u64, 0xffff_f000 + 4 * each), cell.load(.monotonic).raw());
 }

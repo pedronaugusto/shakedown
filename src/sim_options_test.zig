@@ -3,6 +3,7 @@
 //! are an `async` that runs at once, and a trace that keeps nothing keeps
 //! nothing.
 const std = @import("std");
+const expect = @import("expect.zig");
 const Io = std.Io;
 const testing = std.testing;
 const shakedown = @import("shakedown.zig");
@@ -15,7 +16,7 @@ test "a PCT schedule needs a depth of 1 to 16 and a length of at least 1" {
         .{ .pct = .{ .depth = 255 } },
         .{ .pct = .{ .length = 0 } },
     }) |schedule| {
-        try testing.expectError(error.InvalidSchedule, Sim.init(testing.allocator, .{ .schedule = schedule }));
+        try expect.failure(error.InvalidSchedule, Sim.init(testing.allocator, .{ .schedule = schedule }));
     }
     for ([_]u8{ 1, 3, 16 }) |depth| {
         const sim = try Sim.init(testing.allocator, .{ .schedule = .{ .pct = .{ .depth = depth, .length = 1 } } });
@@ -48,13 +49,13 @@ test "a context wider than a task frame runs at once under async, and is unavail
     const at_once = try Sim.init(testing.allocator, .{});
     defer at_once.deinit();
     var value: u32 = 0;
-    try testing.expectEqual(Sim.Outcome.finished, at_once.run(asyncWide, .{ at_once.io(), &value }));
-    try testing.expectEqual(@as(u32, 7), value);
+    try expect.equal(Sim.Outcome.finished, at_once.run(asyncWide, .{ at_once.io(), &value }));
+    try expect.equal(@as(u32, 7), value);
     const unavailable = try Sim.init(testing.allocator, .{});
     defer unavailable.deinit();
     var refused: ?anyerror = null;
-    try testing.expectEqual(Sim.Outcome.finished, unavailable.run(concurrentWide, .{ unavailable.io(), &refused }));
-    try testing.expectEqual(@as(?anyerror, error.ConcurrencyUnavailable), refused);
+    try expect.equal(Sim.Outcome.finished, unavailable.run(concurrentWide, .{ unavailable.io(), &refused }));
+    try expect.equal(@as(?anyerror, error.ConcurrencyUnavailable), refused);
 }
 
 fn calls(io: Io, times: u64) void {
@@ -66,7 +67,7 @@ fn calls(io: Io, times: u64) void {
 fn stepsOf(times: u64) !u64 {
     const sim = try Sim.init(testing.allocator, .{});
     defer sim.deinit();
-    try testing.expectEqual(Sim.Outcome.finished, sim.run(calls, .{ sim.io(), times }));
+    try expect.equal(Sim.Outcome.finished, sim.run(calls, .{ sim.io(), times }));
     return sim.steps();
 }
 
@@ -77,12 +78,12 @@ test "a run ends as step_limit exactly when it would make more calls than max_st
     for ([_]u64{ 0, 1, total - 1 }) |limit| {
         const sim = try Sim.init(testing.allocator, .{ .max_steps = limit });
         defer sim.deinit();
-        try testing.expectEqual(Sim.Outcome.step_limit, sim.run(calls, .{ sim.io(), 10 }));
+        try expect.equal(Sim.Outcome.step_limit, sim.run(calls, .{ sim.io(), 10 }));
     }
     for ([_]u64{ total, total + 1, 1_000_000 }) |limit| {
         const sim = try Sim.init(testing.allocator, .{ .max_steps = limit });
         defer sim.deinit();
-        try testing.expectEqual(Sim.Outcome.finished, sim.run(calls, .{ sim.io(), 10 }));
+        try expect.equal(Sim.Outcome.finished, sim.run(calls, .{ sim.io(), 10 }));
     }
 }
 
@@ -100,7 +101,7 @@ test "a run ends as time_limit when time would pass max_time, and not before" {
         const sim = try Sim.init(testing.allocator, .{ .max_time = .fromNanoseconds(1000) });
         defer sim.deinit();
         const expected: Sim.Outcome = if (case.finished) .finished else .time_limit;
-        try testing.expectEqual(expected, sim.run(sleeps, .{ sim.io(), case.sleep }));
+        try expect.equal(expected, sim.run(sleeps, .{ sim.io(), case.sleep }));
     }
 }
 
@@ -118,8 +119,8 @@ test "a trace that keeps no records keeps none, and still hashes every one" {
             try none.append(record);
             try all.append(record);
         }
-        try testing.expectEqual(@as(usize, 0), none.records().len);
-        try testing.expectEqual(@as(u64, 10), none.len());
-        try testing.expectEqual(all.hash(), none.hash());
+        try expect.equal(@as(usize, 0), none.records().len);
+        try expect.equal(@as(u64, 10), none.len());
+        try expect.equal(all.hash(), none.hash());
     }
 }

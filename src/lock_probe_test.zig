@@ -2,6 +2,7 @@
 //! counted and the first is kept, whatever kind of lock it is, and every
 //! call still reaches the child.
 const std = @import("std");
+const expect = @import("expect.zig");
 const testing = std.testing;
 const aegis = @import("aegis");
 const shakedown = @import("shakedown.zig");
@@ -13,20 +14,20 @@ test "calls with the flag set are counted, the rest only pass through" {
     const gpa = probe.allocator();
     const free_block = try gpa.alloc(u8, 16);
     gpa.free(free_block);
-    try testing.expectEqual(@as(usize, 2), probe.calls());
-    try testing.expectEqual(@as(usize, 0), probe.underLock());
+    try expect.equal(@as(usize, 2), probe.calls());
+    try expect.equal(@as(usize, 0), probe.underLock());
     try probe.expectNone();
     flag.store(true, .release);
     const held_block = try gpa.alloc(u8, 24);
     flag.store(false, .release);
     gpa.free(held_block);
-    try testing.expectEqual(@as(usize, 4), probe.calls());
-    try testing.expectEqual(@as(usize, 1), probe.underLock());
+    try expect.equal(@as(usize, 4), probe.calls());
+    try expect.equal(@as(usize, 1), probe.underLock());
     const first = probe.firstOffender().?;
     try testing.expect(first.call == .alloc);
-    try testing.expectEqual(@as(usize, 24), first.len);
+    try expect.equal(@as(usize, 24), first.len);
     try testing.expect(first.stack_len > 0);
-    try testing.expectError(error.TestUnexpectedResult, probe.expectNone());
+    try expect.failure(error.TestUnexpectedResult, probe.expectNone());
 }
 
 test "the first offender is kept, whatever the call" {
@@ -38,13 +39,13 @@ test "the first offender is kept, whatever the call" {
     gpa.free(block);
     try testing.expect(probe.underLock() >= 2);
     try testing.expect(probe.firstOffender().?.call == .alloc);
-    try testing.expectEqual(probe.calls(), probe.underLock());
+    try expect.equal(probe.calls(), probe.underLock());
 }
 
 test "a probe that saw no call fails: the code never reached it" {
     var flag: std.atomic.Value(bool) = .init(false);
     var probe: LockProbe(@TypeOf(flag)) = .init(testing.allocator, &flag);
-    try testing.expectError(error.TestUnexpectedResult, probe.expectNone());
+    try expect.failure(error.TestUnexpectedResult, probe.expectNone());
 }
 
 test "an Io.Mutex is held between lock and unlock" {
@@ -52,13 +53,13 @@ test "an Io.Mutex is held between lock and unlock" {
     var probe: LockProbe(@TypeOf(mutex)) = .init(testing.allocator, &mutex);
     const gpa = probe.allocator();
     gpa.free(try gpa.alloc(u8, 1));
-    try testing.expectEqual(@as(usize, 0), probe.underLock());
+    try expect.equal(@as(usize, 0), probe.underLock());
     try mutex.lock(testing.io);
     gpa.free(try gpa.alloc(u8, 1));
     mutex.unlock(testing.io);
     gpa.free(try gpa.alloc(u8, 1));
-    try testing.expectEqual(@as(usize, 2), probe.underLock());
-    try testing.expectEqual(@as(usize, 6), probe.calls());
+    try expect.equal(@as(usize, 2), probe.underLock());
+    try expect.equal(@as(usize, 6), probe.calls());
 }
 
 test "a std.atomic.Mutex is held between tryLock and unlock" {
@@ -69,7 +70,7 @@ test "a std.atomic.Mutex is held between tryLock and unlock" {
     gpa.free(try gpa.alloc(u8, 1));
     mutex.unlock();
     gpa.free(try gpa.alloc(u8, 1));
-    try testing.expectEqual(@as(usize, 2), probe.underLock());
+    try expect.equal(@as(usize, 2), probe.underLock());
 }
 
 test "an aegis.Guarded is held between acquire and deinit" {
@@ -83,8 +84,8 @@ test "an aegis.Guarded is held between acquire and deinit" {
         gpa.free(try gpa.alloc(u8, 1));
     }
     gpa.free(try gpa.alloc(u8, 1));
-    try testing.expectEqual(@as(usize, 2), probe.underLock());
-    try testing.expectEqual(@as(usize, 4), probe.calls());
+    try expect.equal(@as(usize, 2), probe.underLock());
+    try expect.equal(@as(usize, 4), probe.calls());
 }
 
 test "data written through the probe is the child's" {
@@ -94,7 +95,7 @@ test "data written through the probe is the child's" {
     var list: std.ArrayList(u32) = .empty;
     defer list.deinit(gpa);
     for (0..1000) |i| try list.append(gpa, @intCast(i));
-    for (list.items, 0..) |value, i| try testing.expectEqual(@as(u32, @intCast(i)), value);
+    for (list.items, 0..) |value, i| try expect.equal(@as(u32, @intCast(i)), value);
     try testing.expect(probe.calls() > 0);
 }
 
@@ -110,6 +111,6 @@ test "calls from several threads are counted while the main thread holds the fla
     var threads: [4]std.Thread = undefined;
     for (&threads) |*t| t.* = try std.Thread.spawn(.{}, Worker.run, .{gpa});
     for (threads) |t| t.join();
-    try testing.expectEqual(@as(usize, 800), probe.calls());
-    try testing.expectEqual(@as(usize, 800), probe.underLock());
+    try expect.equal(@as(usize, 800), probe.calls());
+    try expect.equal(@as(usize, 800), probe.underLock());
 }

@@ -6,6 +6,7 @@
 //! bug, and shrinks the schedule that shows it to a handful of choices. The
 //! fixed versions pass.
 const std = @import("std");
+const expect = @import("expect.zig");
 const Io = std.Io;
 const testing = std.testing;
 const shakedown = @import("shakedown.zig");
@@ -90,7 +91,7 @@ fn Journal(comptime Cond: type) type {
             var reader = try io.concurrent(read, .{ &j, io });
             var writer = try io.concurrent(append, .{ &j, io });
             writer.await(io);
-            try testing.expectError(error.Canceled, reader.cancel(io));
+            try expect.failure(error.Canceled, reader.cancel(io));
         }
 
         fn property(_: void, c: *Case) !void {
@@ -103,9 +104,9 @@ fn Journal(comptime Cond: type) type {
 test "0.16's condition loses a cancel to a wake, found and shrunk; 0.17's does not" {
     var report = (try failure(Journal(Condition016).property, 1000)) orelse return error.BugNotFound;
     defer report.deinit();
-    try testing.expectEqual(error.Deadlock, report.err);
+    try expect.equal(error.Deadlock, report.err);
     try testing.expect(decisions(report.tape) <= 6);
-    try testing.expectEqual(@as(?shakedown.CheckReport, null), try failure(Journal(Io.Condition).property, 300));
+    try expect.equal(@as(?shakedown.CheckReport, null), try failure(Journal(Io.Condition).property, 300));
 }
 
 // A consumer checks for work, notes the time, then resets its event and
@@ -165,9 +166,9 @@ const Inbox = struct {
 test "a wake-up lost between a check and a reset, found and shrunk; the fixed inbox passes" {
     var report = (try failure(Inbox.lossy, 1000)) orelse return error.BugNotFound;
     defer report.deinit();
-    try testing.expectEqual(error.Deadlock, report.err);
+    try expect.equal(error.Deadlock, report.err);
     try testing.expect(decisions(report.tape) <= 6);
-    try testing.expectEqual(@as(?shakedown.CheckReport, null), try failure(Inbox.sound, 300));
+    try expect.equal(@as(?shakedown.CheckReport, null), try failure(Inbox.sound, 300));
 }
 
 // Work started with `async`, then waited on through a queue it fills:
@@ -199,9 +200,9 @@ test "async, then a wait on its output, deadlocks when async runs at once" {
                     .deadlock => |r| r,
                     else => return error.TestUnexpectedResult,
                 };
-                try testing.expectEqual(@as(usize, 1), reports.len);
+                try expect.equal(@as(usize, 1), reports.len);
             },
-            else => try testing.expectEqual(Sim.Outcome.finished, outcome),
+            else => try expect.equal(Sim.Outcome.finished, outcome),
         }
     }
 }
@@ -293,9 +294,9 @@ const Stack = struct {
 test "an ABA in a lock-free stack, found and shrunk; a versioned head passes" {
     var report = (try failure(Stack.untagged, 1000)) orelse return error.BugNotFound;
     defer report.deinit();
-    try testing.expectEqual(error.NodeInTwoPlaces, report.err);
+    try expect.equal(error.NodeInTwoPlaces, report.err);
     try testing.expect(decisions(report.tape) <= 6);
-    try testing.expectEqual(@as(?shakedown.CheckReport, null), try failure(Stack.versioned, 300));
+    try expect.equal(@as(?shakedown.CheckReport, null), try failure(Stack.versioned, 300));
 }
 
 // The same bugs under `explore`: each is found within two preemptions, and
@@ -304,20 +305,20 @@ test "an ABA in a lock-free stack, found and shrunk; a versioned head passes" {
 test "explore finds 0.16's lost cancel, and proves 0.17's condition within the bound" {
     var report = (try searched(Journal(Condition016).property, .{})) orelse return error.BugNotFound;
     defer report.deinit();
-    try testing.expectEqual(error.Deadlock, report.err);
-    try testing.expectEqual(@as(?shakedown.CheckReport, null), try searched(Journal(Io.Condition).property, .{}));
+    try expect.equal(error.Deadlock, report.err);
+    try expect.equal(@as(?shakedown.CheckReport, null), try searched(Journal(Io.Condition).property, .{}));
 }
 
 test "explore finds the lost wake-up, and proves the fixed inbox within the bound" {
     var report = (try searched(Inbox.lossy, .{})) orelse return error.BugNotFound;
     defer report.deinit();
-    try testing.expectEqual(error.Deadlock, report.err);
-    try testing.expectEqual(@as(?shakedown.CheckReport, null), try searched(Inbox.sound, .{}));
+    try expect.equal(error.Deadlock, report.err);
+    try expect.equal(@as(?shakedown.CheckReport, null), try searched(Inbox.sound, .{}));
 }
 
 test "explore finds the ABA, and proves the versioned stack within the bound" {
     var report = (try searched(Stack.untagged, .{})) orelse return error.BugNotFound;
     defer report.deinit();
-    try testing.expectEqual(error.NodeInTwoPlaces, report.err);
-    try testing.expectEqual(@as(?shakedown.CheckReport, null), try searched(Stack.versioned, .{}));
+    try expect.equal(error.NodeInTwoPlaces, report.err);
+    try expect.equal(@as(?shakedown.CheckReport, null), try searched(Stack.versioned, .{}));
 }

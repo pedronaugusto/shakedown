@@ -3,6 +3,7 @@
 //! output the fuzz runner takes its findings from. Each takes any bytes and
 //! answers or refuses them, and nothing it answers reaches past its input.
 const std = @import("std");
+const expect = @import("expect.zig");
 const checking = @import("check.zig");
 const gen = @import("gen.zig");
 const Source = @import("Source.zig");
@@ -21,7 +22,7 @@ test "a tape written as text parses back to its choices, and any other text pars
             }.one, c.gpa, .{ .max_len = 32 });
             const text = try c.gpa.print("{f}", .{Source.Tape{ .choices = choices }});
             const back = try Source.Tape.parse(c.gpa, text);
-            try std.testing.expectEqualSlices(u64, choices, back);
+            try expect.equalSlices(u64, choices, back);
             var buffer: [96]u8 = undefined;
             const any = gen.mutated(c.source, &buffer, &.{ text, "0:1:ff", " a:b \n" });
             const parsed = Source.Tape.parse(c.gpa, any) catch |err| switch (err) {
@@ -31,7 +32,7 @@ test "a tape written as text parses back to its choices, and any other text pars
             // What parses is the tape that formats to the same text, spaces aside.
             const again = try c.gpa.print("{f}", .{Source.Tape{ .choices = parsed }});
             const reparsed = try Source.Tape.parse(c.gpa, again);
-            try std.testing.expectEqualSlices(u64, parsed, reparsed);
+            try expect.equalSlices(u64, parsed, reparsed);
         }
     };
     try checking.check(std.testing.allocator, {}, property.body, .{});

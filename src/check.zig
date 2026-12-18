@@ -25,6 +25,7 @@
 //! allocator.
 const builtin = @import("builtin");
 const std = @import("std");
+const expect = @import("expect.zig");
 const Allocator = std.mem.Allocator;
 const Source = @import("Source.zig");
 const Tape = Source.Tape;
@@ -1009,7 +1010,7 @@ test "an input of the fuzzer's ends std.testing.io with it: no thread of it is l
         std.testing.allocator_instance = .init(std.heap.page_allocator, .{});
         try fuzzInput(&runner, .{ .prng = seed });
         try std.testing.expect(std.testing.io_instance.worker_threads.load(.acquire) == null);
-        try std.testing.expectEqual(0, std.testing.allocator_instance.deinit());
+        try expect.equal(0, std.testing.allocator_instance.deinit());
     }
 }
 
@@ -1025,11 +1026,11 @@ fn runsTasks(_: void, c: *Case) !void {
         }
     }.square, .{ sum, i });
     try group.await(std.testing.io);
-    for (sums[0..n], 0..) |sum, i| try std.testing.expectEqual(i * i, sum);
+    for (sums[0..n], 0..) |sum, i| try expect.equal(i * i, sum);
 }
 
 test "case seeds differ by index and repeat by seed" {
-    try std.testing.expectEqual(caseSeed(7, 3), caseSeed(7, 3));
+    try expect.equal(caseSeed(7, 3), caseSeed(7, 3));
     try std.testing.expect(caseSeed(7, 3) != caseSeed(7, 4));
     try std.testing.expect(caseSeed(7, 3) != caseSeed(8, 3));
 }

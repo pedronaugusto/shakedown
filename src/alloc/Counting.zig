@@ -5,6 +5,7 @@
 //! `Counting` serves one thread, or a child that is already serialised by
 //! its caller.
 const std = @import("std");
+const expect = @import("../expect.zig");
 const Alignment = std.mem.Alignment;
 
 const Counting = @This();
@@ -105,31 +106,31 @@ test "counts follow allocation, growth, shrinking and freeing" {
     var counting: Counting = .init(fixed.allocator());
     const gpa = counting.allocator();
     var bytes = try gpa.alloc(u8, 100);
-    try std.testing.expectEqual(@as(usize, 100), counting.live_bytes);
+    try expect.equal(@as(usize, 100), counting.live_bytes);
     const other = try gpa.alloc(u8, 50);
-    try std.testing.expectEqual(@as(usize, 150), counting.peak_bytes);
+    try expect.equal(@as(usize, 150), counting.peak_bytes);
     gpa.free(other);
-    try std.testing.expectEqual(@as(usize, 100), counting.live_bytes);
-    try std.testing.expectEqual(@as(usize, 150), counting.peak_bytes);
+    try expect.equal(@as(usize, 100), counting.live_bytes);
+    try expect.equal(@as(usize, 150), counting.peak_bytes);
     counting.resetPeak();
-    try std.testing.expectEqual(@as(usize, 100), counting.peak_bytes);
+    try expect.equal(@as(usize, 100), counting.peak_bytes);
 
     bytes = try gpa.realloc(bytes, 400);
-    try std.testing.expectEqual(@as(usize, 400), counting.live_bytes);
-    try std.testing.expectEqual(@as(usize, 400), counting.peak_bytes);
+    try expect.equal(@as(usize, 400), counting.live_bytes);
+    try expect.equal(@as(usize, 400), counting.peak_bytes);
     bytes = try gpa.realloc(bytes, 10);
-    try std.testing.expectEqual(@as(usize, 10), counting.live_bytes);
-    try std.testing.expectEqual(@as(usize, 400), counting.peak_bytes);
+    try expect.equal(@as(usize, 10), counting.live_bytes);
+    try expect.equal(@as(usize, 400), counting.peak_bytes);
     gpa.free(bytes);
 
-    try std.testing.expectEqual(@as(usize, 0), counting.live_bytes);
-    try std.testing.expectEqual(@as(u64, 2), counting.allocations);
-    try std.testing.expectEqual(@as(u64, 2), counting.frees);
+    try expect.equal(@as(usize, 0), counting.live_bytes);
+    try expect.equal(@as(u64, 2), counting.allocations);
+    try expect.equal(@as(u64, 2), counting.frees);
     // 100 + 50 + 300 grown; shrinking adds nothing.
-    try std.testing.expectEqual(@as(u64, 450), counting.total_bytes);
+    try expect.equal(@as(u64, 450), counting.total_bytes);
     // The fixed buffer grows and shrinks its last allocation in place.
-    try std.testing.expectEqual(@as(u64, 2), counting.remaps);
-    try std.testing.expectEqual(@as(u64, 0), counting.failed);
+    try expect.equal(@as(u64, 2), counting.remaps);
+    try expect.equal(@as(u64, 0), counting.failed);
 }
 
 test "a refusal is counted and changes nothing else" {
@@ -138,9 +139,9 @@ test "a refusal is counted and changes nothing else" {
     const gpa = counting.allocator();
     const first = try gpa.alloc(u8, 8);
     defer gpa.free(first);
-    try std.testing.expectError(error.OutOfMemory, gpa.alloc(u8, 8));
-    try std.testing.expectEqual(@as(u64, 1), counting.failed);
-    try std.testing.expectEqual(@as(u64, 1), counting.allocations);
-    try std.testing.expectEqual(@as(usize, 8), counting.live_bytes);
-    try std.testing.expectEqual(@as(u64, 8), counting.total_bytes);
+    try expect.failure(error.OutOfMemory, gpa.alloc(u8, 8));
+    try expect.equal(@as(u64, 1), counting.failed);
+    try expect.equal(@as(u64, 1), counting.allocations);
+    try expect.equal(@as(usize, 8), counting.live_bytes);
+    try expect.equal(@as(u64, 8), counting.total_bytes);
 }

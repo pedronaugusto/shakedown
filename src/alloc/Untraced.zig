@@ -9,6 +9,7 @@
 //! traces. `run` hands one to a body, and on a leak runs the body again on a
 //! traced allocator, whose report names each leaked block's allocation.
 const std = @import("std");
+const expect = @import("../expect.zig");
 
 const Untraced = @This();
 
@@ -80,20 +81,20 @@ const Body = struct {
 test "a body that frees what it allocates runs once" {
     var body: Body = .{};
     try run(testing.allocator, &body, Body.run);
-    try testing.expectEqual(@as(u32, 1), body.calls);
+    try expect.equal(@as(u32, 1), body.calls);
 }
 
 test "a leak fails the body and runs it again, traced" {
     // It leaks only the first time, so the traced run logs no leak here.
     var body: Body = .{ .leak_until = 1 };
-    try testing.expectError(error.Leaked, run(testing.allocator, &body, Body.run));
-    try testing.expectEqual(@as(u32, 2), body.calls);
+    try expect.failure(error.Leaked, run(testing.allocator, &body, Body.run));
+    try expect.equal(@as(u32, 2), body.calls);
 }
 
 test "a body's error is returned as it is, its leaks freed and not run again" {
     var body: Body = .{ .leak_until = 1, .fail = true };
-    try testing.expectError(error.Failed, run(testing.allocator, &body, Body.run));
-    try testing.expectEqual(@as(u32, 1), body.calls);
+    try expect.failure(error.Failed, run(testing.allocator, &body, Body.run));
+    try expect.equal(@as(u32, 1), body.calls);
 }
 
 test "deinit counts the blocks still live and frees them" {
@@ -104,5 +105,5 @@ test "deinit counts the blocks still live and frees them" {
     _ = kept;
     const freed = try gpa.alloc(u8, 3);
     gpa.free(freed);
-    try testing.expectEqual(@as(usize, 2), u.deinit());
+    try expect.equal(@as(usize, 2), u.deinit());
 }

@@ -7,6 +7,7 @@
 //! on a threaded base may share a counter; the order they take steps in is
 //! then the order the base ran them in.
 const std = @import("std");
+const expect = @import("expect.zig");
 const aegis = @import("aegis");
 const wide = @import("wide.zig");
 
@@ -39,10 +40,10 @@ pub fn reset(s: *Steps) void {
 
 test "steps count from zero, and peeking takes none" {
     var s: Steps = .init();
-    try std.testing.expectEqual(@as(u64, 0), s.peek());
-    try std.testing.expectEqual(@as(u64, 0), s.take());
-    try std.testing.expectEqual(@as(u64, 1), s.take());
-    try std.testing.expectEqual(@as(u64, 2), s.peek());
+    try expect.equal(@as(u64, 0), s.peek());
+    try expect.equal(@as(u64, 0), s.take());
+    try expect.equal(@as(u64, 1), s.take());
+    try expect.equal(@as(u64, 2), s.peek());
     s.reset();
-    try std.testing.expectEqual(@as(u64, 0), s.take());
+    try expect.equal(@as(u64, 0), s.take());
 }

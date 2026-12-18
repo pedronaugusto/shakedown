@@ -4,6 +4,7 @@
 //! they are built on. aegis's own tests run on this package's simulation,
 //! so a flaw common to both must not be able to confirm itself.
 const std = @import("std");
+const expect = @import("expect.zig");
 const Io = std.Io;
 const testing = std.testing;
 const shakedown = @import("shakedown.zig");
@@ -27,8 +28,8 @@ fn hashOf(value: anytype) u64 {
 }
 
 test "an event with typed ids is laid out and hashed as one with plain integers" {
-    try testing.expectEqual(@sizeOf(PlainEvent), @sizeOf(Sim.Event));
-    try testing.expectEqual(@alignOf(PlainEvent), @alignOf(Sim.Event));
+    try expect.equal(@sizeOf(PlainEvent), @sizeOf(Sim.Event));
+    try expect.equal(@alignOf(PlainEvent), @alignOf(Sim.Event));
     var prng: std.Random.DefaultPrng = .init(testing.random_seed);
     const random = prng.random();
     for (0..200) |_| {
@@ -38,7 +39,7 @@ test "an event with typed ids is laid out and hashed as one with plain integers"
         const outcome = random.int(u64);
         const typed: Sim.Event = .{ .call = .async, .task = .fromRaw(task), .node = .fromRaw(node), .decision = decision, .outcome = outcome };
         const plain: PlainEvent = .{ .call = .async, .task = task, .node = node, .decision = decision, .outcome = outcome };
-        try testing.expectEqual(hashOf(plain), hashOf(typed));
+        try expect.equal(hashOf(plain), hashOf(typed));
     }
 }
 
@@ -58,7 +59,7 @@ test "task ids are issued from 1 in the order tasks start, whatever the schedule
         for (0..4) |seed| {
             const sim = try Sim.init(testing.allocator, .{ .seed = seed, .trace = .all, .yield_per_million = 100_000 });
             defer sim.deinit();
-            try testing.expectEqual(Sim.Outcome.finished, sim.run(spawnAll, .{ sim.io(), children }));
+            try expect.equal(Sim.Outcome.finished, sim.run(spawnAll, .{ sim.io(), children }));
             // The model: the root is task 1 and its children are 2, 3, ...
             // in the order `concurrent` returned them.
             var next_child: u64 = 2;
@@ -67,12 +68,12 @@ test "task ids are issued from 1 in the order tasks start, whatever the schedule
             for (sim.trace().records()) |record| {
                 try seen.put(testing.allocator, record.event.task.raw(), {});
                 if (record.event.call == .groupConcurrent) {
-                    try testing.expectEqual(next_child, record.event.outcome);
+                    try expect.equal(next_child, record.event.outcome);
                     next_child += 1;
                 }
             }
-            try testing.expectEqual(@as(u64, children) + 2, next_child);
-            try testing.expectEqual(@as(u32, children) + 1, seen.count());
+            try expect.equal(@as(u64, children) + 2, next_child);
+            try expect.equal(@as(u32, children) + 1, seen.count());
             var id: u32 = 1;
             while (id <= children + 1) : (id += 1) try testing.expect(seen.contains(id));
         }
@@ -127,9 +128,9 @@ test "the oldest freed blocks go back exactly when the held space passes the lim
                     var held = q.state.acquire();
                     defer held.deinit();
                     const state = held.value();
-                    try testing.expectEqual(model.total, state.quarantined);
+                    try expect.equal(model.total, state.quarantined);
                     // What the quarantine still maps: the blocks not freed yet and those it holds.
-                    try testing.expectEqual(live.items.len + model.count(), state.mappings.count());
+                    try expect.equal(live.items.len + model.count(), state.mappings.count());
                 }
             }
             for (live.items) |block| gpa.free(block);

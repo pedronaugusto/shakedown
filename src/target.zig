@@ -11,6 +11,7 @@
 //! mean, so it steers a property's inputs and its simulation's schedules,
 //! faults and latencies alike.
 const std = @import("std");
+const expect = @import("expect.zig");
 const Allocator = std.mem.Allocator;
 const Source = @import("Source.zig");
 const Tape = Source.Tape;
@@ -400,7 +401,7 @@ test "a climb raises each choice as far as the score keeps rising, and lengthens
     defer start.deinit(gpa);
     var budget: u32 = 2_000;
     // It makes its hundred rises before its replays run out.
-    try std.testing.expectEqual(Climbed.improved, try climb(gpa, &start, p.probe(), &budget));
+    try expect.equal(Climbed.improved, try climb(gpa, &start, p.probe(), &budget));
     try std.testing.expect(budget > 0);
     // The list grew past its two bytes, both raised to 255.
     try std.testing.expect(p.top > 4 * 255);
@@ -414,15 +415,15 @@ test "a climb stops at the replay that fails, and when its replays run out" {
     defer start.deinit(gpa);
     p.fails_at = 400;
     var budget: u32 = 10_000;
-    try std.testing.expectEqual(Climbed.failed, try climb(gpa, &start, p.probe(), &budget));
+    try expect.equal(Climbed.failed, try climb(gpa, &start, p.probe(), &budget));
     try std.testing.expect(budget > 10_000 - 10);
 
     p.fails_at = std.math.maxInt(u64);
     p.runs = 0;
     var few: u32 = 3;
-    try std.testing.expectEqual(Climbed.spent, try climb(gpa, &start, p.probe(), &few));
-    try std.testing.expectEqual(@as(u32, 0), few);
-    try std.testing.expectEqual(@as(u32, 3), p.runs);
+    try expect.equal(Climbed.spent, try climb(gpa, &start, p.probe(), &few));
+    try expect.equal(@as(u32, 0), few);
+    try expect.equal(@as(u32, 3), p.runs);
 }
 
 /// A probe for the tests: a list of bytes in spans, as `gen.slice` draws
@@ -455,10 +456,10 @@ test "a climb first writes a list's elements twice, in one replay" {
     const ran = try ListProbe.run(&p, &.{ 999_999, 3, 999_999, 10, 999_999, 7, 0 });
     var start: Best = try .of(gpa, ran.ran.score.?, ran.ran.tape);
     defer start.deinit(gpa);
-    try std.testing.expectEqual(@as(f64, 20), start.score);
+    try expect.equal(@as(f64, 20), start.score);
     var budget: u32 = 1;
-    try std.testing.expectEqual(Climbed.spent, try climb(gpa, &start, .{ .ctx = &p, .run = ListProbe.run }, &budget));
-    try std.testing.expectEqual(@as(f64, 40), p.top);
+    try expect.equal(Climbed.spent, try climb(gpa, &start, .{ .ctx = &p, .run = ListProbe.run }, &budget));
+    try expect.equal(@as(f64, 40), p.top);
 }
 
 /// A probe whose score is the first choice alone, below 1000, and whose
@@ -486,7 +487,7 @@ test "a climb at its maximum is flat, within each choice's bound, and pays a few
     defer start.deinit(gpa);
     p.runs = 0;
     var budget: u32 = 10_000;
-    try std.testing.expectEqual(Climbed.flat, try climb(gpa, &start, .{ .ctx = &p, .run = FirstProbe.run }, &budget));
+    try expect.equal(Climbed.flat, try climb(gpa, &start, .{ .ctx = &p, .run = FirstProbe.run }, &budget));
     // The first choice is at its bound; each direction of each choice is a
     // jump and a step, at most.
     try std.testing.expect(p.runs <= 2 * 2 * 2);
@@ -500,18 +501,18 @@ test "a label keeps its highest score in a case, and its best is the highest cas
     try t.observe(3, "depth");
     try t.observe(7, "depth");
     try t.observe(1, "depth");
-    try std.testing.expectEqual(@as(?f64, 7), t.reported(0));
+    try expect.equal(@as(?f64, 7), t.reported(0));
     try t.record(.{ .choices = &.{ 5, 5 }, .bounds = &.{ 9, 9 } });
     t.startCase();
-    try std.testing.expectEqual(@as(?f64, null), t.reported(0));
+    try expect.equal(@as(?f64, null), t.reported(0));
     try t.observe(7, "depth");
     try t.record(.{ .choices = &.{ 5, 4 }, .bounds = &.{ 9, 9 } });
-    try std.testing.expectEqualSlices(u64, &.{ 5, 4 }, t.best.items[0].?.choices);
+    try expect.equalSlices(u64, &.{ 5, 4 }, t.best.items[0].?.choices);
     t.startCase();
     try t.observe(6, "depth");
     try t.observe(1, "other");
     try t.record(.{ .choices = &.{1}, .bounds = &.{9} });
-    try std.testing.expectEqual(@as(f64, 7), t.best.items[0].?.score);
-    try std.testing.expectEqual(@as(f64, 1), t.best.items[1].?.score);
+    try expect.equal(@as(f64, 7), t.best.items[0].?.score);
+    try expect.equal(@as(f64, 1), t.best.items[1].?.score);
     try std.testing.expect(t.any());
 }

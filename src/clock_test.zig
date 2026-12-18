@@ -1,6 +1,7 @@
 //! `Clock` from outside, with real tasks waiting on it.
 const builtin = @import("builtin");
 const std = @import("std");
+const expect = @import("expect.zig");
 const Io = std.Io;
 const testing = std.testing;
 const Clock = @import("shakedown.zig").Clock;
@@ -21,13 +22,13 @@ test "a sleep ends when the clock reaches it, and not before" {
     var task = try io.concurrent(sleepFor, .{ io, .fromSeconds(3600), .awake });
     defer _ = task.cancel(io) catch {};
     try clock.awaitArmed(1, patience);
-    try testing.expectEqual(@as(?Io.Clock.Timestamp, .{ .raw = start.addDuration(.fromSeconds(3600)), .clock = .awake }), clock.nextDeadline());
+    try expect.equal(@as(?Io.Clock.Timestamp, .{ .raw = start.addDuration(.fromSeconds(3600)), .clock = .awake }), clock.nextDeadline());
     clock.advance(.fromSeconds(3599));
-    try testing.expectEqual(@as(usize, 1), clock.armed());
-    try testing.expectEqual(@as(?Io.Duration, .fromSeconds(1)), clock.advanceToNext());
+    try expect.equal(@as(usize, 1), clock.armed());
+    try expect.equal(@as(?Io.Duration, .fromSeconds(1)), clock.advanceToNext());
     try task.await(io);
-    try testing.expectEqual(@as(usize, 0), clock.armed());
-    try testing.expectEqual(@as(i96, 3600 * std.time.ns_per_s), start.durationTo(Io.Timestamp.now(io, .awake)).nanoseconds);
+    try expect.equal(@as(usize, 0), clock.armed());
+    try expect.equal(@as(i96, 3600 * std.time.ns_per_s), start.durationTo(Io.Timestamp.now(io, .awake)).nanoseconds);
 }
 
 test "a canceled sleep returns Canceled and disarms its timer" {
@@ -35,9 +36,9 @@ test "a canceled sleep returns Canceled and disarms its timer" {
     const io = clock.io();
     var task = try io.concurrent(sleepFor, .{ io, .fromSeconds(60), .awake });
     try clock.awaitArmed(1, patience);
-    try testing.expectError(error.Canceled, task.cancel(io));
-    try testing.expectEqual(@as(usize, 0), clock.armed());
-    try testing.expectEqual(@as(?Io.Duration, null), clock.advanceToNext());
+    try expect.failure(error.Canceled, task.cancel(io));
+    try expect.equal(@as(usize, 0), clock.armed());
+    try expect.equal(@as(?Io.Duration, null), clock.advanceToNext());
 }
 
 test "a sleep already due returns at once and arms nothing" {
@@ -46,7 +47,7 @@ test "a sleep already due returns at once and arms nothing" {
     try io.sleep(.zero, .awake);
     try io.sleep(.fromSeconds(-1), .boot);
     try Io.Clock.Timestamp.wait(.{ .raw = .fromNanoseconds(0), .clock = .real }, io);
-    try testing.expectEqual(@as(usize, 0), clock.armed());
+    try expect.equal(@as(usize, 0), clock.armed());
 }
 
 test "a canceled task whose timed waits are already due is told it is canceled" {
@@ -55,7 +56,7 @@ test "a canceled task whose timed waits are already due is told it is canceled" 
     var started: std.atomic.Value(u32) = .init(0);
     var task = try io.concurrent(waitDueUntilCanceled, .{ io, &started });
     while (started.load(.acquire) == 0) std.Thread.yield() catch std.atomic.spinLoopHint();
-    try testing.expectError(error.Canceled, task.cancel(io));
+    try expect.failure(error.Canceled, task.cancel(io));
 }
 
 /// Waits on a word nobody wakes with a deadline already past, over and over:
@@ -83,9 +84,9 @@ test "a timed wait times out when the clock reaches its deadline" {
     var task = try io.concurrent(waitEvent, .{ io, &event, .{ .duration = .{ .raw = .fromMilliseconds(250), .clock = .awake } } });
     try clock.awaitArmed(1, patience);
     clock.advance(.fromMilliseconds(249));
-    try testing.expectEqual(@as(usize, 1), clock.armed());
+    try expect.equal(@as(usize, 1), clock.armed());
     clock.advance(.fromMilliseconds(1));
-    try testing.expectError(error.Timeout, task.await(io));
+    try expect.failure(error.Timeout, task.await(io));
 }
 
 test "a timed wait woken before its deadline returns at once, and its timer goes" {
@@ -96,7 +97,7 @@ test "a timed wait woken before its deadline returns at once, and its timer goes
     try clock.awaitArmed(1, patience);
     event.set(io);
     try task.await(io);
-    try testing.expectEqual(@as(usize, 0), clock.armed());
+    try expect.equal(@as(usize, 0), clock.armed());
 }
 
 test "suspend moves boot and real time but not awake time" {
@@ -111,10 +112,10 @@ test "suspend moves boot and real time but not awake time" {
     try clock.awaitArmed(2, patience);
     clock.suspendFor(.fromSeconds(3600));
     try on_boot.await(io);
-    try testing.expectEqual(awake, Io.Timestamp.now(io, .awake));
-    try testing.expectEqual(@as(i96, 3600 * std.time.ns_per_s), boot.durationTo(Io.Timestamp.now(io, .boot)).nanoseconds);
-    try testing.expectEqual(@as(i96, 3600 * std.time.ns_per_s), real.durationTo(Io.Timestamp.now(io, .real)).nanoseconds);
-    try testing.expectEqual(@as(usize, 1), clock.armed());
+    try expect.equal(awake, Io.Timestamp.now(io, .awake));
+    try expect.equal(@as(i96, 3600 * std.time.ns_per_s), boot.durationTo(Io.Timestamp.now(io, .boot)).nanoseconds);
+    try expect.equal(@as(i96, 3600 * std.time.ns_per_s), real.durationTo(Io.Timestamp.now(io, .real)).nanoseconds);
+    try expect.equal(@as(usize, 1), clock.armed());
     clock.advance(.fromSeconds(60));
     try on_awake.await(io);
 }
@@ -129,21 +130,21 @@ test "a backward step of real time moves only real time and delays real-time tim
     defer _ = task.cancel(io) catch {};
     try clock.awaitArmed(1, patience);
     clock.stepReal(real.subDuration(.fromSeconds(50)));
-    try testing.expectEqual(awake, Io.Timestamp.now(io, .awake));
-    try testing.expectEqual(real.subDuration(.fromSeconds(50)), Io.Timestamp.now(io, .real));
+    try expect.equal(awake, Io.Timestamp.now(io, .awake));
+    try expect.equal(real.subDuration(.fromSeconds(50)), Io.Timestamp.now(io, .real));
     clock.advance(.fromSeconds(59));
-    try testing.expectEqual(@as(usize, 1), clock.armed());
+    try expect.equal(@as(usize, 1), clock.armed());
     clock.stepReal(real.addDuration(.fromSeconds(10)));
     try task.await(io);
-    try testing.expectEqual(awake.addDuration(.fromSeconds(59)), Io.Timestamp.now(io, .awake));
+    try expect.equal(awake.addDuration(.fromSeconds(59)), Io.Timestamp.now(io, .awake));
 }
 
 test "CPU clocks are frozen, or the base's" {
     var frozen: Clock = .init(testing.io, .{});
     const a = Io.Timestamp.now(frozen.io(), .cpu_process);
     frozen.advance(.fromSeconds(1));
-    try testing.expectEqual(a, Io.Timestamp.now(frozen.io(), .cpu_thread));
-    try testing.expectEqual(@as(i96, 1), (try Io.Clock.resolution(.cpu_process, frozen.io())).nanoseconds);
+    try expect.equal(a, Io.Timestamp.now(frozen.io(), .cpu_thread));
+    try expect.equal(@as(i96, 1), (try Io.Clock.resolution(.cpu_process, frozen.io())).nanoseconds);
     // A deadline a frozen clock has already reached is due at once.
     try frozen.io().sleep(.zero, .cpu_process);
 
@@ -162,14 +163,14 @@ test "CPU clocks are frozen, or the base's" {
 
 test "awaitArmed gives up after its timeout, a duration or a deadline on the base" {
     var clock: Clock = .init(testing.io, .{});
-    try testing.expectError(error.Timeout, clock.awaitArmed(1, .{ .duration = .{ .raw = .fromMilliseconds(5), .clock = .awake } }));
+    try expect.failure(error.Timeout, clock.awaitArmed(1, .{ .duration = .{ .raw = .fromMilliseconds(5), .clock = .awake } }));
 
     // One deadline shared by several waits, on the base and not on the
     // clock: moving the clock past it does not end the wait early.
     const deadline: Io.Timeout = .{ .deadline = .fromNow(testing.io, .{ .raw = .fromMilliseconds(20), .clock = .awake }) };
     clock.advance(.fromSeconds(3600));
-    try testing.expectError(error.Timeout, clock.awaitArmed(1, deadline));
-    try testing.expectError(error.Timeout, clock.awaitArmed(1, deadline));
+    try expect.failure(error.Timeout, clock.awaitArmed(1, deadline));
+    try expect.failure(error.Timeout, clock.awaitArmed(1, deadline));
     try testing.expect(deadline.deadline.compare(.lte, .now(testing.io, .awake)));
 }
 
@@ -190,12 +191,12 @@ test "a barrier and an advance step a task through its sleeps one by one" {
     var task = try io.concurrent(ticker, .{ io, &ticks, 5 });
     for (0..5) |i| {
         try clock.awaitArmed(1, patience);
-        try testing.expectEqual(@as(u32, @intCast(i)), ticks.load(.acquire));
+        try expect.equal(@as(u32, @intCast(i)), ticks.load(.acquire));
         clock.advance(.fromSeconds(1));
         // The task may not have counted yet; it has once it sleeps again or ends.
     }
     try task.await(io);
-    try testing.expectEqual(@as(u32, 5), ticks.load(.acquire));
+    try expect.equal(@as(u32, 5), ticks.load(.acquire));
 }
 
 fn readWithin(io: Io, file: Io.File, timeout: Io.Timeout) Io.Batch.AwaitConcurrentError!usize {
@@ -226,13 +227,13 @@ test "a batch wait with a deadline times out on the clock, and completes when it
     var silent = try io.concurrent(readWithin, .{ io, read_end, timeout });
     try clock.awaitArmed(1, patience);
     clock.advance(.fromMilliseconds(30));
-    try testing.expectError(error.Timeout, silent.await(io));
+    try expect.failure(error.Timeout, silent.await(io));
 
     var answered = try io.concurrent(readWithin, .{ io, read_end, timeout });
     try clock.awaitArmed(1, patience);
     try write_end.writeStreamingAll(testing.io, "ping");
-    try testing.expectEqual(@as(usize, 4), try answered.await(io));
-    try testing.expectEqual(@as(usize, 0), clock.armed());
+    try expect.equal(@as(usize, 4), try answered.await(io));
+    try expect.equal(@as(usize, 0), clock.armed());
 }
 
 /// A tick of five milliseconds until fifty have passed on the clock, as an
@@ -250,8 +251,8 @@ test "auto: each sleep returns at once, its deadline reached and as late as aske
     const start = on_time.read(.awake);
     var sleeps: u32 = 0;
     try tickFor(on_time.io(), &sleeps);
-    try testing.expectEqual(@as(u32, 10), sleeps);
-    try testing.expectEqual(Io.Duration.fromMilliseconds(50), start.durationTo(on_time.read(.awake)));
+    try expect.equal(@as(u32, 10), sleeps);
+    try expect.equal(Io.Duration.fromMilliseconds(50), start.durationTo(on_time.read(.awake)));
 
     // Each five-millisecond tick resumes twenty-five late: two ticks pass
     // the fifty.
@@ -259,9 +260,9 @@ test "auto: each sleep returns at once, its deadline reached and as late as aske
     sleeps = 0;
     const late_start = late.read(.awake);
     try tickFor(late.io(), &sleeps);
-    try testing.expectEqual(@as(u32, 2), sleeps);
-    try testing.expectEqual(Io.Duration.fromMilliseconds(60), late_start.durationTo(late.read(.awake)));
-    try testing.expectEqual(@as(usize, 0), late.armed());
+    try expect.equal(@as(u32, 2), sleeps);
+    try expect.equal(Io.Duration.fromMilliseconds(60), late_start.durationTo(late.read(.awake)));
+    try expect.equal(@as(usize, 0), late.armed());
 }
 
 test "auto: a timed futex wait and a batch wait time out at once, on the clock" {
@@ -269,8 +270,8 @@ test "auto: a timed futex wait and a batch wait time out at once, on the clock" 
     const io = clock.io();
     const start = clock.read(.awake);
     var event: Io.Event = .unset;
-    try testing.expectError(error.Timeout, event.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(30), .clock = .awake } }));
-    try testing.expectEqual(Io.Duration.fromSeconds(30), start.durationTo(clock.read(.awake)));
+    try expect.failure(error.Timeout, event.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(30), .clock = .awake } }));
+    try expect.equal(Io.Duration.fromSeconds(30), start.durationTo(clock.read(.awake)));
     if (builtin.target.os.tag == .windows) return; // a pipe read is not a pollable batch operation there
     const fds = try Io.Threaded.pipe2(.{});
     const read_end: Io.File = .{ .handle = fds[0], .flags = .{ .nonblocking = false } };
@@ -279,9 +280,9 @@ test "auto: a timed futex wait and a batch wait time out at once, on the clock" 
     defer write_end.close(testing.io);
     // An hour on the clock, and no real time: the wait looks once.
     const real_start = Io.Timestamp.now(testing.io, .awake);
-    try testing.expectError(error.Timeout, readWithin(io, read_end, .{ .duration = .{ .raw = .fromSeconds(3600), .clock = .awake } }));
+    try expect.failure(error.Timeout, readWithin(io, read_end, .{ .duration = .{ .raw = .fromSeconds(3600), .clock = .awake } }));
     try testing.expect(real_start.durationTo(.now(testing.io, .awake)).nanoseconds < std.time.ns_per_s);
-    try testing.expectEqual(Io.Duration.fromSeconds(3630), start.durationTo(clock.read(.awake)));
+    try expect.equal(Io.Duration.fromSeconds(3630), start.durationTo(clock.read(.awake)));
 }
 
 test "a thousand timed waits each time out on the advance that reaches their deadline, and none looks before it" {
@@ -306,14 +307,14 @@ test "a thousand timed waits each time out on the advance that reaches their dea
     for (&handles) |*h| h.* = try std.Thread.spawn(.{ .stack_size = 256 * 1024 }, waitOnce, .{ clock.io(), &ended, &timeouts });
     try clock.awaitArmed(count, .none);
     clock.advance(.fromNanoseconds(std.time.ns_per_s - 1));
-    try testing.expectEqual(@as(usize, count), clock.armed());
-    try testing.expectEqual(@as(u32, 0), ended.load(.acquire));
+    try expect.equal(@as(usize, count), clock.armed());
+    try expect.equal(@as(u32, 0), ended.load(.acquire));
     clock.advance(.fromNanoseconds(1));
-    try testing.expectEqual(@as(usize, 0), clock.armed());
+    try expect.equal(@as(usize, 0), clock.armed());
     // The clock moves no more: that advance woke every one of them.
     for (handles) |h| h.join();
-    try testing.expectEqual(@as(u32, count), timeouts.load(.acquire));
-    try testing.expectEqual(@as(u32, 0), base.state.timed.load(.acquire));
+    try expect.equal(@as(u32, count), timeouts.load(.acquire));
+    try expect.equal(@as(u32, 0), base.state.timed.load(.acquire));
 }
 
 fn waitOnce(io: Io, ended: *std.atomic.Value(u32), timeouts: *std.atomic.Value(u32)) void {
@@ -362,7 +363,7 @@ test "no timed wait hangs or times out early while the clock moves from another 
         if (limit.compare(.lte, .now(testing.io, .awake))) return error.WaiterHung;
     }
     for (handles) |h| h.join();
-    try testing.expectEqual(@as(u32, 0), early.load(.acquire));
+    try expect.equal(@as(u32, 0), early.load(.acquire));
     try testing.expect(waits.load(.acquire) >= threads);
 }
 

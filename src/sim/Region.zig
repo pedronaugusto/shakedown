@@ -12,6 +12,7 @@
 //! Not thread-safe: a simulation runs one task at a time.
 const builtin = @import("builtin");
 const std = @import("std");
+const expect = @import("../expect.zig");
 const Alignment = std.mem.Alignment;
 const windows = std.os.windows;
 
@@ -217,11 +218,11 @@ test "the same allocations give the same addresses in a fresh region" {
         for (&blocks, 0..) |*b, i| b.* = try gpa.alloc(u8, 10 + i * 4000);
         gpa.free(blocks[3]);
         const again = try gpa.alloc(u8, 10 + 3 * 4000);
-        try std.testing.expectEqual(blocks[3].ptr, again.ptr);
+        try expect.equal(blocks[3].ptr, again.ptr);
         for (run, blocks) |*a, b| a.* = @intFromPtr(b.ptr);
         try std.testing.expect(r.atFixedAddress());
     }
-    try std.testing.expectEqualSlices(usize, &firsts[0], &firsts[1]);
+    try expect.equalSlices(usize, &firsts[0], &firsts[1]);
 }
 
 test "classes, alignment, resizes and large blocks" {

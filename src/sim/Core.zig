@@ -13,6 +13,7 @@
 //! a run's tasks exist: timers, futex waits and run queue slots live in the
 //! tasks, and finished tasks are kept, with their stacks, for the next.
 const std = @import("std");
+const expect = @import("../expect.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const aegis = @import("aegis");
@@ -1550,9 +1551,9 @@ test "task ids run out as an error that leaves the issuer where it was" {
     }.run };
     c.next_id = .init(std.math.maxInt(u32) - 1);
     const last = try c.spawn(job, &.{}, .@"1", 0, .@"1", .parked);
-    try std.testing.expectEqual(ids.TaskId.fromRaw(std.math.maxInt(u32)), last.id);
-    try std.testing.expectError(error.SystemResources, c.spawn(job, &.{}, .@"1", 0, .@"1", .parked));
-    try std.testing.expectError(error.SystemResources, c.spawn(job, &.{}, .@"1", 0, .@"1", .parked));
-    try std.testing.expectEqual(@as(u32, 1), c.live);
+    try expect.equal(ids.TaskId.fromRaw(std.math.maxInt(u32)), last.id);
+    try expect.failure(error.SystemResources, c.spawn(job, &.{}, .@"1", 0, .@"1", .parked));
+    try expect.failure(error.SystemResources, c.spawn(job, &.{}, .@"1", 0, .@"1", .parked));
+    try expect.equal(@as(u32, 1), c.live);
     try std.testing.expect(c.next_id == ids.TaskIssuer.init(std.math.maxInt(u32)));
 }

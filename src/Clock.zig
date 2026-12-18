@@ -23,6 +23,7 @@
 //! it, as std asks of any futex: a wake sent straight to the base does not
 //! reach it. A `Clock` must not move once `io` has been called.
 const std = @import("std");
+const expect = @import("expect.zig");
 const aegis = @import("aegis");
 const wide = @import("wide.zig");
 const Io = std.Io;
@@ -618,14 +619,14 @@ test "a fired timer is out of the set, and an expired one is never armed" {
     const start = l.state.clocks[0].load(.acquire);
     try std.testing.expect(!arm(l, &t, start));
     try std.testing.expect(arm(l, &t, start.saturatingAdd(.fromRaw(5))));
-    try std.testing.expectEqual(@as(usize, 1), clock.armed());
+    try expect.equal(@as(usize, 1), clock.armed());
     clock.advance(.fromNanoseconds(4));
-    try std.testing.expectEqual(Progress.armed, t.state.load(.acquire));
+    try expect.equal(Progress.armed, t.state.load(.acquire));
     clock.advance(.fromNanoseconds(1));
-    try std.testing.expectEqual(Progress.fired, t.state.load(.acquire));
-    try std.testing.expectEqual(@as(usize, 0), clock.armed());
+    try expect.equal(Progress.fired, t.state.load(.acquire));
+    try expect.equal(@as(usize, 0), clock.armed());
     disarm(l, &t);
-    try std.testing.expectEqual(@as(usize, 0), clock.armed());
+    try expect.equal(@as(usize, 0), clock.armed());
 }
 
 test "timers fire in the order the clocks reach them, ties in arming order" {
@@ -648,17 +649,17 @@ test "timers fire in the order the clocks reach them, ties in arming order" {
         t.* = .{ .clock = p.clock };
         try std.testing.expect(arm(l, t, p.deadline));
     }
-    try std.testing.expectEqual(@as(usize, 6), clock.armed());
-    try std.testing.expectEqual(Io.Clock.real, clock.nextDeadline().?.clock);
+    try expect.equal(@as(usize, 6), clock.armed());
+    try expect.equal(Io.Clock.real, clock.nextDeadline().?.clock);
     clock.advance(.fromNanoseconds(30));
-    try std.testing.expectEqual(@as(usize, 1), clock.armed());
+    try expect.equal(@as(usize, 1), clock.armed());
     const order = [_]usize{ 1, 2, 3, 0, 5 };
     for (order, 0..) |index, rank| {
-        try std.testing.expectEqual(Progress.fired, timers[index].state.load(.acquire));
-        try std.testing.expectEqual(@as(u64, rank), timers[index].rank);
+        try expect.equal(Progress.fired, timers[index].state.load(.acquire));
+        try expect.equal(@as(u64, rank), timers[index].rank);
     }
-    try std.testing.expectEqual(@as(?Io.Duration, .fromNanoseconds(20)), clock.advanceToNext());
-    try std.testing.expectEqual(@as(?Io.Duration, null), clock.advanceToNext());
+    try expect.equal(@as(?Io.Duration, .fromNanoseconds(20)), clock.advanceToNext());
+    try expect.equal(@as(?Io.Duration, null), clock.advanceToNext());
 }
 
 /// A base that does something to the clock in the gap between a wait's look at its timer and its
@@ -722,15 +723,15 @@ test "a timed futex wait misses no wake, advance or cancel that lands before it 
         var base: Gap.Base = .init(std.testing.io, .{ .clock = &clock, .word = &word, .acts = case.acts });
         clock = .init(base.io(), .{});
         const result = clock.io().futexWaitTimeout(u32, &word, 0, .{ .duration = .{ .raw = .fromSeconds(1), .clock = .awake } });
-        try std.testing.expectEqual(case.canceled, if (result) |_| false else |_| true);
-        try std.testing.expectEqual(@as(usize, 0), base.state.acts.len);
-        try std.testing.expectEqual(case.recanceled, base.state.recanceled);
-        try std.testing.expectEqual(@as(usize, 0), base.state.rechecks);
-        try std.testing.expectEqual(@as(usize, 0), clock.armed());
-        try std.testing.expectEqual(Armed.fromRaw(0), clock.layer.state.parked.load(.acquire));
+        try expect.equal(case.canceled, if (result) |_| false else |_| true);
+        try expect.equal(@as(usize, 0), base.state.acts.len);
+        try expect.equal(case.recanceled, base.state.recanceled);
+        try expect.equal(@as(usize, 0), base.state.rechecks);
+        try expect.equal(@as(usize, 0), clock.armed());
+        try expect.equal(Armed.fromRaw(0), clock.layer.state.parked.load(.acquire));
         var held = acquire(&clock.layer);
         defer held.deinit(clock.layer.base);
-        for (held.value().parked) |bucket| try std.testing.expectEqual(null, bucket.first);
+        for (held.value().parked) |bucket| try expect.equal(null, bucket.first);
     }
 }
 
@@ -759,12 +760,12 @@ test "a wake goes to the timed waits on its word, the longest parked first, and 
     }
     const clock_io = clock.io();
     clock_io.vtable.futexWake(clock_io.userdata, &words[0], 2);
-    for (timers, [_]Progress{ .woken, .armed, .woken, .armed }) |timer, progress| try std.testing.expectEqual(progress, timer.state.load(.acquire));
-    try std.testing.expectEqual(@as(u32, 0), base.state.left);
+    for (timers, [_]Progress{ .woken, .armed, .woken, .armed }) |timer, progress| try expect.equal(progress, timer.state.load(.acquire));
+    try expect.equal(@as(u32, 0), base.state.left);
     clock_io.vtable.futexWake(clock_io.userdata, &words[0], 5);
-    try std.testing.expectEqual(Progress.woken, timers[3].state.load(.acquire));
-    try std.testing.expectEqual(Progress.armed, timers[1].state.load(.acquire));
-    try std.testing.expectEqual(@as(u32, 4), base.state.left);
+    try expect.equal(Progress.woken, timers[3].state.load(.acquire));
+    try expect.equal(Progress.armed, timers[1].state.load(.acquire));
+    try expect.equal(@as(u32, 4), base.state.left);
     for (&timers) |*timer| disarm(l, timer);
-    try std.testing.expectEqual(@as(usize, 0), clock.armed());
+    try expect.equal(@as(usize, 0), clock.armed());
 }

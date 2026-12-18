@@ -2,6 +2,7 @@
 //! run ends in, and runs that repeat from their seed on every executor.
 const builtin = @import("builtin");
 const std = @import("std");
+const expect = @import("expect.zig");
 const Io = std.Io;
 const testing = std.testing;
 const shakedown = @import("shakedown.zig");
@@ -17,8 +18,8 @@ test "an hour of sleep takes no real time and moves every clock by an hour" {
     defer sim.deinit();
     const before = sim.now(.real);
     const outcome = sim.run(sleepHour, .{sim.io()});
-    try testing.expectEqual(Sim.Outcome.finished, outcome);
-    try testing.expectEqual(@as(i96, 3600 * std.time.ns_per_s), before.durationTo(sim.now(.real)).nanoseconds);
+    try expect.equal(Sim.Outcome.finished, outcome);
+    try expect.equal(@as(i96, 3600 * std.time.ns_per_s), before.durationTo(sim.now(.real)).nanoseconds);
 }
 
 const PingPong = struct {
@@ -45,8 +46,8 @@ test "a concurrent task and its awaiter hand off through events" {
         const sim = try Sim.init(testing.allocator, .{ .executor = executor, .seed = 3 });
         defer sim.deinit();
         var p: PingPong = .{};
-        try testing.expectEqual(Sim.Outcome.finished, sim.run(PingPong.main, .{ &p, sim.io() }));
-        try testing.expectEqual(@as(u32, 1), p.rounds);
+        try expect.equal(Sim.Outcome.finished, sim.run(PingPong.main, .{ &p, sim.io() }));
+        try expect.equal(@as(u32, 1), p.rounds);
     }
 }
 
@@ -76,8 +77,8 @@ test "a mutex excludes, whatever the schedule" {
         const sim = try Sim.init(testing.allocator, .{ .seed = seed, .yield_per_million = 200_000 });
         defer sim.deinit();
         var c: Counter = .{};
-        try testing.expectEqual(Sim.Outcome.finished, sim.run(Counter.main, .{ &c, sim.io() }));
-        try testing.expectEqual(@as(u32, 200), c.count);
+        try expect.equal(Sim.Outcome.finished, sim.run(Counter.main, .{ &c, sim.io() }));
+        try expect.equal(@as(u32, 200), c.count);
     }
 }
 
@@ -105,7 +106,7 @@ test "every task waiting with no timer armed is a deadlock that names each" {
         .deadlock => |r| r,
         else => return error.TestUnexpectedResult,
     };
-    try testing.expectEqual(@as(usize, 2), reports.len);
+    try expect.equal(@as(usize, 2), reports.len);
     for (reports) |r| {
         try testing.expect(r.waiting == .futex);
         try testing.expect(r.len > 0);
@@ -116,15 +117,15 @@ fn traceHash(seed: u64, executor: Sim.Executor) !u64 {
     const sim = try Sim.init(testing.allocator, .{ .seed = seed, .executor = executor, .yield_per_million = 300_000 });
     defer sim.deinit();
     var c: Counter = .{};
-    try testing.expectEqual(Sim.Outcome.finished, sim.run(Counter.main, .{ &c, sim.io() }));
+    try expect.equal(Sim.Outcome.finished, sim.run(Counter.main, .{ &c, sim.io() }));
     return sim.trace().hash();
 }
 
 test "a seed repeats its run, on every executor" {
     for (0..10) |seed| {
         const a = try traceHash(seed, .auto);
-        try testing.expectEqual(a, try traceHash(seed, .auto));
-        try testing.expectEqual(a, try traceHash(seed, .threads));
+        try expect.equal(a, try traceHash(seed, .auto));
+        try expect.equal(a, try traceHash(seed, .threads));
     }
     try testing.expect(try traceHash(1, .auto) != try traceHash(2, .auto));
 }
@@ -154,15 +155,15 @@ test "frame stepping: runFor moves time by a frame, and at injects input at an i
     try sim.start(Frames.loop, .{ &f, sim.io() });
     const t0 = sim.now(.awake);
     try sim.at(t0.addDuration(.fromMilliseconds(100)), &f.hook);
-    for (0..10) |_| try testing.expectEqual(@as(?Sim.Outcome, null), sim.runFor(.fromNanoseconds(16_666_667)));
+    for (0..10) |_| try expect.equal(@as(?Sim.Outcome, null), sim.runFor(.fromNanoseconds(16_666_667)));
     // A frame at the start, then one per period: a timer due exactly at
     // the end of a step runs within it.
-    try testing.expectEqual(@as(u32, 11), f.frames);
+    try expect.equal(@as(u32, 11), f.frames);
     // At 100 ms six frames had run; the seventh is due just after.
-    try testing.expectEqual(@as(u32, 6), f.input);
-    try testing.expectEqual(@as(i96, 10 * 16_666_667), t0.durationTo(sim.now(.awake)).nanoseconds);
-    try testing.expectEqual(@as(?Sim.Outcome, .finished), sim.runFor(.fromSeconds(10)));
-    try testing.expectEqual(@as(u32, 100), f.frames);
+    try expect.equal(@as(u32, 6), f.input);
+    try expect.equal(@as(i96, 10 * 16_666_667), t0.durationTo(sim.now(.awake)).nanoseconds);
+    try expect.equal(@as(?Sim.Outcome, .finished), sim.runFor(.fromSeconds(10)));
+    try expect.equal(@as(u32, 100), f.frames);
 }
 
 const Waiter = struct {
@@ -192,11 +193,11 @@ test "a cancel of a task awaiting another passes to the awaited one" {
     var gate: Io.Event = .unset;
     var inner: ?Io.Cancelable!u32 = null;
     var saw: ?anyerror = null;
-    try testing.expectEqual(Sim.Outcome.finished, sim.run(Waiter.main, .{ sim.io(), &gate, &inner, &saw }));
+    try expect.equal(Sim.Outcome.finished, sim.run(Waiter.main, .{ sim.io(), &gate, &inner, &saw }));
     // The awaited task took the cancel at its wait, so the awaiter's
     // await returns its error and the awaiter's own cancel is spent.
-    try testing.expectError(error.Canceled, inner.?);
-    try testing.expectEqual(@as(?anyerror, null), saw);
+    try expect.failure(error.Canceled, inner.?);
+    try expect.equal(@as(?anyerror, null), saw);
 }
 
 const Order = struct {
@@ -223,7 +224,7 @@ test "timers fire in deadline order, ties in the order they were armed" {
     const sim = try Sim.init(testing.allocator, .{ .schedule = .fifo, .spurious_wake_per_million = 0 });
     defer sim.deinit();
     var o: Order = .{};
-    try testing.expectEqual(Sim.Outcome.finished, sim.run(Order.main, .{ &o, sim.io() }));
+    try expect.equal(Sim.Outcome.finished, sim.run(Order.main, .{ &o, sim.io() }));
     try testing.expectEqualStrings("axbc", o.log[0..o.len]);
 }
 
@@ -247,7 +248,7 @@ test "async runs at once under eager, starts a task under concurrent, and either
             const sim = try Sim.init(testing.allocator, .{ .seed = seed, .async_start = policy });
             defer sim.deinit();
             var eager = false;
-            try testing.expectEqual(Sim.Outcome.finished, sim.run(Inline.main, .{ sim.io(), &eager }));
+            try expect.equal(Sim.Outcome.finished, sim.run(Inline.main, .{ sim.io(), &eager }));
             switch (policy) {
                 .eager => try testing.expect(eager),
                 .concurrent => try testing.expect(!eager),
@@ -284,13 +285,13 @@ fn allocationsFor(rounds: u32) !u64 {
     var counting: shakedown.alloc.Counting = .init(testing.allocator);
     const sim = try Sim.init(counting.allocator(), .{ .spurious_wake_per_million = 0 });
     defer sim.deinit();
-    try testing.expectEqual(Sim.Outcome.finished, sim.run(PingPongRounds.main, .{ sim.io(), rounds }));
+    try expect.equal(Sim.Outcome.finished, sim.run(PingPongRounds.main, .{ sim.io(), rounds }));
     return counting.allocations;
 }
 
 test "a run allocates nothing per step once its tasks exist" {
     const few = try allocationsFor(10);
-    try testing.expectEqual(few, try allocationsFor(10_000));
+    try expect.equal(few, try allocationsFor(10_000));
 }
 
 const Spinner = struct {
@@ -310,7 +311,7 @@ test "the watchdog ends a run whose task stopped calling into it" {
         .stuck => |r| r,
         else => return error.TestUnexpectedResult,
     };
-    try testing.expectEqual(shakedown.TaskId.fromRaw(1), report.id);
+    try expect.equal(shakedown.TaskId.fromRaw(1), report.id);
     try testing.expect(report.len > 0);
 }
 
@@ -327,9 +328,9 @@ test "io.random is the simulation's source: one seed, one sequence" {
     for (&runs) |*r| {
         const sim = try Sim.init(testing.allocator, .{ .seed = 77 });
         defer sim.deinit();
-        try testing.expectEqual(Sim.Outcome.finished, sim.run(twoRandoms, .{ sim.io(), r }));
+        try expect.equal(Sim.Outcome.finished, sim.run(twoRandoms, .{ sim.io(), r }));
     }
-    try testing.expectEqual(runs[0], runs[1]);
+    try expect.equal(runs[0], runs[1]);
     try testing.expect(runs[0][0] != runs[0][1]);
 }
 
@@ -342,8 +343,8 @@ const FaultySleep = struct {
 test "a fault plan is the simulation's outermost part" {
     const sim = try Sim.init(testing.allocator, .{ .faults = &.{.{ .at = .{ .nth = .{ .call = .sleep, .n = 1 } }, .fault = .cancel }} });
     defer sim.deinit();
-    try testing.expectEqual(Sim.Outcome{ .failed = error.Canceled }, sim.run(FaultySleep.main, .{sim.io()}));
-    try testing.expectEqual(@as(u64, 1), sim.faults().?.count(.sleep));
+    try expect.equal(Sim.Outcome{ .failed = error.Canceled }, sim.run(FaultySleep.main, .{sim.io()}));
+    try expect.equal(@as(u64, 1), sim.faults().?.count(.sleep));
 }
 
 /// A cancel requested while the task holds its protection blocked lands
@@ -361,21 +362,21 @@ const LateCancel = struct {
         const nothing: Io.File = .{ .handle = Io.File.stdout().handle, .flags = .{ .nonblocking = false } };
         var task = try io.concurrent(target, .{ io, nothing });
         try io.sleep(.fromMilliseconds(1), .awake);
-        try testing.expectError(error.Canceled, task.cancel(io));
+        try expect.failure(error.Canceled, task.cancel(io));
     }
 };
 
 test "every call that can be canceled is a cancelation point, those the simulation lacks too" {
     const sim = try Sim.init(testing.allocator, .{ .async_start = .concurrent });
     defer sim.deinit();
-    try testing.expectEqual(Sim.Outcome.finished, sim.run(LateCancel.main, .{sim.io()}));
+    try expect.equal(Sim.Outcome.finished, sim.run(LateCancel.main, .{sim.io()}));
 }
 
 const Rearmed = struct {
     fn main(io: Io) !void {
-        try testing.expectError(error.Canceled, io.sleep(.fromSeconds(1), .awake));
+        try expect.failure(error.Canceled, io.sleep(.fromSeconds(1), .awake));
         io.recancel();
-        try testing.expectError(error.Canceled, io.checkCancel());
+        try expect.failure(error.Canceled, io.checkCancel());
         try io.checkCancel();
     }
 };
@@ -383,8 +384,8 @@ const Rearmed = struct {
 test "a cancel the fault plan landed is the task's to re-arm" {
     const sim = try Sim.init(testing.allocator, .{ .faults = &.{.{ .at = .{ .nth = .{ .call = .sleep, .n = 1 } }, .fault = .cancel }} });
     defer sim.deinit();
-    try testing.expectEqual(Sim.Outcome.finished, sim.run(Rearmed.main, .{sim.io()}));
-    try testing.expectEqual(@as(u64, 1), sim.faults().?.count(.recancel));
+    try expect.equal(Sim.Outcome.finished, sim.run(Rearmed.main, .{sim.io()}));
+    try expect.equal(@as(u64, 1), sim.faults().?.count(.recancel));
 }
 
 test "simulations share one watchdog, which finds each stuck run" {
@@ -399,7 +400,7 @@ test "simulations share one watchdog, which finds each stuck run" {
             else => return error.TestUnexpectedResult,
         }
         // One thread watched both; the simulation started none of its own.
-        if (thread) |t| try testing.expectEqual(t.getHandle(), watchdog.started().?.getHandle());
+        if (thread) |t| try expect.equal(t.getHandle(), watchdog.started().?.getHandle());
         try testing.expect(sim.own_watchdog.started() == null);
     }
 }
@@ -451,9 +452,9 @@ test "expectDeterministic passes one seed's runs, and names where two differ" {
     try shakedown.expectDeterministic(testing.allocator, &steady, Leaky.body, .{});
     var leaky: Leaky = .{ .leaks = true };
     var report: shakedown.DeterminismReport = undefined;
-    try testing.expectError(error.Nondeterministic, shakedown.expectDeterministic(testing.allocator, &leaky, Leaky.body, .{ .diagnostics = &report }));
+    try expect.failure(error.Nondeterministic, shakedown.expectDeterministic(testing.allocator, &leaky, Leaky.body, .{ .diagnostics = &report }));
     defer report.deinit();
-    try testing.expectEqual(@as(u64, 1), report.index);
+    try expect.equal(@as(u64, 1), report.index);
     try testing.expect(std.mem.find(u8, report.text, "different calls at record 1") != null);
 }
 
@@ -476,8 +477,8 @@ test "a task reused for another job leaves alone the turn its thread waits on" {
     const sim = try Sim.init(testing.allocator, .{ .executor = .threads, .seed = 5 });
     defer sim.deinit();
     var n: u32 = 0;
-    try testing.expectEqual(Sim.Outcome.finished, sim.run(Reuse.main, .{ sim.io(), &n }));
-    try testing.expectEqual(@as(u32, 8), n);
+    try expect.equal(Sim.Outcome.finished, sim.run(Reuse.main, .{ sim.io(), &n }));
+    try expect.equal(@as(u32, 8), n);
 }
 
 test "a task's thread starts whatever small a stack the simulation asks for" {
@@ -485,8 +486,8 @@ test "a task's thread starts whatever small a stack the simulation asks for" {
     const sim = try Sim.init(testing.allocator, .{ .executor = .threads, .seed = 6, .stack_size = .fromRaw(64 * 1024) });
     defer sim.deinit();
     var n: u32 = 0;
-    try testing.expectEqual(Sim.Outcome.finished, sim.run(Reuse.main, .{ sim.io(), &n }));
-    try testing.expectEqual(@as(u32, 8), n);
+    try expect.equal(Sim.Outcome.finished, sim.run(Reuse.main, .{ sim.io(), &n }));
+    try expect.equal(@as(u32, 8), n);
 }
 
 test "the watchdog's thread asks for no less stack than libc or a sanitizer takes" {
@@ -519,7 +520,7 @@ test "a cancel the process's Io answers a simulation's write to standard output 
     var host = try io.concurrent(HostCancel.run, .{io});
     const outcome = host.cancel(io);
     if (outcome == .failed and outcome.failed == error.ExecutorUnavailable) return error.SkipZigTest;
-    try testing.expectEqual(Sim.Outcome{ .failed = error.Canceled }, outcome);
+    try expect.equal(Sim.Outcome{ .failed = error.Canceled }, outcome);
 }
 
 const ClosedTwice = struct {
@@ -552,7 +553,7 @@ test "a task that closes a file or a socket twice ends the run as a double close
             .double_close => |r| r,
             else => return error.TestUnexpectedResult,
         };
-        try testing.expectEqual(shakedown.TaskId.fromRaw(1), report.id);
+        try expect.equal(shakedown.TaskId.fromRaw(1), report.id);
         try testing.expect(report.len > 0);
     }
 }
@@ -561,7 +562,7 @@ test "handles each closed once end the run as finished" {
     const sim = try Sim.init(testing.allocator, .{ .watchdog = null });
     defer sim.deinit();
     _ = sim.net();
-    try testing.expectEqual(Sim.Outcome.finished, sim.run(ClosedTwice.once, .{sim.io()}));
+    try expect.equal(Sim.Outcome.finished, sim.run(ClosedTwice.once, .{sim.io()}));
 }
 
 fn sleepOn(io: Io, seconds: u32, clock: Io.Clock) !void {
@@ -577,24 +578,24 @@ test "a node's clocks read the simulation's skewed by its offsets, and run at it
     defer sim.deinit();
     const fast = try sim.node("fast", .{ .clock = .{ .set = .{ .real = .fromSeconds(-90), .monotonic = .fromSeconds(5), .drift_ppm = 100_000 } } });
     const plain = try sim.node("plain", .{});
-    try testing.expectEqual(@as(i96, -90 * std.time.ns_per_s), elapsed(sim.now(.real), fast.now(.real)));
-    try testing.expectEqual(@as(i96, 5 * std.time.ns_per_s), elapsed(sim.now(.awake), fast.now(.awake)));
-    try testing.expectEqual(@as(i96, 5 * std.time.ns_per_s), elapsed(sim.now(.boot), fast.now(.boot)));
-    try testing.expectEqual(sim.now(.real).nanoseconds, plain.now(.real).nanoseconds);
+    try expect.equal(@as(i96, -90 * std.time.ns_per_s), elapsed(sim.now(.real), fast.now(.real)));
+    try expect.equal(@as(i96, 5 * std.time.ns_per_s), elapsed(sim.now(.awake), fast.now(.awake)));
+    try expect.equal(@as(i96, 5 * std.time.ns_per_s), elapsed(sim.now(.boot), fast.now(.boot)));
+    try expect.equal(sim.now(.real).nanoseconds, plain.now(.real).nanoseconds);
 
     // Eleven of its seconds pass in ten of the simulation's on a node ten
     // percent fast, and one in two on a node half as fast.
     const began = sim.now(.awake);
     const fast_began = fast.now(.awake);
-    try testing.expectEqual(Sim.Outcome.finished, sim.run(sleepOn, .{ fast.io(), 11, .awake }));
-    try testing.expectEqual(@as(i96, 10 * std.time.ns_per_s), elapsed(began, sim.now(.awake)));
-    try testing.expectEqual(@as(i96, 11 * std.time.ns_per_s), elapsed(fast_began, fast.now(.awake)));
+    try expect.equal(Sim.Outcome.finished, sim.run(sleepOn, .{ fast.io(), 11, .awake }));
+    try expect.equal(@as(i96, 10 * std.time.ns_per_s), elapsed(began, sim.now(.awake)));
+    try expect.equal(@as(i96, 11 * std.time.ns_per_s), elapsed(fast_began, fast.now(.awake)));
     const second = try Sim.init(testing.allocator, .{ .watchdog = null });
     defer second.deinit();
     const half = try second.node("half", .{ .clock = .{ .set = .{ .drift_ppm = -500_000 } } });
     const second_began = second.now(.awake);
-    try testing.expectEqual(Sim.Outcome.finished, second.run(sleepOn, .{ half.io(), 1, .awake }));
-    try testing.expectEqual(@as(i96, 2 * std.time.ns_per_s), elapsed(second_began, second.now(.awake)));
+    try expect.equal(Sim.Outcome.finished, second.run(sleepOn, .{ half.io(), 1, .awake }));
+    try expect.equal(@as(i96, 2 * std.time.ns_per_s), elapsed(second_began, second.now(.awake)));
 }
 
 /// Sleeps until its node's wall clock reads `until`.
@@ -609,25 +610,25 @@ test "a wall-clock step back puts off a real-time deadline, a step forward fires
     const began = sim.now(.awake);
     const real = node.now(.real);
     try sim.start(sleepUntilReal, .{ node.io(), real.addDuration(.fromSeconds(10)) });
-    try testing.expectEqual(null, sim.runFor(.fromSeconds(5)));
+    try expect.equal(null, sim.runFor(.fromSeconds(5)));
     node.stepReal(real.subDuration(.fromSeconds(55)));
-    try testing.expectEqual(@as(i96, -55 * std.time.ns_per_s), elapsed(real, node.now(.real)));
+    try expect.equal(@as(i96, -55 * std.time.ns_per_s), elapsed(real, node.now(.real)));
     // Its deadline is now sixty-five seconds away: ten more pass, still asleep.
-    try testing.expectEqual(null, sim.runFor(.fromSeconds(10)));
+    try expect.equal(null, sim.runFor(.fromSeconds(10)));
     node.stepReal(real.addDuration(.fromSeconds(100)));
-    try testing.expectEqual(Sim.Outcome.finished, sim.runFor(.fromNanoseconds(0)).?);
-    try testing.expectEqual(@as(i96, 15 * std.time.ns_per_s), elapsed(began, sim.now(.awake)));
+    try expect.equal(Sim.Outcome.finished, sim.runFor(.fromNanoseconds(0)).?);
+    try expect.equal(@as(i96, 15 * std.time.ns_per_s), elapsed(began, sim.now(.awake)));
 
     const awake = node.now(.awake);
     const boot = node.now(.boot);
     const wall = node.now(.real);
     const sim_boot = sim.now(.boot);
     node.suspendFor(.fromSeconds(3600));
-    try testing.expectEqual(@as(i96, 0), elapsed(awake, node.now(.awake)));
-    try testing.expectEqual(@as(i96, 3600 * std.time.ns_per_s), elapsed(boot, node.now(.boot)));
-    try testing.expectEqual(@as(i96, 3600 * std.time.ns_per_s), elapsed(wall, node.now(.real)));
+    try expect.equal(@as(i96, 0), elapsed(awake, node.now(.awake)));
+    try expect.equal(@as(i96, 3600 * std.time.ns_per_s), elapsed(boot, node.now(.boot)));
+    try expect.equal(@as(i96, 3600 * std.time.ns_per_s), elapsed(wall, node.now(.real)));
     // The simulation's own clocks did not move.
-    try testing.expectEqual(sim_boot.nanoseconds, sim.now(.boot).nanoseconds);
+    try expect.equal(sim_boot.nanoseconds, sim.now(.boot).nanoseconds);
 }
 
 test "a suspend fires the boot-time timers it passes" {
@@ -635,9 +636,9 @@ test "a suspend fires the boot-time timers it passes" {
     defer sim.deinit();
     const node = try sim.node("n", .{});
     try sim.start(sleepOn, .{ node.io(), 1800, .boot });
-    try testing.expectEqual(null, sim.runFor(.fromSeconds(1)));
+    try expect.equal(null, sim.runFor(.fromSeconds(1)));
     node.suspendFor(.fromSeconds(3600));
-    try testing.expectEqual(Sim.Outcome.finished, sim.runFor(.fromNanoseconds(0)).?);
+    try expect.equal(Sim.Outcome.finished, sim.runFor(.fromNanoseconds(0)).?);
 }
 
 const Late = struct {
@@ -660,13 +661,13 @@ test "timers fire late within the bound when asked, and on time by default" {
     const sim = try Sim.init(testing.allocator, .{ .watchdog = null, .seed = 9, .clock = .{ .late = .fromMilliseconds(10) } });
     defer sim.deinit();
     var late: Late = .{};
-    try testing.expectEqual(Sim.Outcome.finished, sim.run(Late.run, .{ &late, sim.io() }));
+    try expect.equal(Sim.Outcome.finished, sim.run(Late.run, .{ &late, sim.io() }));
     try testing.expect(late.any_late);
     try testing.expect(late.worst <= 10 * std.time.ns_per_ms);
     const exact = try Sim.init(testing.allocator, .{ .watchdog = null, .seed = 9 });
     defer exact.deinit();
     var on_time: Late = .{};
-    try testing.expectEqual(Sim.Outcome.finished, exact.run(Late.run, .{ &on_time, exact.io() }));
+    try expect.equal(Sim.Outcome.finished, exact.run(Late.run, .{ &on_time, exact.io() }));
     try testing.expect(!on_time.any_late);
 }
 
@@ -679,7 +680,7 @@ test "a drawn skew comes from the source: a seed repeats it, and a set one draws
         const node = try sim.node("n", .{ .clock = drawn });
         reading.* = elapsed(sim.now(.real), node.now(.real));
     }
-    try testing.expectEqual(readings[0], readings[1]);
+    try expect.equal(readings[0], readings[1]);
     try testing.expect(readings[0] != 0);
 
     var recording: shakedown.Source = try .initRecording(testing.allocator, .{ .prng = 21 }, .{});
@@ -687,9 +688,9 @@ test "a drawn skew comes from the source: a seed repeats it, and a set one draws
     const sim = try Sim.init(testing.allocator, .{ .watchdog = null, .source = &recording });
     defer sim.deinit();
     _ = try sim.node("set", .{ .clock = .{ .set = .{ .real = .fromSeconds(5), .drift_ppm = 7 } } });
-    try testing.expectEqual(@as(usize, 0), recording.tape().choices.len);
+    try expect.equal(@as(usize, 0), recording.tape().choices.len);
     _ = try sim.node("drawn", .{ .clock = drawn });
-    try testing.expectEqual(@as(usize, 3), recording.tape().choices.len);
+    try expect.equal(@as(usize, 3), recording.tape().choices.len);
 }
 
 /// Reads a node's clocks a thousand times, a millisecond apart.
@@ -712,7 +713,7 @@ test "drawn wall-clock steps go back as well as forward, and monotonic time neve
     defer sim.deinit();
     const node = try sim.node("n", .{ .clock = .{ .set = .{ .drift_ppm = std.math.minInt(i20), .step_per_million = 200_000, .step_max = .fromSeconds(60) } } });
     var went_back: [2]bool = .{ false, false };
-    try testing.expectEqual(Sim.Outcome.finished, sim.run(readMany, .{ node.io(), &went_back }));
+    try expect.equal(Sim.Outcome.finished, sim.run(readMany, .{ node.io(), &went_back }));
     try testing.expect(!went_back[0]);
     try testing.expect(went_back[1]);
 }
@@ -753,17 +754,17 @@ const Stamps = struct {
 
 test "a failing case found through drawn clocks shrinks to the smallest skew and replays to the same failure" {
     var report: shakedown.CheckReport = undefined;
-    try testing.expectError(error.PropertyFailed, shakedown.check(testing.allocator, {}, Stamps.body, .{ .seed = 12, .diagnostics = &report, .fuzz = false }));
+    try expect.failure(error.PropertyFailed, shakedown.check(testing.allocator, {}, Stamps.body, .{ .seed = 12, .diagnostics = &report, .fuzz = false }));
     defer report.deinit();
-    try testing.expectEqual(error.ClockWentBack, report.err);
+    try expect.equal(error.ClockWentBack, report.err);
     var text: std.Io.Writer.Allocating = .init(testing.allocator);
     defer text.deinit();
     try text.writer.print("{f}", .{shakedown.Tape{ .choices = report.tape }});
     var replayed: shakedown.CheckReport = undefined;
-    try testing.expectError(error.PropertyFailed, shakedown.check(testing.allocator, {}, Stamps.body, .{ .regressions = &.{text.written()}, .cases = 0, .diagnostics = &replayed, .fuzz = false }));
+    try expect.failure(error.PropertyFailed, shakedown.check(testing.allocator, {}, Stamps.body, .{ .regressions = &.{text.written()}, .cases = 0, .diagnostics = &replayed, .fuzz = false }));
     defer replayed.deinit();
-    try testing.expectEqual(error.ClockWentBack, replayed.err);
-    try testing.expectEqualSlices(u64, report.tape, replayed.tape);
+    try expect.equal(error.ClockWentBack, replayed.err);
+    try expect.equalSlices(u64, report.tape, replayed.tape);
     // The report keeps the minimal case's note: the two stamps.
     try testing.expect(std.mem.find(u8, report.text, "a second later") != null);
 }

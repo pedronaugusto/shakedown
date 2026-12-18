@@ -2,6 +2,7 @@
 //! fail and shrink to their minimal case, regressions, notes, filters, the
 //! tape as fuzz input, and the edge bias of the generators.
 const std = @import("std");
+const expect = @import("expect.zig");
 const testing = std.testing;
 const shakedown = @import("shakedown.zig");
 const gen = shakedown.gen;
@@ -15,14 +16,14 @@ const Commutes = struct {
         self.cases += 1;
         const a = gen.int(c.source, i32);
         const b = gen.int(c.source, i32);
-        try testing.expectEqual(a +% b, b +% a);
+        try expect.equal(a +% b, b +% a);
     }
 };
 
 test "a property that holds runs every case and passes" {
     var ctx: Commutes = .{};
     try shakedown.check(testing.allocator, &ctx, Commutes.body, .{ .cases = 100, .seed = 1, .fuzz = false });
-    try testing.expectEqual(@as(u32, 100), ctx.cases);
+    try expect.equal(@as(u32, 100), ctx.cases);
 }
 
 fn byteList(s: *Source) u8 {
@@ -41,16 +42,16 @@ fn sumBelow300(_: void, c: *Case) !void {
 
 test "a failing property shrinks to its minimal case, with notes, and returns PropertyFailed" {
     var report: shakedown.CheckReport = undefined;
-    try testing.expectError(error.PropertyFailed, shakedown.check(testing.allocator, {}, sumBelow300, .{ .seed = 7, .diagnostics = &report, .fuzz = false }));
+    try expect.failure(error.PropertyFailed, shakedown.check(testing.allocator, {}, sumBelow300, .{ .seed = 7, .diagnostics = &report, .fuzz = false }));
     defer report.deinit();
-    try testing.expectEqual(error.SumTooLarge, report.err);
+    try expect.equal(error.SumTooLarge, report.err);
     // Replayed, the minimal tape draws the minimal list.
     var s: Source = try .init(testing.allocator, .{ .replay = report.tape });
     defer s.deinit();
     const list = try gen.slice(&s, u8, byteList, testing.allocator, .{});
     defer testing.allocator.free(list);
-    try testing.expectEqual(@as(usize, 2), list.len);
-    try testing.expectEqual(@as(u32, 300), @as(u32, list[0]) + list[1]);
+    try expect.equal(@as(usize, 2), list.len);
+    try expect.equal(@as(u32, 300), @as(u32, list[0]) + list[1]);
     try testing.expect(std.mem.find(u8, report.text, "sums to 300") != null);
     try testing.expect(std.mem.find(u8, report.text, "tape: ") != null);
 }
@@ -70,13 +71,13 @@ const Carried = struct {
 test "a case that keeps std.testing.allocator's memory for the next fails as a leak, as under the fuzzer, at that case" {
     var ctx: Carried = .{};
     var report: shakedown.CheckReport = undefined;
-    try testing.expectError(error.PropertyFailed, shakedown.check(testing.allocator, &ctx, Carried.body, .{ .cases = 20, .seed = 3, .diagnostics = &report, .fuzz = false }));
+    try expect.failure(error.PropertyFailed, shakedown.check(testing.allocator, &ctx, Carried.body, .{ .cases = 20, .seed = 3, .diagnostics = &report, .fuzz = false }));
     defer report.deinit();
-    try testing.expectEqual(error.Leaked, report.err);
+    try expect.equal(error.Leaked, report.err);
     // The first case's list was left live: no case ran after it, and it is
     // reported as it ran, with the tape that replays it.
-    try testing.expectEqual(@as(u32, 1), ctx.cases);
-    try testing.expectEqual(@as(usize, 1), report.tape.len);
+    try expect.equal(@as(u32, 1), ctx.cases);
+    try expect.equal(@as(usize, 1), report.tape.len);
     try testing.expect(std.mem.find(u8, report.text, "left 1 allocation of its std.testing.allocator live") != null);
     // The list's memory went with the case's allocator: the test leaves it.
 }
@@ -87,7 +88,7 @@ fn freesItsOwn(_: void, c: *Case) !void {
     const bytes = try testing.allocator.alloc(u8, @as(usize, gen.int(c.source, u8)) + 1);
     defer testing.allocator.free(bytes);
     var future = testing.io.async(widen, .{bytes.len});
-    try testing.expectEqual(@as(u64, bytes.len), future.await(testing.io));
+    try expect.equal(@as(u64, bytes.len), future.await(testing.io));
 }
 
 fn widen(n: usize) u64 {
@@ -107,7 +108,7 @@ fn groupOnTestingIo(_: void, c: *Case) !void {
     var group: std.Io.Group = .init;
     for (sums[0..tasks], 0..) |*sum, i| group.async(testing.io, addUp, .{ sum, i });
     try group.await(testing.io);
-    for (sums[0..tasks], 0..) |sum, i| try testing.expectEqual(@as(u64, i * (i + 1) / 2), sum);
+    for (sums[0..tasks], 0..) |sum, i| try expect.equal(@as(u64, i * (i + 1) / 2), sum);
 }
 
 fn addUp(sum: *u64, n: usize) void {
@@ -121,24 +122,24 @@ test "a case whose group runs on std.testing.io passes: the case's own Io is end
     var sum: u64 = 0;
     group.async(testing.io, addUp, .{ &sum, 3 });
     try group.await(testing.io);
-    try testing.expectEqual(@as(u64, 6), sum);
+    try expect.equal(@as(u64, 6), sum);
 }
 
 test "a regression runs first and fails at once, and a fixed one passes" {
     var report: shakedown.CheckReport = undefined;
-    try testing.expectError(error.PropertyFailed, shakedown.check(testing.allocator, {}, sumBelow300, .{ .seed = 7, .diagnostics = &report, .fuzz = false }));
+    try expect.failure(error.PropertyFailed, shakedown.check(testing.allocator, {}, sumBelow300, .{ .seed = 7, .diagnostics = &report, .fuzz = false }));
     defer report.deinit();
     var text: std.Io.Writer.Allocating = .init(testing.allocator);
     defer text.deinit();
     try text.writer.print("{f}", .{shakedown.Tape{ .choices = report.tape }});
 
     var again: shakedown.CheckReport = undefined;
-    try testing.expectError(error.PropertyFailed, shakedown.check(testing.allocator, {}, sumBelow300, .{ .regressions = &.{text.written()}, .cases = 0, .diagnostics = &again, .fuzz = false }));
+    try expect.failure(error.PropertyFailed, shakedown.check(testing.allocator, {}, sumBelow300, .{ .regressions = &.{text.written()}, .cases = 0, .diagnostics = &again, .fuzz = false }));
     defer again.deinit();
-    try testing.expectEqualSlices(u64, report.tape, again.tape);
+    try expect.equalSlices(u64, report.tape, again.tape);
     try testing.expect(std.mem.find(u8, again.text, "regression 0") != null);
 
-    try testing.expectError(error.InvalidTape, shakedown.check(testing.allocator, {}, sumBelow300, .{ .regressions = &.{"not a tape"}, .fuzz = false }));
+    try expect.failure(error.InvalidTape, shakedown.check(testing.allocator, {}, sumBelow300, .{ .regressions = &.{"not a tape"}, .fuzz = false }));
 }
 
 fn neverEven(s: *Source) u8 {
@@ -154,7 +155,7 @@ fn wantsEven(_: void, c: *Case) !void {
 }
 
 test "a filter nothing passes makes the property unsatisfiable" {
-    try testing.expectError(error.Unsatisfiable, shakedown.check(testing.allocator, {}, wantsEven, .{ .cases = 10, .fuzz = false }));
+    try expect.failure(error.Unsatisfiable, shakedown.check(testing.allocator, {}, wantsEven, .{ .cases = 10, .fuzz = false }));
 }
 
 test "a tape as fuzz input draws the same choices under Smith" {
@@ -167,7 +168,7 @@ test "a tape as fuzz input draws the same choices under Smith" {
     var smith: std.testing.Smith = .{ .in = input };
     var fuzzed: Source = try .init(testing.allocator, .{ .smith = &smith });
     defer fuzzed.deinit();
-    for (drawn, 0..) |d, i| try testing.expectEqual(d, fuzzed.below(@as(u64, 1) << @intCast((i * 2) % 64)));
+    for (drawn, 0..) |d, i| try expect.equal(d, fuzzed.below(@as(u64, 1) << @intCast((i * 2) % 64)));
 }
 
 test "integers lean on their edges, and every width shows up" {
@@ -201,7 +202,7 @@ test "a seed draws the same cases every time" {
     try shakedown.check(testing.allocator, &first, Commutes.body, .{ .cases = 5, .seed = 99, .fuzz = false });
     var second: Commutes = .{};
     try shakedown.check(testing.allocator, &second, Commutes.body, .{ .cases = 5, .seed = 99, .fuzz = false });
-    try testing.expectEqual(first.cases, second.cases);
+    try expect.equal(first.cases, second.cases);
 }
 
 const SimCases = struct {
@@ -209,7 +210,7 @@ const SimCases = struct {
 
     fn body(self: *SimCases, c: *Case) !void {
         const sim = try c.sim(.{});
-        try testing.expectEqual(shakedown.Sim.Outcome.finished, sim.run(nothing, .{sim.io()}));
+        try expect.equal(shakedown.Sim.Outcome.finished, sim.run(nothing, .{sim.io()}));
         // The run's watchdog watches it: it started no thread of its own.
         try testing.expect(sim.own_watchdog.started() == null);
         try testing.expect(sim.watched_by != null);
@@ -222,7 +223,7 @@ const SimCases = struct {
 test "every case's simulation shares the run's one watchdog" {
     var ctx: SimCases = .{};
     try shakedown.check(testing.allocator, &ctx, SimCases.body, .{ .cases = 20, .seed = 3, .fuzz = false });
-    try testing.expectEqual(@as(u32, 20), ctx.cases);
+    try expect.equal(@as(u32, 20), ctx.cases);
 }
 
 fn groupWork(_: void, c: *Case) !void {
@@ -236,7 +237,7 @@ fn groupWork(_: void, c: *Case) !void {
         }
     }.add, .{ sum, i });
     try group.await(io);
-    for (sums[0..n], 0..) |sum, i| try testing.expectEqual(i * i, sum);
+    for (sums[0..n], 0..) |sum, i| try expect.equal(i * i, sum);
 }
 
 test "a case's Io runs its group's tasks, and under the fuzzer they end with the input" {
@@ -260,7 +261,7 @@ const Digits = struct {
 test "a point no passing case reaches fails the run, naming it, after every case ran" {
     var ctx: Digits = .{};
     var report: shakedown.CheckReport = undefined;
-    try testing.expectError(error.PropertyFailed, shakedown.check(testing.allocator, &ctx, Digits.body, .{
+    try expect.failure(error.PropertyFailed, shakedown.check(testing.allocator, &ctx, Digits.body, .{
         .cases = 50,
         .seed = 4,
         .reach = &.{ "a digit below five", "a digit past a hundred" },
@@ -268,16 +269,16 @@ test "a point no passing case reaches fails the run, naming it, after every case
         .fuzz = false,
     }));
     defer report.deinit();
-    try testing.expectEqual(@as(u32, 50), ctx.cases);
-    try testing.expectEqual(error.Unreached, report.err);
-    try testing.expectEqual(@as(usize, 0), report.tape.len);
+    try expect.equal(@as(u32, 50), ctx.cases);
+    try expect.equal(error.Unreached, report.err);
+    try expect.equal(@as(usize, 0), report.tape.len);
     try testing.expect(std.mem.find(u8, report.text, "1 of 2 points") != null);
     try testing.expect(std.mem.find(u8, report.text, "never reached:\n    a digit past a hundred\n") != null);
     try testing.expect(std.mem.find(u8, report.text, "below five") == null);
 
     // The same seed reports the same way.
     var again: shakedown.CheckReport = undefined;
-    try testing.expectError(error.PropertyFailed, shakedown.check(testing.allocator, &ctx, Digits.body, .{
+    try expect.failure(error.PropertyFailed, shakedown.check(testing.allocator, &ctx, Digits.body, .{
         .cases = 50,
         .seed = 4,
         .reach = &.{ "a digit below five", "a digit past a hundred" },
@@ -306,9 +307,9 @@ fn reachesThenDiscards(_: void, c: *Case) !void {
 
 test "a point reached only by discarded cases is not reached" {
     var report: shakedown.CheckReport = undefined;
-    try testing.expectError(error.PropertyFailed, shakedown.check(testing.allocator, {}, reachesThenDiscards, .{ .cases = 40, .seed = 2, .reach = &.{"only discarded"}, .diagnostics = &report, .fuzz = false }));
+    try expect.failure(error.PropertyFailed, shakedown.check(testing.allocator, {}, reachesThenDiscards, .{ .cases = 40, .seed = 2, .reach = &.{"only discarded"}, .diagnostics = &report, .fuzz = false }));
     defer report.deinit();
-    try testing.expectEqual(error.Unreached, report.err);
+    try expect.equal(error.Unreached, report.err);
 }
 
 /// A simulated task marks the point: a waiter woken by a timeout rather
@@ -355,20 +356,20 @@ fn sumBelow300Reaching(_: void, c: *Case) !void {
 
 test "a failing case found with points to reach shrinks as without them and replays to the same failure" {
     var plain: shakedown.CheckReport = undefined;
-    try testing.expectError(error.PropertyFailed, shakedown.check(testing.allocator, {}, sumBelow300, .{ .seed = 7, .diagnostics = &plain, .fuzz = false }));
+    try expect.failure(error.PropertyFailed, shakedown.check(testing.allocator, {}, sumBelow300, .{ .seed = 7, .diagnostics = &plain, .fuzz = false }));
     defer plain.deinit();
     var reaching: shakedown.CheckReport = undefined;
-    try testing.expectError(error.PropertyFailed, shakedown.check(testing.allocator, {}, sumBelow300Reaching, .{ .seed = 7, .reach = &.{"a long list"}, .diagnostics = &reaching, .fuzz = false }));
+    try expect.failure(error.PropertyFailed, shakedown.check(testing.allocator, {}, sumBelow300Reaching, .{ .seed = 7, .reach = &.{"a long list"}, .diagnostics = &reaching, .fuzz = false }));
     defer reaching.deinit();
     // Marking draws nothing: the same cases, the same minimal tape.
-    try testing.expectEqual(error.SumTooLarge, reaching.err);
-    try testing.expectEqualSlices(u64, plain.tape, reaching.tape);
+    try expect.equal(error.SumTooLarge, reaching.err);
+    try expect.equalSlices(u64, plain.tape, reaching.tape);
     var text: std.Io.Writer.Allocating = .init(testing.allocator);
     defer text.deinit();
     try text.writer.print("{f}", .{shakedown.Tape{ .choices = reaching.tape }});
     var replayed: shakedown.CheckReport = undefined;
-    try testing.expectError(error.PropertyFailed, shakedown.check(testing.allocator, {}, sumBelow300Reaching, .{ .regressions = &.{text.written()}, .cases = 0, .reach = &.{"a long list"}, .diagnostics = &replayed, .fuzz = false }));
+    try expect.failure(error.PropertyFailed, shakedown.check(testing.allocator, {}, sumBelow300Reaching, .{ .regressions = &.{text.written()}, .cases = 0, .reach = &.{"a long list"}, .diagnostics = &replayed, .fuzz = false }));
     defer replayed.deinit();
-    try testing.expectEqual(error.SumTooLarge, replayed.err);
-    try testing.expectEqualSlices(u64, reaching.tape, replayed.tape);
+    try expect.equal(error.SumTooLarge, replayed.err);
+    try expect.equalSlices(u64, reaching.tape, replayed.tape);
 }

@@ -14,6 +14,7 @@
 //! system's largest pid, so a raw `kill` on one fails; on Windows, handles
 //! user mode cannot resolve.
 const std = @import("std");
+const expect = @import("../../expect.zig");
 const builtin = @import("builtin");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -367,6 +368,6 @@ test "a program is found by its name or by a path ending in it" {
 
 test "process ids round-trip and are no system's" {
     if (std.process.Child.Id == void) return error.SkipZigTest;
-    try std.testing.expectEqual(@as(?u32, 7), decodePid(encodePid(7)));
-    if (builtin.target.os.tag != .windows) try std.testing.expectEqual(@as(?u32, null), decodePid(1234));
+    try expect.equal(@as(?u32, 7), decodePid(encodePid(7)));
+    if (builtin.target.os.tag != .windows) try expect.equal(@as(?u32, null), decodePid(1234));
 }

@@ -1,4 +1,5 @@
 const std = @import("std");
+const expect = @import("expect.zig");
 const leak = @import("leak.zig");
 
 /// Compares slot inputs with a secret of 256 bytes, early-exit or whole.
@@ -51,14 +52,14 @@ test "leak: classes that differ in name only are not told apart" {
     var compare: Compare = .{ .whole = true, .same = true };
     const report = try leak.run(std.testing.allocator, std.testing.io, &compare, options);
     try std.testing.expect(!report.leak);
-    try std.testing.expectEqual(options.measurements, report.measurements);
+    try expect.equal(options.measurements, report.measurements);
 }
 
 test "leak: options that cannot measure are refused" {
     var compare: Compare = .{ .whole = true };
-    try std.testing.expectError(error.InvalidOptions, leak.run(std.testing.allocator, std.testing.io, &compare, .{ .measurements = 10, .slots = 8 }));
-    try std.testing.expectError(error.InvalidOptions, leak.run(std.testing.allocator, std.testing.io, &compare, .{ .slots = 1 }));
+    try expect.failure(error.InvalidOptions, leak.run(std.testing.allocator, std.testing.io, &compare, .{ .measurements = 10, .slots = 8 }));
+    try expect.failure(error.InvalidOptions, leak.run(std.testing.allocator, std.testing.io, &compare, .{ .slots = 1 }));
     // Too few past the first round for any test to say something: refused, not a |t| of zero.
-    try std.testing.expectError(error.InvalidOptions, leak.run(std.testing.allocator, std.testing.io, &compare, .{ .measurements = 8192, .slots = 1024 }));
-    try std.testing.expectError(error.InvalidOptions, leak.run(std.testing.allocator, std.testing.io, &compare, .{ .batch = 0 }));
+    try expect.failure(error.InvalidOptions, leak.run(std.testing.allocator, std.testing.io, &compare, .{ .measurements = 8192, .slots = 1024 }));
+    try expect.failure(error.InvalidOptions, leak.run(std.testing.allocator, std.testing.io, &compare, .{ .batch = 0 }));
 }

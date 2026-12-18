@@ -14,6 +14,7 @@
 //! small as often as large. The lean is only in the drawing, so an edge
 //! shrinks toward its neighbours like any value.
 const std = @import("std");
+const expect = @import("expect.zig");
 const Allocator = std.mem.Allocator;
 const Source = @import("Source.zig");
 const aegis = @import("aegis");
@@ -290,7 +291,7 @@ test "encode writes each scalar value as std.unicode does" {
         var ours: [4]u8 = undefined;
         var theirs: [4]u8 = undefined;
         const n = try std.unicode.utf8Encode(c, &theirs);
-        try std.testing.expectEqualSlices(u8, theirs[0..n], encode(c, &ours));
+        try expect.equalSlices(u8, theirs[0..n], encode(c, &ours));
     }
 }
 
@@ -412,7 +413,7 @@ fn edgeFloats(comptime T: type) []const T {
 test "signed values come positive first, and every value comes from one choice" {
     var got: [5]i8 = undefined;
     for (&got, 0..) |*g, raw| g.* = signed(i8, @intCast(raw));
-    try std.testing.expectEqualSlices(i8, &.{ 0, 1, -1, 2, -2 }, &got);
+    try expect.equalSlices(i8, &.{ 0, 1, -1, 2, -2 }, &got);
     var seen: [256]bool = @splat(false);
     for (0..256) |raw| {
         const v = signed(i8, @intCast(raw));
@@ -424,27 +425,27 @@ test "signed values come positive first, and every value comes from one choice" 
 test "a zero tape draws the simplest value of every kind" {
     var s: Source = try .init(std.testing.allocator, .{ .replay = &.{} });
     defer s.deinit();
-    try std.testing.expectEqual(@as(u32, 0), int(&s, u32));
-    try std.testing.expectEqual(@as(i64, 0), int(&s, i64));
-    try std.testing.expectEqual(@as(i8, 0), intRange(&s, i8, -5, 5));
-    try std.testing.expectEqual(@as(i8, 3), intRange(&s, i8, 3, 9));
-    try std.testing.expectEqual(@as(i8, -3), intRange(&s, i8, -9, -3));
-    try std.testing.expectEqual(@as(f64, 0), float(&s, f64));
+    try expect.equal(@as(u32, 0), int(&s, u32));
+    try expect.equal(@as(i64, 0), int(&s, i64));
+    try expect.equal(@as(i8, 0), intRange(&s, i8, -5, 5));
+    try expect.equal(@as(i8, 3), intRange(&s, i8, 3, 9));
+    try expect.equal(@as(i8, -3), intRange(&s, i8, -9, -3));
+    try expect.equal(@as(f64, 0), float(&s, f64));
     try std.testing.expect(!boolean(&s));
-    try std.testing.expectEqual(Color.red, enumValue(&s, Color));
+    try expect.equal(Color.red, enumValue(&s, Color));
     const list = try slice(&s, u8, struct {
         fn f(src: *Source) u8 {
             return int(src, u8);
         }
     }.f, std.testing.allocator, .{});
     defer std.testing.allocator.free(list);
-    try std.testing.expectEqual(@as(usize, 0), list.len);
+    try expect.equal(@as(usize, 0), list.len);
     const text = try string(&s, std.testing.allocator, .{ .min_len = 2 });
     defer std.testing.allocator.free(text);
     try std.testing.expectEqualStrings("00", text);
     const Value = struct { a: u8, b: ?u16, c: [2]bool, d: union(enum) { x: u8, y: void } };
     const v = try any(&s, Value, std.testing.allocator);
-    try std.testing.expectEqual(Value{ .a = 0, .b = null, .c = .{ false, false }, .d = .{ .x = 0 } }, v);
+    try expect.equal(Value{ .a = 0, .b = null, .c = .{ false, false }, .d = .{ .x = 0 } }, v);
 }
 
 test "any draws slices of every element type, lists shorter the deeper they lie" {
@@ -466,14 +467,14 @@ test "any draws slices of every element type, lists shorter the deeper they lie"
 test "a range's values alternate around its target, then run along the longer side" {
     var got: [9]i8 = undefined;
     for (&got, 0..) |*g, i| g.* = fromOffset(i8, 0, 2, 6, i);
-    try std.testing.expectEqualSlices(i8, &.{ 0, 1, -1, 2, -2, -3, -4, -5, -6 }, &got);
-    try std.testing.expectEqual(@as(u8, 250), fromOffset(u8, 0, 255, 0, 250));
+    try expect.equalSlices(i8, &.{ 0, 1, -1, 2, -2, -3, -4, -5, -6 }, &got);
+    try expect.equal(@as(u8, 250), fromOffset(u8, 0, 255, 0, 250));
 }
 
 test "floats: halves of integers, and the specials at the far end" {
     var s: Source = try .init(std.testing.allocator, .{ .replay = &.{ 3, 1, std.math.maxInt(u64), std.math.maxInt(u64) - 1 } });
     defer s.deinit();
-    try std.testing.expectEqual(@as(f64, 1.0), float(&s, f64));
+    try expect.equal(@as(f64, 1.0), float(&s, f64));
     try std.testing.expect(std.math.isNan(float(&s, f64)));
     try std.testing.expect(std.math.isPositiveInf(float(&s, f64)));
 }
@@ -481,7 +482,7 @@ test "floats: halves of integers, and the specials at the far end" {
 test "a 128-bit integer is two choices and covers its range" {
     var s: Source = try .init(std.testing.allocator, .{ .replay = &.{ std.math.maxInt(u64), std.math.maxInt(u64) } });
     defer s.deinit();
-    try std.testing.expectEqual(@as(u128, std.math.maxInt(u128)), int(&s, u128));
+    try expect.equal(@as(u128, std.math.maxInt(u128)), int(&s, u128));
 }
 
 const Color = enum { red, green, blue };
@@ -491,7 +492,7 @@ test "bytes into a buffer and mutated examples are prefixes of it, the simplest 
     const examples: []const []const u8 = &.{ "\x1b[?62c", "\x1b[0n" };
     var zero: Source = try .init(std.testing.allocator, .{ .replay = &.{} });
     defer zero.deinit();
-    try std.testing.expectEqual(@as(usize, 0), bytesInto(&zero, &buffer).len);
+    try expect.equal(@as(usize, 0), bytesInto(&zero, &buffer).len);
     try std.testing.expectEqualStrings(examples[0], mutated(&zero, &buffer, examples));
     var short: [3]u8 = undefined;
     try std.testing.expectEqualStrings(examples[0][0..3], mutated(&zero, &short, examples));

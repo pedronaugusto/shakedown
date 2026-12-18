@@ -4,6 +4,7 @@
 //! barriers and optional data-before-metadata ordering. A name replacement is
 //! one indivisible effect, except a Windows rename across directories.
 const std = @import("std");
+const expect = @import("../../expect.zig");
 const builtin = @import("builtin");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -1673,6 +1674,6 @@ test "crash states in conflicting orders only are the states of every order" {
             snap.deinit();
             canonical += 1;
         }
-        try std.testing.expectEqual(try everyOrderCount(fs), canonical);
+        try expect.equal(try everyOrderCount(fs), canonical);
     }
 }

@@ -8,6 +8,7 @@
 //! those, sharing `FaultIo`'s `Steps` so both kinds of call land in one
 //! sequence.
 const std = @import("std");
+const expect = @import("expect.zig");
 const Match = @import("match.zig").Match;
 const Source = @import("Source.zig");
 const Steps = @import("Steps.zig");
@@ -157,20 +158,20 @@ test "nth fires on the n-th matching call, and as many after it as times says" {
         .{ .at = .{ .nth = .{ .call = .sync, .n = 1, .path = .{ .suffix = ".lock" } } }, .fault = 2, .times = 0 },
     };
     var plan: TestPlan = .init(&entries, .{ .steps = &steps, .counters = &counters, .fired = &fired });
-    try std.testing.expectEqual(@as(?u8, null), plan.decide(.read, "a"));
-    try std.testing.expectEqual(@as(?u8, 1), plan.decide(.read, "a"));
-    try std.testing.expectEqual(@as(?u8, null), plan.decide(.open, "a"));
-    try std.testing.expectEqual(@as(?u8, 1), plan.decide(.read, "b"));
-    try std.testing.expectEqual(@as(?u8, null), plan.decide(.read, "a"));
-    try std.testing.expectEqual(@as(?u8, null), plan.decide(.sync, "x"));
-    try std.testing.expectEqual(@as(?u8, 2), plan.decide(.sync, "x.lock"));
-    try std.testing.expectEqual(@as(?u8, 2), plan.decide(.sync, "y.lock"));
-    try std.testing.expectEqualSlices(TestPlan.Fired, &.{
+    try expect.equal(@as(?u8, null), plan.decide(.read, "a"));
+    try expect.equal(@as(?u8, 1), plan.decide(.read, "a"));
+    try expect.equal(@as(?u8, null), plan.decide(.open, "a"));
+    try expect.equal(@as(?u8, 1), plan.decide(.read, "b"));
+    try expect.equal(@as(?u8, null), plan.decide(.read, "a"));
+    try expect.equal(@as(?u8, null), plan.decide(.sync, "x"));
+    try expect.equal(@as(?u8, 2), plan.decide(.sync, "x.lock"));
+    try expect.equal(@as(?u8, 2), plan.decide(.sync, "y.lock"));
+    try expect.equalSlices(TestPlan.Fired, &.{
         .{ .entry = 0, .step = 1 }, .{ .entry = 0, .step = 3 }, .{ .entry = 1, .step = 6 }, .{ .entry = 1, .step = 7 },
     }, plan.fired());
     plan.reset();
-    try std.testing.expectEqual(@as(usize, 0), plan.fired().len);
-    try std.testing.expectEqual(@as(?u8, null), plan.decide(.read, "a"));
+    try expect.equal(@as(usize, 0), plan.fired().len);
+    try expect.equal(@as(?u8, null), plan.decide(.read, "a"));
 }
 
 test "an entry after another counts its calls only once that one has fired" {
@@ -183,12 +184,12 @@ test "an entry after another counts its calls only once that one has fired" {
     };
     var plan: TestPlan = .init(&entries, .{ .steps = &steps, .counters = &counters, .fired = &fired });
     // A sync before the second read is not the one the plan means.
-    try std.testing.expectEqual(@as(?u8, null), plan.decide(.sync, null));
-    try std.testing.expectEqual(@as(?u8, null), plan.decide(.read, null));
-    try std.testing.expectEqual(@as(?u8, null), plan.decide(.sync, null));
-    try std.testing.expectEqual(@as(?u8, 1), plan.decide(.read, null));
-    try std.testing.expectEqual(@as(?u8, 2), plan.decide(.sync, null));
-    try std.testing.expectEqualSlices(TestPlan.Fired, &.{ .{ .entry = 0, .step = 3 }, .{ .entry = 1, .step = 4 } }, plan.fired());
+    try expect.equal(@as(?u8, null), plan.decide(.sync, null));
+    try expect.equal(@as(?u8, null), plan.decide(.read, null));
+    try expect.equal(@as(?u8, null), plan.decide(.sync, null));
+    try expect.equal(@as(?u8, 1), plan.decide(.read, null));
+    try expect.equal(@as(?u8, 2), plan.decide(.sync, null));
+    try expect.equalSlices(TestPlan.Fired, &.{ .{ .entry = 0, .step = 3 }, .{ .entry = 1, .step = 4 } }, plan.fired());
 }
 
 test "a step entry fires at exactly its step, and the first firing entry wins" {
@@ -199,13 +200,13 @@ test "a step entry fires at exactly its step, and the first firing entry wins" {
         .{ .at = .{ .nth = .{ .n = 3 } }, .fault = 8 },
     };
     var plan: TestPlan = .init(&entries, .{ .steps = &steps, .counters = &counters });
-    try std.testing.expectEqual(@as(?u8, null), plan.decide(.open, null));
-    try std.testing.expectEqual(@as(?u8, null), plan.decide(.read, null));
+    try expect.equal(@as(?u8, null), plan.decide(.open, null));
+    try expect.equal(@as(?u8, null), plan.decide(.read, null));
     // Step 2 is also the third call: the first entry's fault is the one
     // injected and listed, and the second entry's match is spent.
-    try std.testing.expectEqual(@as(?u8, 7), plan.decide(.sync, null));
-    try std.testing.expectEqual(@as(usize, 1), plan.firedCount());
-    try std.testing.expectEqual(@as(?u8, null), plan.decide(.sync, null));
+    try expect.equal(@as(?u8, 7), plan.decide(.sync, null));
+    try expect.equal(@as(usize, 1), plan.firedCount());
+    try expect.equal(@as(?u8, null), plan.decide(.sync, null));
 }
 
 test "chance entries draw from the source, so a seed repeats them" {
@@ -219,7 +220,7 @@ test "chance entries draw from the source, so a seed repeats them" {
         var plan: TestPlan = .init(&entries, .{ .steps = &steps, .counters = &counters, .source = &source });
         for (run) |*o| o.* = plan.decide(.read, null) != null;
     }
-    try std.testing.expectEqualSlices(bool, &outcomes[0], &outcomes[1]);
+    try expect.equalSlices(bool, &outcomes[0], &outcomes[1]);
     const hits = std.mem.count(bool, &outcomes[0], &.{true});
     try std.testing.expect(hits > 5 and hits < 40);
 }
@@ -232,5 +233,5 @@ test "a plan with a seam's own call type shares the step sequence" {
     const entries = [_]RawPlan.Entry{.{ .at = .{ .step = 1 }, .fault = error.InputOutput }};
     var plan: RawPlan = .init(&entries, .{ .steps = &steps, .counters = &counters });
     _ = steps.take(); // a call made elsewhere takes step 0
-    try std.testing.expectEqual(@as(?anyerror, error.InputOutput), plan.decide(.barrier, null));
+    try expect.equal(@as(?anyerror, error.InputOutput), plan.decide(.barrier, null));
 }

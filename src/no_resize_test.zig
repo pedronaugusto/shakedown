@@ -1,6 +1,7 @@
 //! `alloc.NoResize` from outside: growth moves, and the allocation count a
 //! failure check depends on repeats run to run.
 const std = @import("std");
+const expect = @import("expect.zig");
 const testing = std.testing;
 const shakedown = @import("shakedown.zig");
 const NoResize = shakedown.alloc.NoResize;
@@ -14,7 +15,7 @@ test "a block grows by moving, every time" {
     try testing.expect(!gpa.resize(list.allocatedSlice(), 64));
     try testing.expect(gpa.remap(list.allocatedSlice(), 64) == null);
     try list.appendNTimes(gpa, 'y', 64);
-    try testing.expectEqual(80, list.items.len);
+    try expect.equal(80, list.items.len);
 }
 
 test "every growth is one allocation, the same in every run" {
@@ -24,10 +25,10 @@ test "every growth is one allocation, the same in every run" {
         var no_resize: NoResize = .init(counting.allocator());
         try grow(no_resize.allocator());
         count.* = counting.allocations;
-        try testing.expectEqual(@as(u64, 0), counting.resizes + counting.remaps);
+        try expect.equal(@as(u64, 0), counting.resizes + counting.remaps);
     }
-    try testing.expectEqual(counts[0], counts[1]);
-    try testing.expectEqual(counts[0], counts[2]);
+    try expect.equal(counts[0], counts[1]);
+    try expect.equal(counts[0], counts[2]);
     // And the check that depends on it passes.
     var no_resize: NoResize = .init(testing.allocator);
     try testing.checkAllAllocationFailures(no_resize.allocator(), grow, .{});

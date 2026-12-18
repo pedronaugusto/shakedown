@@ -5,6 +5,7 @@
 //! time, so a slot or operation a later Zig adds is a new call with no
 //! change here.
 const std = @import("std");
+const expect = @import("expect.zig");
 const Io = std.Io;
 
 const vtable_names = @typeInfo(Io.VTable).@"struct".field_names;
@@ -340,33 +341,33 @@ pub const IoEvent = struct {
 test "every vtable slot but operate, every operation and the allocator calls are calls" {
     inline for (vtable_names) |name| {
         if (comptime std.mem.eql(u8, name, "operate")) continue;
-        try std.testing.expectEqual(Kind.slot, kindOf(@field(IoCall, name)));
+        try expect.equal(Kind.slot, kindOf(@field(IoCall, name)));
     }
-    inline for (operation_names) |name| try std.testing.expectEqual(Kind.operation, kindOf(@field(IoCall, name)));
-    try std.testing.expectEqual(Kind.allocation, kindOf(.alloc));
-    try std.testing.expectEqual(Kind.foreign, kindOf(.foreign));
+    inline for (operation_names) |name| try expect.equal(Kind.operation, kindOf(@field(IoCall, name)));
+    try expect.equal(Kind.allocation, kindOf(.alloc));
+    try expect.equal(Kind.foreign, kindOf(.foreign));
     try std.testing.expect(!@hasField(IoCall, "operate"));
 }
 
 test "a fault is checked against the call it targets" {
     try IoFault.check(.{ .fail = error.NoSpaceLeft }, .fileWritePositional);
-    try std.testing.expectError(error.FaultNotInErrorSet, IoFault.check(.{ .fail = error.NoSpaceLeft }, .fileReadPositional));
+    try expect.failure(error.FaultNotInErrorSet, IoFault.check(.{ .fail = error.NoSpaceLeft }, .fileReadPositional));
     try IoFault.check(.{ .fail = error.InputOutput }, .file_read_streaming);
     try IoFault.check(.{ .fail = error.Canceled }, .file_read_streaming);
     try IoFault.check(.{ .fail = error.ConnectionResetByPeer }, .net_receive);
-    try std.testing.expectError(error.FaultNotInErrorSet, IoFault.check(.{ .fail = error.InputOutput }, .now));
+    try expect.failure(error.FaultNotInErrorSet, IoFault.check(.{ .fail = error.InputOutput }, .now));
     try IoFault.check(.{ .fail = error.ConcurrencyUnavailable }, .concurrent);
     try IoFault.check(.{ .fail = error.OutOfMemory }, .alloc);
     try IoFault.check(.{ .fail = error.Whatever }, .foreign);
     try IoFault.check(.cancel, .sleep);
     try IoFault.check(.cancel, .net_read);
-    try std.testing.expectError(error.FaultNotApplicable, IoFault.check(.cancel, .futexWaitUncancelable));
-    try std.testing.expectError(error.FaultNotApplicable, IoFault.check(.cancel, .fileClose));
+    try expect.failure(error.FaultNotApplicable, IoFault.check(.cancel, .futexWaitUncancelable));
+    try expect.failure(error.FaultNotApplicable, IoFault.check(.cancel, .fileClose));
     try IoFault.check(.{ .short = 3 }, .fileReadPositional);
-    try std.testing.expectError(error.FaultNotApplicable, IoFault.check(.{ .short = 0 }, .fileReadPositional));
+    try expect.failure(error.FaultNotApplicable, IoFault.check(.{ .short = 0 }, .fileReadPositional));
     try IoFault.check(.{ .short = 0 }, .fileWritePositional);
     try IoFault.check(.{ .short = 0 }, .file_read_streaming);
-    try std.testing.expectError(error.FaultNotApplicable, IoFault.check(.{ .short = 3 }, .fileSync));
+    try expect.failure(error.FaultNotApplicable, IoFault.check(.{ .short = 3 }, .fileSync));
     try IoFault.check(.crash, .fileSync);
     try IoFault.check(.{ .delay = .fromSeconds(1) }, .fileSync);
 }
@@ -376,25 +377,25 @@ test "a lost answer needs a call that can fail with it, and leaves nothing unrel
     try IoFault.check(.{ .fail_after = error.InputOutput }, .file_write_streaming);
     try IoFault.check(.{ .fail_after = error.AccessDenied }, .dirRename);
     try IoFault.check(.{ .fail_after = error.Whatever }, .foreign);
-    try std.testing.expectError(error.FaultNotInErrorSet, IoFault.check(.{ .fail_after = error.NoSpaceLeft }, .fileReadPositional));
-    try std.testing.expectError(error.FaultNotApplicable, IoFault.check(.{ .fail_after = error.Canceled }, .fileSync));
-    try std.testing.expectError(error.FaultNotApplicable, IoFault.check(.{ .fail_after = error.OutOfMemory }, .alloc));
-    try std.testing.expectError(error.FaultNotApplicable, IoFault.check(.{ .fail_after = error.AccessDenied }, .dirOpenFile));
-    try std.testing.expectError(error.FaultNotApplicable, IoFault.check(.{ .fail_after = error.SystemResources }, .fileLock));
-    try std.testing.expectError(error.FaultNotApplicable, IoFault.check(.{ .fail_after = error.ConcurrencyUnavailable }, .concurrent));
+    try expect.failure(error.FaultNotInErrorSet, IoFault.check(.{ .fail_after = error.NoSpaceLeft }, .fileReadPositional));
+    try expect.failure(error.FaultNotApplicable, IoFault.check(.{ .fail_after = error.Canceled }, .fileSync));
+    try expect.failure(error.FaultNotApplicable, IoFault.check(.{ .fail_after = error.OutOfMemory }, .alloc));
+    try expect.failure(error.FaultNotApplicable, IoFault.check(.{ .fail_after = error.AccessDenied }, .dirOpenFile));
+    try expect.failure(error.FaultNotApplicable, IoFault.check(.{ .fail_after = error.SystemResources }, .fileLock));
+    try expect.failure(error.FaultNotApplicable, IoFault.check(.{ .fail_after = error.ConcurrencyUnavailable }, .concurrent));
 }
 
 test "a spurious wake is a futex wait's, a stall a cancelation point's, and a callback's follow-up is checked" {
     try IoFault.check(.spurious_wake, .futexWait);
     try IoFault.check(.spurious_wake, .futexWaitUncancelable);
-    try std.testing.expectError(error.FaultNotApplicable, IoFault.check(.spurious_wake, .sleep));
+    try expect.failure(error.FaultNotApplicable, IoFault.check(.spurious_wake, .sleep));
     try IoFault.check(.stall, .file_read_streaming);
     try IoFault.check(.stall, .fileSync);
-    try std.testing.expectError(error.FaultNotApplicable, IoFault.check(.stall, .fileClose));
+    try expect.failure(error.FaultNotApplicable, IoFault.check(.stall, .fileClose));
     var hook: Hook = .{ .run = struct {
         fn run(_: *Hook, _: Io) void {}
     }.run };
     try IoFault.check(.{ .call = .{ .hook = &hook, .then = &.{ .fail = error.ConcurrencyUnavailable } } }, .groupConcurrent);
-    try std.testing.expectError(error.FaultNotInErrorSet, IoFault.check(.{ .call = .{ .hook = &hook, .then = &.{ .fail = error.InputOutput } } }, .groupConcurrent));
+    try expect.failure(error.FaultNotInErrorSet, IoFault.check(.{ .call = .{ .hook = &hook, .then = &.{ .fail = error.InputOutput } } }, .groupConcurrent));
     try IoFault.check(.{ .call = .{ .hook = &hook, .then = &.crash } }, .fileSync);
 }

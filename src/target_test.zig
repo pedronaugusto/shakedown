@@ -2,6 +2,7 @@
 //! random drawing does not reach within the budget, which `check` finds by
 //! climbing toward it, steering inputs and a simulation alike.
 const std = @import("std");
+const expect = @import("expect.zig");
 const Io = std.Io;
 const testing = std.testing;
 const shakedown = @import("shakedown.zig");
@@ -105,9 +106,9 @@ test "random cases miss a sum that a climb toward it reaches, and the report nam
     // list climbs there.
     try testing.expect(!try found(&Sum{ .fails_at = 16_000, .steered = false }, Sum.body, 1, 256));
     var report: shakedown.CheckReport = undefined;
-    try testing.expectError(error.PropertyFailed, shakedown.check(testing.allocator, &Sum{ .fails_at = 16_000, .steered = true }, Sum.body, .{ .seed = 1, .diagnostics = &report, .fuzz = false }));
+    try expect.failure(error.PropertyFailed, shakedown.check(testing.allocator, &Sum{ .fails_at = 16_000, .steered = true }, Sum.body, .{ .seed = 1, .diagnostics = &report, .fuzz = false }));
     defer report.deinit();
-    try testing.expectEqual(error.SumTooLarge, report.err);
+    try expect.equal(error.SumTooLarge, report.err);
     try testing.expect(std.mem.find(u8, report.text, "of the climb toward the highest \"sum\"") != null);
     try testing.expect(std.mem.find(u8, report.text, "targets, the highest score a passing case reached:\n    sum: ") != null);
 }
@@ -128,11 +129,11 @@ test "a seed climbs the same way twice" {
     var tapes: [2][]u64 = undefined;
     var reports: [2]shakedown.CheckReport = undefined;
     for (&reports, &tapes) |*report, *tape| {
-        try testing.expectError(error.PropertyFailed, shakedown.check(testing.allocator, &Sum{ .fails_at = 16_000, .steered = true }, Sum.body, .{ .seed = 9, .diagnostics = report, .fuzz = false }));
+        try expect.failure(error.PropertyFailed, shakedown.check(testing.allocator, &Sum{ .fails_at = 16_000, .steered = true }, Sum.body, .{ .seed = 9, .diagnostics = report, .fuzz = false }));
         tape.* = report.tape;
     }
     defer for (&reports) |*report| report.deinit();
-    try testing.expectEqualSlices(u64, tapes[0], tapes[1]);
+    try expect.equalSlices(u64, tapes[0], tapes[1]);
     try testing.expectEqualStrings(reports[0].text, reports[1].text);
 }
 
@@ -145,5 +146,5 @@ const Explored = struct {
 test "a target under explore does nothing" {
     const result = try shakedown.explore(testing.allocator, {}, Explored.body, .{});
     try testing.expect(result.complete);
-    try testing.expectEqual(@as(u64, 4), result.runs);
+    try expect.equal(@as(u64, 4), result.runs);
 }

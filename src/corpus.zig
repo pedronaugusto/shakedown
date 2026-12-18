@@ -9,6 +9,7 @@
 //! length and truncated, a seed that silently tests nothing; these build
 //! the bytes from what the draws should be.
 const std = @import("std");
+const expect = @import("expect.zig");
 const Untraced = @import("alloc/Untraced.zig");
 
 /// Runs `row(ctx, gpa, line)` on each line of `text` that is not empty: a
@@ -144,11 +145,11 @@ pub fn encode(comptime items: []const Item) []const u8 {
 }
 
 test "an entry is its length, little-endian, then its bytes" {
-    try std.testing.expectEqualSlices(u8, comptime encode(&.{.{ .slice = "abc" }}), entry("abc"));
-    try std.testing.expectEqualSlices(u8, "\x03\x00\x00\x00abc", entry("abc"));
-    try std.testing.expectEqualSlices(u8, "\x00\x00\x00\x00", entry(""));
+    try expect.equalSlices(u8, comptime encode(&.{.{ .slice = "abc" }}), entry("abc"));
+    try expect.equalSlices(u8, "\x03\x00\x00\x00abc", entry("abc"));
+    try expect.equalSlices(u8, "\x00\x00\x00\x00", entry(""));
     const long: [300]u8 = @splat('x');
-    try std.testing.expectEqualSlices(u8, "\x2c\x01\x00\x00" ++ &long, entry(&long));
+    try expect.equalSlices(u8, "\x2c\x01\x00\x00" ++ &long, entry(&long));
 }
 
 test "Smith draws back exactly what was encoded" {
@@ -161,7 +162,7 @@ test "Smith draws back exactly what was encoded" {
         .{ .eos = true },
     });
     var smith: std.testing.Smith = .{ .in = input };
-    try std.testing.expectEqual(@as(u64, 7), smith.valueRangeAtMost(u64, 0, 100));
+    try expect.equal(@as(u64, 7), smith.valueRangeAtMost(u64, 0, 100));
     var buf: [16]u8 = undefined;
     const n = smith.slice(&buf);
     try std.testing.expectEqualStrings("hello", buf[0..n]);
@@ -169,23 +170,23 @@ test "Smith draws back exactly what was encoded" {
     var three: [3]u8 = undefined;
     smith.bytes(&three);
     try std.testing.expectEqualStrings("xyz", &three);
-    try std.testing.expectEqual(@as(u64, 0xfedc_ba98_7654_3210), smith.value(u64));
+    try expect.equal(@as(u64, 0xfedc_ba98_7654_3210), smith.value(u64));
     try std.testing.expect(smith.eos());
-    try std.testing.expectEqual(@as(usize, 0), smith.in.?.len);
+    try expect.equal(@as(usize, 0), smith.in.?.len);
 }
 
 test "entries is an entry of each, in order, for a corpus of any length" {
     const corpus = entries(&.{ "abc", "", "\x00\xff" });
-    try std.testing.expectEqual(@as(usize, 3), corpus.len);
-    try std.testing.expectEqualSlices(u8, entry("abc"), corpus[0]);
-    try std.testing.expectEqualSlices(u8, entry(""), corpus[1]);
-    try std.testing.expectEqualSlices(u8, entry("\x00\xff"), corpus[2]);
-    try std.testing.expectEqual(@as(usize, 0), entries(&.{}).len);
+    try expect.equal(@as(usize, 3), corpus.len);
+    try expect.equalSlices(u8, entry("abc"), corpus[0]);
+    try expect.equalSlices(u8, entry(""), corpus[1]);
+    try expect.equalSlices(u8, entry("\x00\xff"), corpus[2]);
+    try expect.equal(@as(usize, 0), entries(&.{}).len);
 
     const list: [5000][]const u8 = @splat("x");
     const many = entries(&list);
-    try std.testing.expectEqual(@as(usize, 5000), many.len);
-    for (many) |e| try std.testing.expectEqualSlices(u8, "\x01\x00\x00\x00x", e);
+    try expect.equal(@as(usize, 5000), many.len);
+    for (many) |e| try expect.equalSlices(u8, "\x01\x00\x00\x00x", e);
 }
 
 /// `repeat` through a function that is not inline, for the tests: the
@@ -199,24 +200,24 @@ test "repeat writes text a number of times, static and 0-terminated like a liter
     // Known at compile time, so it joins other text with `++`.
     const joined = repeat("a", 3) ++ "b";
     try std.testing.expectEqualStrings("aaab", joined);
-    try std.testing.expectEqual(@as(usize, 0), repeat("", 5).len);
-    try std.testing.expectEqual(@as(usize, 0), repeat("xyz", 0).len);
+    try expect.equal(@as(usize, 0), repeat("", 5).len);
+    try expect.equal(@as(usize, 0), repeat("xyz", 0).len);
     try std.testing.expectEqualStrings("x", repeat("x", 1));
 
     const terminated: [:0]const u8 = repeat("ab", 2);
-    try std.testing.expectEqual(@as(u8, 0), terminated[terminated.len]);
+    try expect.equal(@as(u8, 0), terminated[terminated.len]);
     const first = repeated();
     const second = repeated();
     try std.testing.expectEqualStrings("ababab", first);
-    try std.testing.expectEqual(first.ptr, second.ptr);
+    try expect.equal(first.ptr, second.ptr);
 }
 
 test "repeat makes any count inside the default eval branch quota" {
     // A copy per loop iteration would need a quota in the hundreds of thousands.
     const big = repeat("ab", 1 << 16);
-    try std.testing.expectEqual(@as(usize, 1 << 17), big.len);
-    try std.testing.expectEqual(@as(usize, 1 << 16), std.mem.count(u8, big, "ab"));
-    try std.testing.expectEqual(@as(u8, 0), big[big.len]);
+    try expect.equal(@as(usize, 1 << 17), big.len);
+    try expect.equal(@as(usize, 1 << 16), std.mem.count(u8, big, "ab"));
+    try expect.equal(@as(u8, 0), big[big.len]);
 }
 
 /// Each row's text and whether it leaked, for the tests of `rows`.
@@ -243,7 +244,7 @@ const Seen = struct {
 test "rows runs each line that is not empty, in order, with an allocator of its own" {
     var seen: Seen = .{};
     try rows(std.testing.allocator, "a\n\nb c\nd\n", &seen, Seen.row);
-    try std.testing.expectEqual(@as(usize, 3), seen.count);
+    try expect.equal(@as(usize, 3), seen.count);
     try std.testing.expectEqualStrings("a", seen.lines[0]);
     try std.testing.expectEqualStrings("b c", seen.lines[1]);
     try std.testing.expectEqualStrings("d", seen.lines[2]);
@@ -251,15 +252,15 @@ test "rows runs each line that is not empty, in order, with an allocator of its 
 
 test "rows stops at the first row that fails and returns its error" {
     var seen: Seen = .{};
-    try std.testing.expectError(error.BadRow, rows(std.testing.allocator, "a\nbad\nc", &seen, Seen.row));
-    try std.testing.expectEqual(@as(usize, 2), seen.count);
+    try expect.failure(error.BadRow, rows(std.testing.allocator, "a\nbad\nc", &seen, Seen.row));
+    try expect.equal(@as(usize, 2), seen.count);
 }
 
 test "a row that leaks fails with error.Leaked, run again traced" {
     // It leaks only the first time, so the traced run logs no leak here.
     var seen: Seen = .{ .leaky = "b" };
-    try std.testing.expectError(error.Leaked, rows(std.testing.allocator, "a\nb\nc", &seen, Seen.row));
-    try std.testing.expectEqual(@as(usize, 3), seen.count);
+    try expect.failure(error.Leaked, rows(std.testing.allocator, "a\nb\nc", &seen, Seen.row));
+    try expect.equal(@as(usize, 3), seen.count);
     try std.testing.expectEqualStrings("b", seen.lines[1]);
     try std.testing.expectEqualStrings("b", seen.lines[2]);
 }

@@ -3,6 +3,7 @@
 //! depend on state outside its `Io` are each caught. A run that draws a
 //! name from `io.random` draws the same name in every run.
 const std = @import("std");
+const expect = @import("expect.zig");
 const Io = std.Io;
 const testing = std.testing;
 const shakedown = @import("shakedown.zig");
@@ -134,12 +135,12 @@ test "everyFault's shards fault the clean run's steps between them, each once" {
     for (0..3) |index| {
         const shard: shakedown.Shard = .{ .index = @intCast(index), .count = 3 };
         const part = try shakedown.everyFault(testing.allocator, testing.io, &save, .{ .shard = shard });
-        try testing.expectEqual(whole.steps, part.steps);
+        try expect.equal(whole.steps, part.steps);
         try testing.expect(part.runs > 1);
         faulted += part.runs - 1;
     }
-    try testing.expectEqual(whole.runs - 1, faulted);
-    try testing.expectError(error.CheckFailed, shakedown.everyFault(testing.allocator, testing.io, &save, .{ .shard = .{ .index = 3, .count = 3 } }));
+    try expect.equal(whole.runs - 1, faulted);
+    try expect.failure(error.CheckFailed, shakedown.everyFault(testing.allocator, testing.io, &save, .{ .shard = .{ .index = 3, .count = 3 } }));
 }
 
 test "a save in place is caught losing the old save" {
@@ -148,11 +149,11 @@ test "a save in place is caught losing the old save" {
     var save: Save = .{ .dir = tmp.dir, .how = .in_place };
     var report: shakedown.EveryFaultReport = .{};
     defer report.deinit();
-    try testing.expectError(error.CheckFailed, shakedown.everyFault(testing.allocator, testing.io, &save, .{ .diagnostics = &report }));
+    try expect.failure(error.CheckFailed, shakedown.everyFault(testing.allocator, testing.io, &save, .{ .diagnostics = &report }));
     const failure = report.failure.?;
-    try testing.expectEqual(@as(anyerror, error.SaveLost), failure.err);
+    try expect.equal(@as(anyerror, error.SaveLost), failure.err);
     // The file was created, so truncated; the write is where the old save dies.
-    try testing.expectEqual(shakedown.IoCall.fileWritePositional, failure.injected.?.call);
+    try expect.equal(shakedown.IoCall.fileWritePositional, failure.injected.?.call);
     try testing.expect(std.mem.find(u8, failure.trace, "fileWritePositional") != null);
 }
 
@@ -164,9 +165,9 @@ test "a buffer leaked on an error path is caught by an allocator check" {
     defer report.deinit();
     const result = shakedown.everyFault(testing.allocator, testing.io, &save, .{ .diagnostics = &report });
     // The leak is real: free what the failing run left behind.
-    try testing.expectError(error.CheckFailed, result);
-    try testing.expectEqual(@as(anyerror, error.Leaked), report.failure.?.err);
-    try testing.expectEqual(@as(usize, 3), save.counting.live_bytes);
+    try expect.failure(error.CheckFailed, result);
+    try expect.equal(@as(anyerror, error.Leaked), report.failure.?.err);
+    try expect.equal(@as(usize, 3), save.counting.live_bytes);
     testing.allocator.free(save.kept.?);
 }
 
@@ -183,7 +184,7 @@ test "a run that names its temp file from io.random draws the same name in every
     try testing.expect(!std.mem.eql(u8, &save.first.?, &other.first.?));
     var again: Save = .{ .dir = tmp.dir, .how = .random_name };
     _ = try shakedown.everyFault(testing.allocator, testing.io, &again, .{ .random_seed = 1 });
-    try testing.expectEqualSlices(u8, &other.first.?, &again.first.?);
+    try expect.equalSlices(u8, &other.first.?, &again.first.?);
 }
 
 test "a run whose calls depend on state outside its Io is refused as nondeterministic" {
@@ -192,7 +193,7 @@ test "a run whose calls depend on state outside its Io is refused as nondetermin
     var save: Save = .{ .dir = tmp.dir, .how = .counted_name };
     var report: shakedown.EveryFaultReport = .{};
     defer report.deinit();
-    try testing.expectError(error.Nondeterministic, shakedown.everyFault(testing.allocator, testing.io, &save, .{ .diagnostics = &report }));
+    try expect.failure(error.Nondeterministic, shakedown.everyFault(testing.allocator, testing.io, &save, .{ .diagnostics = &report }));
     try testing.expect(report.failure.?.difference != null);
     // The report shows the clean run's side of the difference after the
     // faulted run's records.
@@ -225,7 +226,7 @@ pub const Seam = struct {
         _ = io;
         const at = injected orelse return result;
         if (at.call == .foreign) {
-            try testing.expectError(error.InputOutput, result);
+            try expect.failure(error.InputOutput, result);
             s.raw_failures += 1;
         }
     }
@@ -244,13 +245,13 @@ pub const Seam = struct {
 test "a seam's raw calls are faulted with the Io calls around them" {
     var seam: Seam = .{};
     const report = try shakedown.everyFault(testing.allocator, testing.io, &seam, .{});
-    try testing.expectEqual(@as(u64, 3), report.steps);
-    try testing.expectEqual(@as(u32, 1), seam.raw_failures);
+    try expect.equal(@as(u64, 3), report.steps);
+    try expect.equal(@as(u32, 1), seam.raw_failures);
 }
 
 test "a clean run longer than max_steps is refused" {
     var seam: Seam = .{};
-    try testing.expectError(error.TooManySteps, shakedown.everyFault(testing.allocator, testing.io, &seam, .{ .max_steps = 2 }));
+    try expect.failure(error.TooManySteps, shakedown.everyFault(testing.allocator, testing.io, &seam, .{ .max_steps = 2 }));
 }
 
 /// Records the order of its hooks, and frees in `tearDown` what `check`
@@ -282,7 +283,7 @@ pub const Ordered = struct {
         _ = io;
         o.note('c');
         // The clean run passes; the one faulted run is the cancel of its sleep.
-        if (injected == null) try result else try testing.expectError(error.Canceled, result);
+        if (injected == null) try result else try expect.failure(error.Canceled, result);
         const scratch = o.scratch orelse return error.TornDown;
         try testing.expectEqualStrings("state", scratch);
         if (o.fail_check) return error.Judged;
@@ -299,15 +300,15 @@ test "check judges a run before its tearDown, on passing and failing runs" {
     var ordered: Ordered = .{};
     const report = try shakedown.everyFault(testing.allocator, testing.io, &ordered, .{ .short = false });
     // One clean run, then one run per fault of the one sleep.
-    try testing.expectEqual(@as(u64, 1), report.steps);
-    try testing.expectEqual(@as(u64, 2), report.runs);
+    try expect.equal(@as(u64, 1), report.steps);
+    try expect.equal(@as(u64, 2), report.runs);
     try testing.expectEqualStrings("srctsrct", ordered.log[0..ordered.len]);
 
     var failing: Ordered = .{ .fail_check = true };
     var failed: shakedown.EveryFaultReport = .{};
     defer failed.deinit();
-    try testing.expectError(error.CheckFailed, shakedown.everyFault(testing.allocator, testing.io, &failing, .{ .diagnostics = &failed }));
-    try testing.expectEqual(@as(anyerror, error.Judged), failed.failure.?.err);
+    try expect.failure(error.CheckFailed, shakedown.everyFault(testing.allocator, testing.io, &failing, .{ .diagnostics = &failed }));
+    try expect.equal(@as(anyerror, error.Judged), failed.failure.?.err);
     try testing.expectEqualStrings("srct", failing.log[0..failing.len]);
 }
 
@@ -353,7 +354,7 @@ pub const Protected = struct {
         p.faulted += 1;
         // Only cancels are tried, and one that lands is the run's error.
         try testing.expect(fault.fault == .cancel);
-        try testing.expectError(error.Canceled, result);
+        try expect.failure(error.Canceled, result);
     }
 
     pub fn tearDown(p: *Protected) void {
@@ -370,7 +371,7 @@ test "a cancel the protection keeps out is no fault, and its run is checked as a
         // Every cancelation point in the child was tried; only its sleep's
         // landed. The clean run, and each one inside the protection, were
         // checked as clean.
-        try testing.expectEqual(report.runs, protected.faulted + protected.clean);
+        try expect.equal(report.runs, protected.faulted + protected.clean);
         try testing.expect(protected.clean > 1);
         try testing.expect(protected.faulted >= 1);
     }
@@ -383,7 +384,7 @@ test "lost answers are tried where asked, and a save through a rename survives t
     const without = try shakedown.everyFault(testing.allocator, testing.io, &save, .{});
     const with = try shakedown.everyFault(testing.allocator, testing.io, &save, .{ .lost_answers = &.{error.InputOutput} });
     // The write and the sync can lose their answer with InputOutput.
-    try testing.expectEqual(without.runs + 2, with.runs);
+    try expect.equal(without.runs + 2, with.runs);
 }
 
 /// Reads a whole file positionally: every faulted run either fails or reads
@@ -452,9 +453,9 @@ test "a lookup failed in place of the call closes its queue, as the call would" 
             defer fio.deinit();
             var buffer: [4]Io.net.HostName.LookupResult = undefined;
             var queue: Io.Queue(Io.net.HostName.LookupResult) = .init(&buffer);
-            try testing.expectError(error.NameServerFailure, Io.net.HostName.lookup(try .init("server.test"), fio.io(), &queue, .{ .port = 80 }));
+            try expect.failure(error.NameServerFailure, Io.net.HostName.lookup(try .init("server.test"), fio.io(), &queue, .{ .port = 80 }));
             // A reader of the queue is told it ended, where it waited forever.
-            try testing.expectError(error.Closed, queue.getOne(base));
+            try expect.failure(error.Closed, queue.getOne(base));
         }
     };
     try simFinished(sim.run(Work.run, .{sim.io()}));
@@ -479,7 +480,7 @@ test "a group's await canceled in place of the call returns once every member ha
             var ran = false;
             var group: Io.Group = .init;
             try group.concurrent(io, member, .{ io, &ran });
-            try testing.expectError(error.Canceled, group.await(io));
+            try expect.failure(error.Canceled, group.await(io));
             try testing.expect(ran);
         }
     };
@@ -489,7 +490,7 @@ test "a group's await canceled in place of the call returns once every member ha
 test "the write-file calls' reader errors are never injected in place of the call" {
     for ([_]shakedown.IoCall{ .netWriteFile, .fileWriteFileStreaming, .fileWriteFilePositional }) |call| {
         for ([_]anyerror{ error.ReadFailed, error.EndOfStream }) |err| {
-            try testing.expectError(error.FaultNotInErrorSet, FaultIo.init(testing.allocator, testing.io, .{ .plan = &.{.{ .at = .{ .nth = .{ .call = call, .n = 1 } }, .fault = .{ .fail = err } }} }));
+            try expect.failure(error.FaultNotInErrorSet, FaultIo.init(testing.allocator, testing.io, .{ .plan = &.{.{ .at = .{ .nth = .{ .call = call, .n = 1 } }, .fault = .{ .fail = err } }} }));
         }
     }
     // The call's own errors still are.
@@ -566,7 +567,7 @@ test "a call that returned before the fault fired, differently from the clean ru
     var growing: Growing = .{ .dir = tmp.dir };
     var report: shakedown.EveryFaultReport = .{};
     defer report.deinit();
-    try testing.expectError(error.Nondeterministic, shakedown.everyFault(testing.allocator, testing.io, &growing, .{ .diagnostics = &report, .short = false, .alloc = false }));
+    try expect.failure(error.Nondeterministic, shakedown.everyFault(testing.allocator, testing.io, &growing, .{ .diagnostics = &report, .short = false, .alloc = false }));
     try testing.expect(report.failure.?.difference != null);
 }
 
@@ -714,10 +715,10 @@ test "on a simulation, an order that loses a line is found by some seed, as the 
             kept.deinit();
             passed = true;
         } else |err| {
-            try testing.expectEqual(error.CheckFailed, err);
+            try expect.equal(error.CheckFailed, err);
             const f = report.failure.?;
-            try testing.expectEqual(error.LostLine, f.err);
-            try testing.expectEqual(@as(?shakedown.Injected, null), f.injected);
+            try expect.equal(error.LostLine, f.err);
+            try expect.equal(@as(?shakedown.Injected, null), f.injected);
             found = true;
         }
         if (found and passed) break;
@@ -736,8 +737,8 @@ test "on a simulation, a sweep repeats under the same seed, run for run" {
     defer a.deinit();
     var b = try second.sweep(7, &reports[1]);
     defer b.deinit();
-    try testing.expectEqual(a.steps, b.steps);
-    try testing.expectEqual(a.runs, b.runs);
-    try testing.expectEqual(first.logs.items.len, second.logs.items.len);
+    try expect.equal(a.steps, b.steps);
+    try expect.equal(a.runs, b.runs);
+    try expect.equal(first.logs.items.len, second.logs.items.len);
     for (first.logs.items, second.logs.items) |x, y| try testing.expectEqualStrings(x, y);
 }

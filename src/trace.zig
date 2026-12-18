@@ -11,6 +11,7 @@
 //! interned on `append`, so a caller may pass temporaries; a path a run
 //! names a thousand times is stored once.
 const std = @import("std");
+const expect = @import("expect.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const ids = @import("ids.zig");
@@ -314,16 +315,16 @@ test "a trace keeps every record, or the newest n, or none, and hashes them all"
         try off.append(record);
     }
     @memset(&buffer, 'x');
-    try std.testing.expectEqual(@as(usize, 5), all.records().len);
+    try expect.equal(@as(usize, 5), all.records().len);
     try std.testing.expectEqualStrings("n0", all.records()[4].event.name);
     try std.testing.expect(all.records()[0].event.name.ptr == all.records()[2].event.name.ptr);
     const tail = last.records();
-    try std.testing.expectEqual(@as(usize, 3), tail.len);
-    for (tail, 2..) |r, step| try std.testing.expectEqual(@as(u64, step), r.step);
-    try std.testing.expectEqual(@as(usize, 0), off.records().len);
-    try std.testing.expectEqual(all.hash(), last.hash());
-    try std.testing.expectEqual(all.hash(), off.hash());
-    try std.testing.expectEqual(@as(u64, 5), off.len());
+    try expect.equal(@as(usize, 3), tail.len);
+    for (tail, 2..) |r, step| try expect.equal(@as(u64, step), r.step);
+    try expect.equal(@as(usize, 0), off.records().len);
+    try expect.equal(all.hash(), last.hash());
+    try expect.equal(all.hash(), off.hash());
+    try expect.equal(@as(u64, 5), off.len());
 }
 
 test "firstDifference names the first record two runs part at" {
@@ -336,12 +337,12 @@ test "firstDifference names the first record two runs part at" {
         const v: u32 = if (i == 61) 0 else @intCast(i);
         try b.append(.{ .step = i, .event = .{ .name = "x", .value = v } });
     }
-    try std.testing.expectEqual(@as(?u64, 61), TestTrace.firstDifference(&a, &b));
+    try expect.equal(@as(?u64, 61), TestTrace.firstDifference(&a, &b));
     var prefix: TestTrace = .init(std.testing.allocator, .all);
     defer prefix.deinit();
     for (0..40) |i| try prefix.append(.{ .step = i, .event = .{ .name = "x", .value = @intCast(i) } });
-    try std.testing.expectEqual(@as(?u64, null), TestTrace.firstDifference(&a, &prefix));
-    try std.testing.expectEqual(a.hashAt(39), prefix.hashAt(39));
+    try expect.equal(@as(?u64, null), TestTrace.firstDifference(&a, &prefix));
+    try expect.equal(a.hashAt(39), prefix.hashAt(39));
 }
 
 test "the timestamp and task are not part of the hash" {
@@ -351,8 +352,8 @@ test "the timestamp and task are not part of the hash" {
     defer b.deinit();
     try a.append(.{ .step = 0, .task = .fromRaw(1), .at = .fromNanoseconds(5), .event = .{ .name = "x", .value = 1 } });
     try b.append(.{ .step = 0, .task = .fromRaw(2), .at = .fromNanoseconds(9), .event = .{ .name = "x", .value = 1 } });
-    try std.testing.expectEqual(a.hash(), b.hash());
-    try std.testing.expectEqual(@as(?u64, null), TestTrace.firstDifference(&a, &b));
+    try expect.equal(a.hash(), b.hash());
+    try expect.equal(@as(?u64, null), TestTrace.firstDifference(&a, &b));
 }
 
 test "a trace formats one line per record" {
@@ -363,7 +364,7 @@ test "a trace formats one line per record" {
     var out: Io.Writer.Allocating = .init(std.testing.allocator);
     defer out.deinit();
     try t.format(&out.writer);
-    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, out.written(), "\n"));
+    try expect.equal(@as(usize, 2), std.mem.count(u8, out.written(), "\n"));
     try std.testing.expect(std.mem.startsWith(u8, out.written(), "     0   0 "));
 }
 
@@ -376,9 +377,9 @@ test "keep counts what it cannot store, hashes it, and says so" {
     const record: TestTrace.Record = .{ .step = 0, .event = .{ .name = "open", .value = 3 } };
     t.keep(record);
     try all.append(record);
-    try std.testing.expectEqual(@as(u64, 1), t.dropped);
-    try std.testing.expectEqual(@as(usize, 0), t.records().len);
-    try std.testing.expectEqual(all.hash(), t.hash());
+    try expect.equal(@as(u64, 1), t.dropped);
+    try expect.equal(@as(usize, 0), t.records().len);
+    try expect.equal(all.hash(), t.hash());
     var out: Io.Writer.Allocating = .init(std.testing.allocator);
     defer out.deinit();
     try t.format(&out.writer);
@@ -395,10 +396,10 @@ test "a window keeps the newest records and the hash, and nothing that grows" {
         try window.append(record);
         try all.append(record);
     }
-    try std.testing.expectEqual(@as(usize, 0), window.prefixes.capacity);
-    try std.testing.expectEqual(@as(usize, 4), window.records().len);
-    try std.testing.expectEqual(@as(u64, 996), window.records()[0].step);
-    try std.testing.expectEqual(all.hash(), window.hash());
-    try std.testing.expectEqual(@as(?u64, null), window.hashAt(3));
-    try std.testing.expectEqual(@as(?u64, null), TestTrace.firstDifference(&window, &all));
+    try expect.equal(@as(usize, 0), window.prefixes.capacity);
+    try expect.equal(@as(usize, 4), window.records().len);
+    try expect.equal(@as(u64, 996), window.records()[0].step);
+    try expect.equal(all.hash(), window.hash());
+    try expect.equal(@as(?u64, null), window.hashAt(3));
+    try expect.equal(@as(?u64, null), TestTrace.firstDifference(&window, &all));
 }

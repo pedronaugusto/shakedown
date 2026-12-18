@@ -2,6 +2,7 @@
 //! Darwin uses canonical decomposition and case folding; Windows uses simple
 //! Unicode uppercase (no multi-character expansions). POSIX never enters here.
 const std = @import("std");
+const expect = @import("../../expect.zig");
 const Mapping = struct { from: u21, to: []const u21 };
 const Pair = struct { from: u21, to: u21 };
 fn lookup(comptime T: type, table: []const T, cp: u21) ?T {
@@ -109,7 +110,7 @@ test "the key of a name in ASCII is the tables' key" {
             const name = [1]u8{@intCast(c)};
             var fast: [1024]u21 = undefined;
             var slow: [1024]u21 = undefined;
-            try std.testing.expectEqualSlices(u21, key(&name, &slow, darwin).?, asciiKey(&name, &fast, darwin).?);
+            try expect.equalSlices(u21, key(&name, &slow, darwin).?, asciiKey(&name, &fast, darwin).?);
         }
     }
 }
@@ -119,7 +120,7 @@ test "names equal share a hash" {
     for ([_]bool{ false, true }) |darwin| {
         for (pairs) |pair| {
             if (!equal(pair[0], pair[1], darwin)) continue;
-            try std.testing.expectEqual(hash(pair[0], darwin), hash(pair[1], darwin));
+            try expect.equal(hash(pair[0], darwin), hash(pair[1], darwin));
         }
     }
 }
