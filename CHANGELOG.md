@@ -16,6 +16,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- The benchmarks are a program of their own, in a layer of their own above the public module, where they were declared test support: their calls of `check` are the workload they time, never a test's. The comparison program builds from `src/bench/compare.zig`, the entry the package installs, and `bench/compare.zig`, which only forwarded to it, is gone.
 - `check`, in a test outside the fuzzer and given `std.testing.allocator`, gives each case a `std.testing.allocator` and a `std.testing.io` of its own, as preflight's fuzzer gives each input, and a case that leaves any of that allocator's memory live at its end fails the run as `error.Leaked`, reported with its tape as it ran: not shrunk, and no case runs after it, since what it kept went with its allocator. Memory one case kept for the next and the test freed at its end, such as a test helper's list, passed every local run and failed only the hosted fuzz job, whose check is per input. The case's `std.testing.io` is ended, its threads joined, before its leaks are counted: a task of an `Io.Group` frees itself on its worker after the group's await has returned, so on the test's own Io a parallel decoder's task could still be live when the case was checked. The test's `std.testing.io` ends when `check` begins, so a task the test started on it must have ended by then, as under the fuzzer; the test has a fresh one when `check` returns. Each of the run's allocators has its own canary, so memory made before the run and freed inside a case, or the other way, panics as under the fuzzer. `check`'s own bookkeeping allocates from the test's allocator, set aside while the cases run; given another allocator, `check` runs as before.
 
 ### Fixed
@@ -74,7 +75,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Changed
 
 - Requires Zig 0.17.1 (`minimum_zig_version`), the family's Zig. A simulation's run of a seed that waits on an `Io.Event` with a timeout differs from 0.17.0's: 0.17.1's `Event.waitTimeout` reads the clock for its deadline before it waits, one more call in the trace.
-- Development on preflight 5c92696, and the workflow generated for its ci, release and nightly tiers.
+- Development on preflight 0a1f5b9, and the workflow generated for its ci, release and nightly tiers.
 - `alloc.Erased.overwritten` (and so the unseen counts of `Erased` and `Unwiped`) judges a block by its bytes in every build, where it first asked std's mode through the deprecated `std.debug.runtime_safety`; this module's own mode would be wrong wherever shakedown builds in another mode than the test. A block the program left with every byte 0xaa, in a build where `Allocator.free` does not fill, is now counted unseen, a skip, where it failed as unerased; never a pass.
 - Pins aegis 0.5.0 and shuttle 0.6.0.
 - shakedown's own development holds it to the family's policy: `"policy": "family"` in ci/preflight.json, beside the hardened profile ci/workflow.json declares; the hardened and hardened-tsan legs pass. The release tier also runs the unit suite under ThreadSanitizer.

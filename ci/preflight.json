@@ -8,8 +8,7 @@
     "src/tests.zig"
   ],
   "test_support": [
-    "src/testing/**",
-    "bench/**"
+    "src/testing/**"
   ],
   "function_exceptions": {},
   "layout_exceptions": {},

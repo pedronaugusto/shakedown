@@ -12,6 +12,7 @@
     { "module": "src/conformance/", "rules": ["A009"], "reason": "std's file reads are the subject of the conformance checks" },
     { "file": "src/conformance/files.zig", "rules": ["P006"], "reason": "the conformance checks call every file operation std.Io names, sync among them, on the Io under check: what they test is that Io's answer, not what reached a disk" },    { "file": "src/fuzz.zig", "rules": ["A009"], "reason": "the fuzzer's cache: reads what the fuzzer left, to judge the session" },
     { "file": "src/fuzz/main.zig", "rules": ["A009"], "reason": "the fuzz campaign's driver: runs the package's own fuzz step and reads its result" },
-    { "file": "src/bench/compare.zig", "rules": ["A009"], "reason": "the benchmark comparison tool: reads the two result files named on its command line" }
+    { "file": "src/bench/compare.zig", "rules": ["A009"], "reason": "the benchmark comparison tool: reads the two result files named on its command line" },
+    { "file": "bench/main.zig", "rules": ["A007", "A009", "A011", "A015"], "reason": "the benchmarks time std.Io's own calls under shakedown's simulated Io and std's: the atomics, futex words, locks, durations, handles and reads they make are the workload measured, as conformance.zig's are its subject" }
   ]
 }
