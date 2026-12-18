@@ -1,5 +1,6 @@
 //! Independent fixtures for stateful traces and concurrent histories.
 const std = @import("std");
+const expect = @import("expect.zig");
 const t = std.testing;
 const sd = @import("shakedown.zig");
 const lin = sd.linearizable;
@@ -51,8 +52,8 @@ fn stackProperty(_: void, c: *sd.Case) !void {
         error.LimitExceeded => return error.Unsatisfiable,
         else => return err,
     };
-    try t.expectEqual(driver.state, machine.state);
-    try t.expectEqual(driver.calls, machine.completed);
+    try expect.equal(driver.state, machine.state);
+    try expect.equal(driver.calls, machine.completed);
 }
 test "B6 Machine property shares Case Source and generator vocabulary" {
     try sd.check(t.allocator, {}, stackProperty, .{ .seed = 123, .cases = 100 });
@@ -61,17 +62,17 @@ test "B6 Machine property shares Case Source and generator vocabulary" {
 test "B6 Machine command replay validates before side effects and retains failure prefix" {
     var driver: StackDriver = .{};
     var machine: Sm = .init(0);
-    try t.expectError(error.InvalidTrace, machine.replay(t.io, &driver, &.{ .push, .pop, .pop }, .{}));
-    try t.expectEqual(@as(u32, 0), driver.calls);
-    try t.expectError(error.TraceFull, machine.replay(t.io, &driver, &.{.push}, .{ .trace = &.{} }));
-    try t.expectError(error.LimitExceeded, machine.replay(t.io, &driver, &.{.push}, .{ .max_commands = 0 }));
+    try expect.failure(error.InvalidTrace, machine.replay(t.io, &driver, &.{ .push, .pop, .pop }, .{}));
+    try expect.equal(@as(u32, 0), driver.calls);
+    try expect.failure(error.TraceFull, machine.replay(t.io, &driver, &.{.push}, .{ .trace = &.{} }));
+    try expect.failure(error.LimitExceeded, machine.replay(t.io, &driver, &.{.push}, .{ .max_commands = 0 }));
     var trace: [2]Sm.Step = undefined;
     driver.broken = true;
-    try t.expectError(error.PostconditionFailed, machine.replay(t.io, &driver, &.{ .push, .pop }, .{ .trace = &trace }));
-    try t.expectEqual(@as(usize, 2), machine.recorded);
-    try t.expectEqual(@as(u64, 1), machine.completed);
-    try t.expectEqual(@as(u8, 1), machine.state);
-    try t.expectEqual(@as(u8, 99), trace[1].response);
+    try expect.failure(error.PostconditionFailed, machine.replay(t.io, &driver, &.{ .push, .pop }, .{ .trace = &trace }));
+    try expect.equal(@as(usize, 2), machine.recorded);
+    try expect.equal(@as(u64, 1), machine.completed);
+    try expect.equal(@as(u8, 1), machine.state);
+    try expect.equal(@as(u8, 99), trace[1].response);
 }
 
 test "B6 Machine deterministic tape replay and explicit generation exhaustion" {
@@ -81,23 +82,23 @@ test "B6 Machine deterministic tape replay and explicit generation exhaustion" {
     var a: StackDriver = .{};
     var machine: Sm = .init(0);
     try machine.run(t.io, t.allocator, &source, &a, .{});
-    try t.expectEqual(@as(u32, 2), a.calls);
-    try t.expectEqualSlices(u64, &tape, source.tape().choices);
+    try expect.equal(@as(u32, 2), a.calls);
+    try expect.equalSlices(u64, &tape, source.tape().choices);
     source.restart(.{ .replay = &tape });
     var b: StackDriver = .{};
     machine = .init(0);
     try machine.run(t.io, t.allocator, &source, &b, .{});
-    try t.expectEqual(a.state, b.state);
-    try t.expectEqual(a.calls, b.calls);
+    try expect.equal(a.state, b.state);
+    try expect.equal(a.calls, b.calls);
     source.restart(.{ .replay = &.{ 999999, 1 } });
     machine = .init(0);
-    try t.expectError(error.Unsatisfiable, machine.run(t.io, t.allocator, &source, &b, .{ .max_tries = 1 }));
+    try expect.failure(error.Unsatisfiable, machine.run(t.io, t.allocator, &source, &b, .{ .max_tries = 1 }));
     source.restart(.{ .replay = &tape });
-    try t.expectError(error.LimitExceeded, machine.run(t.io, t.allocator, &source, &b, .{ .max_commands = 0 }));
+    try expect.failure(error.LimitExceeded, machine.run(t.io, t.allocator, &source, &b, .{ .max_commands = 0 }));
     source.restart(.{ .replay = &tape });
     b.fail = true;
-    try t.expectError(error.DriverFailed, machine.run(t.io, t.allocator, &source, &b, .{}));
-    try t.expectEqual(@as(u64, 0), machine.completed);
+    try expect.failure(error.DriverFailed, machine.run(t.io, t.allocator, &source, &b, .{}));
+    try expect.equal(@as(u64, 0), machine.completed);
 }
 
 const Shrinking = struct {
@@ -112,22 +113,22 @@ const Shrinking = struct {
 test "B6 Machine shrinking preserves prerequisite commands and same failure" {
     var ctx: Shrinking = .{};
     var report: sd.CheckReport = undefined;
-    try t.expectError(error.PropertyFailed, sd.check(t.allocator, &ctx, Shrinking.body, .{
+    try expect.failure(error.PropertyFailed, sd.check(t.allocator, &ctx, Shrinking.body, .{
         .regressions = &.{"f423f:0:f423f:1:0"},
         .cases = 0,
         .diagnostics = &report,
         .fuzz = false,
     }));
     defer report.deinit();
-    try t.expectEqual(error.PostconditionFailed, report.err);
-    try t.expectEqual(@as(u32, 2), ctx.calls);
+    try expect.equal(error.PostconditionFailed, report.err);
+    try expect.equal(@as(u32, 2), ctx.calls);
     try t.expect(report.shrink_runs > 0);
     var source = try sd.Source.init(t.allocator, .{ .replay = report.tape });
     defer source.deinit();
     var driver: StackDriver = .{ .broken = true };
     var machine: Sm = .init(0);
-    try t.expectError(error.PostconditionFailed, machine.run(t.io, t.allocator, &source, &driver, .{ .max_tries = 1 }));
-    try t.expectEqual(@as(u32, 2), driver.calls);
+    try expect.failure(error.PostconditionFailed, machine.run(t.io, t.allocator, &source, &driver, .{ .max_tries = 1 }));
+    try expect.equal(@as(u32, 2), driver.calls);
 }
 
 test "B6 Machine tape capacity exhaustion discards rather than passes" {
@@ -135,8 +136,8 @@ test "B6 Machine tape capacity exhaustion discards rather than passes" {
     defer source.deinit();
     var driver: StackDriver = .{};
     var machine: Sm = .init(0);
-    try t.expectError(error.Unsatisfiable, machine.run(t.io, t.allocator, &source, &driver, .{}));
-    try t.expectEqual(@as(u32, 0), driver.calls);
+    try expect.failure(error.Unsatisfiable, machine.run(t.io, t.allocator, &source, &driver, .{}));
+    try expect.equal(@as(u32, 0), driver.calls);
 }
 
 const Register = struct {
@@ -154,9 +155,9 @@ const Op = lin.Operation(Register.Input, Register.Output);
 fn expectStatus(comptime Model: type, initial: Model.State, history: []const lin.Operation(Model.Input, Model.Output), status: lin.Status, options: lin.Options) !void {
     var result = try lin.check(t.io, t.allocator, Model, initial, history, options);
     defer result.deinit();
-    try t.expectEqual(status, result.status);
+    try expect.equal(status, result.status);
     if (status == .linearizable) {
-        try t.expectEqual(history.len, result.order.len);
+        try expect.equal(history.len, result.order.len);
         var state = initial;
         var used: [256]bool = @splat(false);
         for (result.order) |index| {
@@ -167,7 +168,7 @@ fn expectStatus(comptime Model: type, initial: Model.State, history: []const lin
             }
             state = Model.step(state, history[index].input, history[index].response.?.output) orelse return error.InvalidWitness;
         }
-    } else try t.expectEqual(@as(usize, 0), result.order.len);
+    } else try expect.equal(@as(usize, 0), result.order.len);
 }
 
 test "B6 linearizable overlap differs from must happen before including equal times" {
@@ -195,7 +196,7 @@ test "B6 linearizable incomplete invalid and bounded search are honest outcomes"
     try expectStatus(Register, 0, &history, .linearizable, .{ .max_steps = 1 });
     try expectStatus(Register, 0, &.{}, .linearizable, .{ .max_steps = 0, .max_bytes = 0 });
     try expectStatus(Register, 0, &.{.{ .invocation = 0, .input = .read }}, .unknown, .{});
-    try t.expectError(error.InvalidHistory, lin.check(t.io, t.allocator, Register, 0, &.{
+    try expect.failure(error.InvalidHistory, lin.check(t.io, t.allocator, Register, 0, &.{
         .{ .invocation = 2, .input = .read, .response = .{ .at = 1, .output = 0 } },
     }, .{}));
     const reject = [_]Op{.{ .invocation = 0, .input = .read, .response = .{ .at = 1, .output = 1 } }};
@@ -303,7 +304,7 @@ fn allocationWork(gpa: std.mem.Allocator) !void {
     };
     var result = try lin.check(t.io, no_resize.allocator(), Register, 0, &history, .{});
     defer result.deinit();
-    try t.expectEqual(lin.Status.linearizable, result.status);
+    try expect.equal(lin.Status.linearizable, result.status);
 }
 test "B6 linearizable allocation failure releases every workspace and witness" {
     try t.checkAllAllocationFailures(t.allocator, allocationWork, .{});
@@ -322,17 +323,17 @@ test "B6 checker and Machine honor cancellation before and during work" {
     const Layer = sd.Layer(Cancel, .{ .checkCancel = Cancel.checkCancel });
     var layer: Layer = .init(t.io, .{ .after = 1 });
     const history = [_]Op{.{ .invocation = 0, .input = .read, .response = .{ .at = 1, .output = 0 } }};
-    try t.expectError(error.Canceled, lin.check(layer.io(), t.allocator, Register, 0, &history, .{}));
+    try expect.failure(error.Canceled, lin.check(layer.io(), t.allocator, Register, 0, &history, .{}));
     layer.state = .{ .after = 3 };
-    try t.expectError(error.Canceled, lin.check(layer.io(), t.allocator, Register, 0, &history, .{}));
+    try expect.failure(error.Canceled, lin.check(layer.io(), t.allocator, Register, 0, &history, .{}));
     layer.state = .{ .after = 1 };
     var driver: StackDriver = .{};
     var machine: Sm = .init(0);
-    try t.expectError(error.Canceled, machine.replay(layer.io(), &driver, &.{.push}, .{}));
-    try t.expectEqual(@as(u32, 0), driver.calls);
+    try expect.failure(error.Canceled, machine.replay(layer.io(), &driver, &.{.push}, .{}));
+    try expect.equal(@as(u32, 0), driver.calls);
     layer.state = .{ .after = 3 };
-    try t.expectError(error.Canceled, machine.replay(layer.io(), &driver, &.{ .push, .pop }, .{}));
-    try t.expectEqual(@as(u32, 0), driver.calls);
+    try expect.failure(error.Canceled, machine.replay(layer.io(), &driver, &.{ .push, .pop }, .{}));
+    try expect.equal(@as(u32, 0), driver.calls);
 }
 
 test "B6 memoization prunes ambiguous histories without changing bounded verdicts" {
@@ -341,13 +342,13 @@ test "B6 memoization prunes ambiguous histories without changing bounded verdict
     history[8].response.?.output = 1;
     var cached = try lin.check(t.io, t.allocator, Register, 0, &history, .{ .max_steps = 3000 });
     defer cached.deinit();
-    try t.expectEqual(lin.Status.violation, cached.status);
+    try expect.equal(lin.Status.violation, cached.status);
     try t.expect(cached.cache_hits > 0);
     var bounded = try lin.check(t.io, t.allocator, Register, 0, &history, .{ .max_steps = 3000, .max_cache_entries = 0 });
     defer bounded.deinit();
-    try t.expectEqual(lin.Status.unknown, bounded.status);
-    try t.expectEqual(lin.Limit.search, bounded.limit.?);
-    try t.expectEqual(@as(u64, 3000), bounded.steps);
+    try expect.equal(lin.Status.unknown, bounded.status);
+    try expect.equal(lin.Limit.search, bounded.limit.?);
+    try expect.equal(@as(u64, 3000), bounded.steps);
 }
 
 const Bytes = struct {
@@ -389,8 +390,8 @@ fn generatedAllocationWork(gpa: std.mem.Allocator) !void {
     var driver: BytesDriver = .{};
     var machine: sd.Machine(Bytes) = .init(0);
     try machine.run(t.io, arena.allocator(), &source, &driver, .{});
-    try t.expectEqual(@as(usize, 16), machine.state);
-    try t.expectEqual(@as(u64, 1), machine.completed);
+    try expect.equal(@as(usize, 16), machine.state);
+    try expect.equal(@as(u64, 1), machine.completed);
 }
 test "B6 Machine generated arguments use explicit arena and finite allocation errors" {
     try t.checkAllAllocationFailures(t.allocator, generatedAllocationWork, .{});
@@ -409,5 +410,5 @@ test "B6 Machine driver choice exhaustion discards an apparent postcondition fai
     defer source.deinit();
     var driver: ExhaustingDriver = .{ .source = &source };
     var machine: Sm = .init(0);
-    try t.expectError(error.Unsatisfiable, machine.run(t.io, t.allocator, &source, &driver, .{}));
+    try expect.failure(error.Unsatisfiable, machine.run(t.io, t.allocator, &source, &driver, .{}));
 }

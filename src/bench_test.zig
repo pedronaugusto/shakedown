@@ -121,7 +121,7 @@ test "bench serialization round trips and rejects inconsistent or duplicate rows
     try bench.write(&output.writer, row);
     var parsed = try bench.parse(std.testing.allocator, output.written());
     defer parsed.deinit();
-    try std.testing.expectEqualDeep(row, parsed.rows.items[0].value);
+    try expect.equalDeep(row, parsed.rows.items[0].value);
     try bench.write(&output.writer, row);
     try expect.failure(error.DuplicateRow, bench.parse(std.testing.allocator, output.written()));
     var bad = row;

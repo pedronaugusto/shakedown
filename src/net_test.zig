@@ -1,4 +1,5 @@
 const std = @import("std");
+const expect = @import("expect.zig");
 const builtin = @import("builtin");
 const Sim = @import("Sim.zig");
 const Io = std.Io;
@@ -30,11 +31,11 @@ test "an abortive AFD disconnect on a simulated stream ends its pending receive 
                 .code = windows.IOCTL.AFD.PARTIAL_DISCONNECT,
                 .in = std.mem.asBytes(&info),
             } });
-            try t.expectEqual(windows.NTSTATUS.SUCCESS, done.device_io_control.u.Status);
-            try t.expectEqual(@as(usize, 0), try pending.await(io));
+            try expect.equal(windows.NTSTATUS.SUCCESS, done.device_io_control.u.Status);
+            try expect.equal(@as(usize, 0), try pending.await(io));
             var buf: [1]u8 = undefined;
             var vectors = [_][]u8{&buf};
-            try t.expectError(error.ConnectionResetByPeer, (try io.operate(.{ .net_read = .{ .socket_handle = pair[1].handle, .data = &vectors } })).net_read);
+            try expect.failure(error.ConnectionResetByPeer, (try io.operate(.{ .net_read = .{ .socket_handle = pair[1].handle, .data = &vectors } })).net_read);
         }
     };
     try finished(sim.run(Work.run, .{sim.io()}));
@@ -60,7 +61,7 @@ test "a device control the simulation has no model of ends the run as unmodeled,
     try t.expect(outcome == .unmodeled);
     try t.expect(outcome.unmodeled.call == .device_io_control);
     const want: u32 = if (builtin.target.os.tag == .windows) @bitCast(std.os.windows.IOCTL.AFD.POLL) else 0x5401;
-    try t.expectEqual(want, outcome.unmodeled.code.?);
+    try expect.equal(want, outcome.unmodeled.code.?);
 }
 
 test "a network call in a run without a network ends the run as unmodeled, where it answered Unexpected" {
@@ -89,13 +90,13 @@ test "Net local pair preserves bytes and half close" {
             defer pair[1].close(io);
             const a: Io.net.Stream = .{ .socket = pair[0] };
             const b: Io.net.Stream = .{ .socket = pair[1] };
-            try t.expectEqual(5, try (try io.operate(.{ .net_write = .{ .socket_handle = a.socket.handle, .header = "hello", .data = &.{}, .splat = 1, .control = &.{} } })).net_write);
+            try expect.equal(5, try (try io.operate(.{ .net_write = .{ .socket_handle = a.socket.handle, .header = "hello", .data = &.{}, .splat = 1, .control = &.{} } })).net_write);
             try a.shutdown(io, .send);
             var buf: [8]u8 = undefined;
             var vectors = [_][]u8{&buf};
-            try t.expectEqual(5, (try b.readWithControl(io, &vectors, &.{})).data_len);
+            try expect.equal(5, (try b.readWithControl(io, &vectors, &.{})).data_len);
             try t.expectEqualStrings("hello", buf[0..5]);
-            try t.expectEqual(0, (try b.readWithControl(io, &vectors, &.{})).data_len);
+            try expect.equal(0, (try b.readWithControl(io, &vectors, &.{})).data_len);
         }
     };
     const result = sim.run(Work.run, .{sim.io()});
@@ -109,7 +110,7 @@ test "Net nodes own isolated disks" {
     const a = try sim.node("a", .{});
     const b = try sim.node("b", .{});
     try a.fs().write("only-a", "a");
-    try t.expectError(error.FileNotFound, b.fs().read(t.allocator, "only-a"));
+    try expect.failure(error.FileNotFound, b.fs().read(t.allocator, "only-a"));
 }
 
 fn finished(result: Sim.Outcome) !void {
@@ -142,18 +143,18 @@ test "Net TCP handshake latency bandwidth ordered bytes and reset" {
             const start = s.now(.awake).nanoseconds;
             const client = try address.connect(left.io(), .{ .mode = .stream });
             defer client.close(left.io());
-            try t.expectEqual(20000, s.now(.awake).nanoseconds - start);
+            try expect.equal(20000, s.now(.awake).nanoseconds - start);
             const peer = try server.accept(right.io());
             defer peer.close(right.io());
-            try t.expectEqual(8, try write(left.io(), client, "123456789"));
+            try expect.equal(8, try write(left.io(), client, "123456789"));
             var buf: [8]u8 = undefined;
-            try t.expectEqual(8, try read(right.io(), peer, &buf));
+            try expect.equal(8, try read(right.io(), peer, &buf));
             try t.expectEqualStrings("12345678", &buf);
-            try t.expectEqual(38000, s.now(.awake).nanoseconds - start);
-            try t.expectEqual(1, try write(left.io(), client, "9"));
-            try t.expectEqual(1, try read(right.io(), peer, &buf));
+            try expect.equal(38000, s.now(.awake).nanoseconds - start);
+            try expect.equal(1, try write(left.io(), client, "9"));
+            try expect.equal(1, try read(right.io(), peer, &buf));
             s.net().resetConnections(left, right);
-            try t.expectError(error.ConnectionResetByPeer, read(right.io(), peer, &buf));
+            try expect.failure(error.ConnectionResetByPeer, read(right.io(), peer, &buf));
         }
     };
     try finished(sim.run(Work.run, .{ sim, a, b, addr }));
@@ -179,19 +180,19 @@ test "Net UDP duplicate peek truncate loss timeout and canceled batches" {
             const op: Io.Operation = .{ .net_receive = .{ .socket_handle = receive.handle, .message_buffer = &messages, .data_buffer = &buf, .flags = .{} } };
             const err, const count = (try right.io().operate(op)).net_receive;
             if (err) |e| return e;
-            try t.expectEqual(1, count);
+            try expect.equal(1, count);
             try t.expect(messages[0].flags.trunc);
             try t.expectEqualStrings("abc", messages[0].data);
             const second_err, const second_count = (try right.io().operate(op)).net_receive;
             if (second_err) |e| return e;
-            try t.expectEqual(1, second_count);
+            try expect.equal(1, second_count);
             try s.net().link(left, right, .{ .loss_per_million = 1000000 });
             try send.send(left.io(), &y, "lost");
-            try t.expectError(error.Timeout, right.io().operateTimeout(op, timeout(1000)));
+            try expect.failure(error.Timeout, right.io().operateTimeout(op, timeout(1000)));
             var storage: [1]Io.Operation.Storage = undefined;
             var batch = Io.Batch.init(&storage);
             batch.addAt(0, op);
-            try t.expectError(error.Timeout, batch.awaitConcurrent(right.io(), timeout(1000)));
+            try expect.failure(error.Timeout, batch.awaitConcurrent(right.io(), timeout(1000)));
             batch.cancel(right.io());
             try t.expect(batch.next() == null);
             batch.addAt(0, op);
@@ -212,26 +213,26 @@ test "Net Unix namespace, orderly close and reset" {
             const address = try Io.net.UnixAddress.init("/test.sock");
             var server = try address.listen(left.io(), .{});
             defer server.deinit(left.io());
-            try t.expectError(error.FileNotFound, address.connect(right.io()));
+            try expect.failure(error.FileNotFound, address.connect(right.io()));
             const client = try address.connect(left.io());
             const peer = try server.accept(left.io());
             defer peer.close(left.io());
-            try t.expectEqual(2, try write(left.io(), client, "ok"));
+            try expect.equal(2, try write(left.io(), client, "ok"));
             var buf: [2]u8 = undefined;
-            try t.expectEqual(2, try read(left.io(), peer, &buf));
+            try expect.equal(2, try read(left.io(), peer, &buf));
             // An orderly close: the peer reads the end of the stream, and
             // what it then sends draws a reset.
             client.close(left.io());
-            try t.expectEqual(0, try read(left.io(), peer, &buf));
-            try t.expectError(error.ConnectionResetByPeer, write(left.io(), peer, "late"));
+            try expect.equal(0, try read(left.io(), peer, &buf));
+            try expect.failure(error.ConnectionResetByPeer, write(left.io(), peer, "late"));
             // A close that leaves bytes unread resets the peer at once.
             const second = try address.connect(left.io());
             const other = try server.accept(left.io());
             defer other.close(left.io());
-            try t.expectEqual(2, try write(left.io(), other, "no"));
+            try expect.equal(2, try write(left.io(), other, "no"));
             try left.io().sleep(.fromMilliseconds(1), .awake);
             second.close(left.io());
-            try t.expectError(error.ConnectionResetByPeer, read(left.io(), other, &buf));
+            try expect.failure(error.ConnectionResetByPeer, read(left.io(), other, &buf));
         }
     };
     try finished(sim.run(Work.run, .{ a, b }));
@@ -250,11 +251,11 @@ test "Net DNS case folding family port unknown names and queue close" {
             const canonical = try queue.getOne(io);
             try t.expect(canonical == .canonical_name);
             const address = try queue.getOne(io);
-            try t.expectEqual(443, address.address.getPort());
-            try t.expectError(error.Closed, queue.getOne(io));
+            try expect.equal(443, address.address.getPort());
+            try expect.failure(error.Closed, queue.getOne(io));
             var unknown = Io.Queue(Io.net.HostName.LookupResult).init(&storage);
-            try t.expectError(error.UnknownHostName, io.vtable.netLookup(io.userdata, try .init("missing"), &unknown, .{ .port = 443 }));
-            try t.expectError(error.Closed, unknown.getOne(io));
+            try expect.failure(error.UnknownHostName, io.vtable.netLookup(io.userdata, try .init("missing"), &unknown, .{ .port = 443 }));
+            try expect.failure(error.Closed, unknown.getOne(io));
         }
     };
     try finished(sim.run(Work.run, .{sim.io()}));
@@ -276,7 +277,7 @@ test "Net DNS answers localhost and its subdomains with the loopback addresses, 
                     n += 1;
                 },
                 .canonical_name => {},
-            } else |err| try t.expectEqual(error.Closed, err);
+            } else |err| try expect.equal(error.Closed, err);
             return found;
         }
 
@@ -299,7 +300,7 @@ test "Net DNS answers localhost and its subdomains with the loopback addresses, 
             // A name that only ends in the letters is no subdomain.
             var storage: [4]Io.net.HostName.LookupResult = undefined;
             var queue = Io.Queue(Io.net.HostName.LookupResult).init(&storage);
-            try t.expectError(error.UnknownHostName, io.vtable.netLookup(io.userdata, try .init("notlocalhost"), &queue, .{ .port = 1 }));
+            try expect.failure(error.UnknownHostName, io.vtable.netLookup(io.userdata, try .init("notlocalhost"), &queue, .{ .port = 1 }));
         }
     };
     try finished(sim.run(Work.run, .{sim.io()}));
@@ -361,8 +362,8 @@ test "Sim.socketsOf connects from the local endpoint it binds, and the listener 
             try t.expect((try from(io, &other, try .parse("10.0.0.9", 0))).getPort() >= 49152);
             // An IP the node does not hold, and another family than the destination's, are refused before any connect.
             const sockets = Sim.socketsOf(io).?;
-            try t.expectError(error.AddressUnavailable, sockets.connect(&listener.socket.address, .{ .local = try .parse("10.9.9.9", 0) }));
-            try t.expectError(error.AddressFamilyUnsupported, sockets.connect(&listener.socket.address, .{ .local = try .parse("::1", 0) }));
+            try expect.failure(error.AddressUnavailable, sockets.connect(&listener.socket.address, .{ .local = try .parse("10.9.9.9", 0) }));
+            try expect.failure(error.AddressFamilyUnsupported, sockets.connect(&listener.socket.address, .{ .local = try .parse("::1", 0) }));
             // Without a local endpoint it is the simulation's connect.
             const plain = try sockets.connect(&listener.socket.address, .{});
             defer plain.close(io);
@@ -386,8 +387,8 @@ test "Sim.socketsOf shares a bound port only where both binds share it, and neve
             defer held.close(io);
             (try a.accept(io)).close(io);
             // The port is held by a socket that does not share it: asking to share it is not enough.
-            try t.expectError(error.AddressUnavailable, sockets.connect(&b.socket.address, .{ .local = try .parse("127.0.0.1", 4000) }));
-            try t.expectError(error.AddressUnavailable, sockets.connect(&b.socket.address, .{ .local = try .parse("0.0.0.0", 4000), .reuse_address = true }));
+            try expect.failure(error.AddressUnavailable, sockets.connect(&b.socket.address, .{ .local = try .parse("127.0.0.1", 4000) }));
+            try expect.failure(error.AddressUnavailable, sockets.connect(&b.socket.address, .{ .local = try .parse("0.0.0.0", 4000), .reuse_address = true }));
             // Shared by both, it binds again, to another destination.
             const first = try sockets.connect(&a.socket.address, .{ .local = try .parse("127.0.0.1", 4001), .reuse_address = true });
             defer first.close(io);
@@ -398,9 +399,9 @@ test "Sim.socketsOf shares a bound port only where both binds share it, and neve
             defer accepted.close(io);
             try t.expect(accepted.socket.address.eql(&try .parse("127.0.0.1", 4001)));
             // The same source and destination twice are one connection too many.
-            try t.expectError(error.AddressUnavailable, sockets.connect(&a.socket.address, .{ .local = try .parse("127.0.0.1", 4001), .reuse_address = true }));
+            try expect.failure(error.AddressUnavailable, sockets.connect(&a.socket.address, .{ .local = try .parse("127.0.0.1", 4001), .reuse_address = true }));
             // A listener's port is held as a connection's is.
-            try t.expectError(error.AddressUnavailable, sockets.connect(&a.socket.address, .{ .local = try .parse("127.0.0.1", 81) }));
+            try expect.failure(error.AddressUnavailable, sockets.connect(&a.socket.address, .{ .local = try .parse("127.0.0.1", 81) }));
         }
     };
     try finished(sim.run(Work.run, .{sim.io()}));
@@ -419,8 +420,8 @@ test "Sim.socketsOf's bound connect ends at its timeout where the handshake does
             s.net().hold(left, right);
             const sockets = Sim.socketsOf(left.io()).?;
             const at = s.now(.awake).nanoseconds;
-            try t.expectError(error.Timeout, sockets.connect(&addr, .{ .local = try .parse("10.6.0.1", 5000), .timeout = timeout(1000) }));
-            try t.expectEqual(1000, s.now(.awake).nanoseconds - at);
+            try expect.failure(error.Timeout, sockets.connect(&addr, .{ .local = try .parse("10.6.0.1", 5000), .timeout = timeout(1000) }));
+            try expect.equal(1000, s.now(.awake).nanoseconds - at);
             // The attempt given up let its port go.
             s.net().release(left, right);
             const client = try sockets.connect(&addr, .{ .local = try .parse("10.6.0.1", 5000) });
@@ -460,22 +461,22 @@ test "Net partition expires streams hold releases and canceled connect frees pac
             var server = try addr.listen(right.io(), .{});
             defer server.deinit(right.io());
             s.net().hold(left, right);
-            for (0..8) |_| try t.expectError(error.Timeout, addr.connect(left.io(), .{ .mode = .stream, .timeout = timeout(1000) }));
-            try t.expectEqual(0, s.core.network.queue.items.len);
-            try t.expectEqual(1, s.core.network.sockets.count());
+            for (0..8) |_| try expect.failure(error.Timeout, addr.connect(left.io(), .{ .mode = .stream, .timeout = timeout(1000) }));
+            try expect.equal(0, s.core.network.queue.items.len);
+            try expect.equal(1, s.core.network.sockets.count());
             s.net().release(left, right);
             const client = try addr.connect(left.io(), .{ .mode = .stream });
             defer client.close(left.io());
             const peer = try server.accept(right.io());
             defer peer.close(right.io());
             s.net().partition(&.{left}, &.{right});
-            try t.expectEqual(1, try write(left.io(), client, "x"));
+            try expect.equal(1, try write(left.io(), client, "x"));
             var byte: [1]u8 = undefined;
             const at = s.now(.awake).nanoseconds;
-            try t.expectError(error.ConnectionTimedOut, read(right.io(), peer, &byte));
-            try t.expectEqual(60000000000, s.now(.awake).nanoseconds - at);
+            try expect.failure(error.ConnectionTimedOut, read(right.io(), peer, &byte));
+            try expect.equal(60000000000, s.now(.awake).nanoseconds - at);
             s.net().heal();
-            try t.expectError(error.ConnectionTimedOut, read(right.io(), peer, &byte));
+            try expect.failure(error.ConnectionTimedOut, read(right.io(), peer, &byte));
         }
     };
     try finished(sim.run(Work.run, .{ sim, a, b, address }));
@@ -500,16 +501,16 @@ test "Net hold release backpressure and cancellation wake blocked writer" {
             const peer = try server.accept(right.io());
             defer peer.close(right.io());
             s.net().hold(left, right);
-            try t.expectEqual(1, try write(left.io(), client, "a"));
+            try expect.equal(1, try write(left.io(), client, "a"));
             var writer = try left.io().concurrent(blocked, .{ left.io(), client });
             try s.io().sleep(.fromNanoseconds(1000), .awake);
-            try t.expectError(error.Canceled, writer.cancel(s.io()));
+            try expect.failure(error.Canceled, writer.cancel(s.io()));
             s.net().release(left, right);
             var buf: [1]u8 = undefined;
-            try t.expectEqual(1, try read(right.io(), peer, &buf));
+            try expect.equal(1, try read(right.io(), peer, &buf));
             try t.expectEqualStrings("a", &buf);
-            try t.expectEqual(1, try write(left.io(), client, "b"));
-            try t.expectEqual(1, try read(right.io(), peer, &buf));
+            try expect.equal(1, try write(left.io(), client, "b"));
+            try expect.equal(1, try read(right.io(), peer, &buf));
             try t.expectEqualStrings("b", &buf);
         }
     };
@@ -536,8 +537,8 @@ test "Net kill cancels node tasks resets peers crash keeps durable disk restart"
             var task = try io.concurrent(blocked, .{ io, Io.net.Stream{ .socket = pair[0] } });
             try s.io().sleep(.fromNanoseconds(1), .awake);
             try node.crash(.lose_all);
-            try t.expectError(error.Canceled, task.await(s.io()));
-            try t.expectEqual(0, s.core.network.sockets.count());
+            try expect.failure(error.Canceled, task.await(s.io()));
+            try expect.equal(0, s.core.network.sockets.count());
             try node.restart(restarted, .{ io, called });
         }
     };
@@ -570,7 +571,7 @@ const Replay = struct {
             };
             const err, const count = result.net_receive;
             if (err) |e| return e;
-            try t.expectEqual(1, count);
+            try expect.equal(1, count);
             checksum.* = std.hash.int(checksum.* ^ (@as(u64, buf[0]) + 1));
         }
     }
@@ -594,7 +595,7 @@ test "Net one source tape replays loss duplication reordering and bandwidth acro
         const before = try Replay.execute(&recording, .auto);
         var replay = try Source.init(t.allocator, .{ .replay = recording.tape().choices });
         defer replay.deinit();
-        try t.expectEqualDeep(before, try Replay.execute(&replay, .threads));
+        try expect.equalDeep(before, try Replay.execute(&replay, .threads));
     }
 }
 
@@ -630,7 +631,7 @@ test "Net standard HTTP Client talks to standard HTTP Server over DNS TCP" {
             var body: Io.Writer.Allocating = .init(t.allocator);
             defer body.deinit();
             const response = try client.fetch(.{ .location = .{ .url = "http://server.test:8080/hello" }, .response_writer = &body.writer });
-            try t.expectEqual(.ok, response.status);
+            try expect.equal(.ok, response.status);
             try t.expectEqualStrings("hello from the simulated server", body.written());
             ack.set(s.io());
             try server.await(s.io());
@@ -661,11 +662,11 @@ test "Net forced UDP reordering has a hand derived arrival order" {
             var messages = [_]Io.net.IncomingMessage{.init};
             const op: Io.Operation = .{ .net_receive = .{ .socket_handle = receive.handle, .message_buffer = &messages, .data_buffer = &buf, .flags = .{} } };
             _ = try right.io().operate(op);
-            try t.expectEqual('2', buf[0]);
-            try t.expectEqual(1000000002, s.now(.awake).nanoseconds);
+            try expect.equal('2', buf[0]);
+            try expect.equal(1000000002, s.now(.awake).nanoseconds);
             _ = try right.io().operate(op);
-            try t.expectEqual('1', buf[0]);
-            try t.expectEqual(1000000020, s.now(.awake).nanoseconds);
+            try expect.equal('1', buf[0]);
+            try expect.equal(1000000020, s.now(.awake).nanoseconds);
         }
     };
     try finished(sim.run(Work.run, .{ sim, a, b, aa, ba }));
@@ -683,9 +684,9 @@ test "Net TCP total loss times out instead of losing delivered bytes" {
         fn run(s: *Sim, left: *Sim.Node, right: *Sim.Node, addr: Io.net.IpAddress) !void {
             var server = try addr.listen(right.io(), .{});
             defer server.deinit(right.io());
-            try t.expectError(error.Timeout, addr.connect(left.io(), .{ .mode = .stream }));
-            try t.expectEqual(61000000000, s.now(.awake).nanoseconds);
-            try t.expectEqual(1, s.core.network.sockets.count());
+            try expect.failure(error.Timeout, addr.connect(left.io(), .{ .mode = .stream }));
+            try expect.equal(61000000000, s.now(.awake).nanoseconds);
+            try expect.equal(1, s.core.network.sockets.count());
         }
     };
     try finished(sim.run(Work.run, .{ sim, a, b, ba }));
@@ -703,7 +704,7 @@ test "Net allocation failures leave one owned resource graph" {
             model.now = 100000;
             model.pump();
             var buf: [1]u8 = undefined;
-            try t.expectEqual(1, (try model.read(pair[1], &buf)).?);
+            try expect.equal(1, (try model.read(pair[1], &buf)).?);
             model.close(pair[0].handle);
             model.close(pair[1].handle);
             const again = try model.pair(a, b, false);
@@ -734,7 +735,7 @@ test "Net warmed message delivery and socket reuse allocate nothing" {
     model.close(pair[0].handle);
     model.close(pair[1].handle);
     const reused = try model.pair(only, only, true);
-    try t.expectEqual(allocations, counted.allocations + counted.resizes + counted.remaps);
+    try expect.equal(allocations, counted.allocations + counted.resizes + counted.remaps);
     model.close(reused[0].handle);
     model.close(reused[1].handle);
 }
@@ -750,16 +751,16 @@ test "Net node Io uses one shared outer fault counter and isolated file slots" {
         fn run(left: *Sim.Node, right: *Sim.Node) !void {
             const file = try Io.Dir.cwd().openFile(left.io(), "file", .{});
             defer file.close(left.io());
-            try t.expectError(error.FileNotFound, Io.Dir.cwd().openFile(right.io(), "file", .{}));
+            try expect.failure(error.FileNotFound, Io.Dir.cwd().openFile(right.io(), "file", .{}));
             const other = try Io.Dir.cwd().openFile(right.io(), "file", .{});
             defer other.close(right.io());
             var byte: [1]u8 = undefined;
-            try t.expectEqual(1, try other.readPositional(right.io(), &.{&byte}, 0));
-            try t.expectEqual('b', byte[0]);
+            try expect.equal(1, try other.readPositional(right.io(), &.{&byte}, 0));
+            try expect.equal('b', byte[0]);
         }
     };
     try finished(sim.run(Work.run, .{ a, b }));
-    try t.expectEqual(3, sim.faults().?.count(.dirOpenFile));
+    try expect.equal(3, sim.faults().?.count(.dirOpenFile));
 }
 
 test "Net trace identifies node and detects changed bytes" {
@@ -779,13 +780,13 @@ test "Net trace identifies node and detects changed bytes" {
             return sim.trace().hash();
         }
     };
-    try t.expectEqual(try Work.digest('a'), try Work.digest('a'));
+    try expect.equal(try Work.digest('a'), try Work.digest('a'));
     try t.expect(try Work.digest('a') != try Work.digest('b'));
 }
 test "Net invalid link configuration fails before running" {
-    try t.expectError(error.InvalidLink, Sim.init(t.allocator, .{ .net = .{ .default_link = .{ .bandwidth = 0 } } }));
-    try t.expectError(error.InvalidLink, Model.validate(.{ .loss_per_million = 1000001 }));
-    try t.expectError(error.InvalidLink, Model.validate(.{ .latency = .{ .uniform = .{ .min = .fromNanoseconds(2), .max = .fromNanoseconds(1) } } }));
+    try expect.failure(error.InvalidLink, Sim.init(t.allocator, .{ .net = .{ .default_link = .{ .bandwidth = 0 } } }));
+    try expect.failure(error.InvalidLink, Model.validate(.{ .loss_per_million = 1000001 }));
+    try expect.failure(error.InvalidLink, Model.validate(.{ .latency = .{ .uniform = .{ .min = .fromNanoseconds(2), .max = .fromNanoseconds(1) } } }));
 }
 
 test "Net TCP retransmission delivers bytes exactly once in order" {
@@ -805,15 +806,15 @@ test "Net TCP retransmission delivers bytes exactly once in order" {
             defer client.close(left.io());
             const peer = try server.accept(right.io());
             defer peer.close(right.io());
-            try t.expectEqual(1200000000, s.now(.awake).nanoseconds);
+            try expect.equal(1200000000, s.now(.awake).nanoseconds);
             _ = try write(left.io(), client, "a");
             _ = try write(left.io(), client, "b");
             try client.shutdown(left.io(), .send);
             var bytes: [2]u8 = undefined;
-            try t.expectEqual(2, try read(right.io(), peer, &bytes));
+            try expect.equal(2, try read(right.io(), peer, &bytes));
             try t.expectEqualStrings("ab", &bytes);
-            try t.expectEqual(1400000000, s.now(.awake).nanoseconds);
-            try t.expectEqual(0, try read(right.io(), peer, &bytes));
+            try expect.equal(1400000000, s.now(.awake).nanoseconds);
+            try expect.equal(0, try read(right.io(), peer, &bytes));
         }
     };
     try finished(sim.run(Work.run, .{ sim, a, b, address }));
@@ -836,12 +837,12 @@ test "Net UDP successful send survives sender close and stale handles cannot ali
             const reused = try x.bind(left.io(), .{ .mode = .dgram });
             defer reused.close(left.io());
             try t.expect(reused.handle != send.handle);
-            try t.expectError(error.SocketUnconnected, send.send(left.io(), &y, "stale"));
+            try expect.failure(error.SocketUnconnected, send.send(left.io(), &y, "stale"));
             var bytes: [4]u8 = undefined;
             var messages = [_]Io.net.IncomingMessage{.init};
             const err, const count = (try right.io().operate(.{ .net_receive = .{ .socket_handle = receive.handle, .message_buffer = &messages, .data_buffer = &bytes, .flags = .{} } })).net_receive;
             if (err) |e| return e;
-            try t.expectEqual(1, count);
+            try expect.equal(1, count);
             try t.expectEqualStrings("sent", &bytes);
         }
     };
@@ -859,7 +860,7 @@ test "Net broadcast requires permission and reaches registered receivers" {
         fn run(left: *Sim.Node, right: *Sim.Node, x: Io.net.IpAddress, y: Io.net.IpAddress) !void {
             const denied = try x.bind(left.io(), .{ .mode = .dgram });
             const broadcast = try Io.net.IpAddress.parseIp4("255.255.255.255", 456);
-            try t.expectError(error.AccessDenied, denied.send(left.io(), &broadcast, "b"));
+            try expect.failure(error.AccessDenied, denied.send(left.io(), &broadcast, "b"));
             denied.close(left.io());
             const send = try x.bind(left.io(), .{ .mode = .dgram, .allow_broadcast = true });
             defer send.close(left.io());
@@ -870,8 +871,8 @@ test "Net broadcast requires permission and reaches registered receivers" {
             var messages = [_]Io.net.IncomingMessage{.init};
             const err, const count = (try right.io().operate(.{ .net_receive = .{ .socket_handle = receive.handle, .message_buffer = &messages, .data_buffer = &buf, .flags = .{} } })).net_receive;
             if (err) |e| return e;
-            try t.expectEqual(1, count);
-            try t.expectEqual('b', buf[0]);
+            try expect.equal(1, count);
+            try expect.equal('b', buf[0]);
         }
     };
     try finished(sim.run(Work.run, .{ a, b, aa, ba }));
@@ -911,21 +912,21 @@ test "Net exponential latency agrees with independent inverse CDF landmarks" {
     _ = try model.write(pair[0], "a");
     // -ln(1/2) seconds, rounded down to nanoseconds. This is independent
     // of the fixed-point series used by the production distribution.
-    try t.expectEqual(693147180, model.nextDeadline().?);
+    try expect.equal(693147180, model.nextDeadline().?);
     model.now = 693147179;
     model.pump();
     var byte: [1]u8 = undefined;
-    try t.expectEqual(null, try model.read(pair[1], &byte));
+    try expect.equal(null, try model.read(pair[1], &byte));
     model.now += 1;
     model.pump();
-    try t.expectEqual(1, (try model.read(pair[1], &byte)).?);
-    try t.expectEqual('a', byte[0]);
+    try expect.equal(1, (try model.read(pair[1], &byte)).?);
+    try expect.equal('a', byte[0]);
     try model.configure(a, b, .{ .latency = .{ .exponential = .{ .mean = .zero } } });
     _ = try model.write(pair[0], "b");
-    try t.expectEqual(model.now, model.nextDeadline().?);
+    try expect.equal(model.now, model.nextDeadline().?);
     model.pump();
-    try t.expectEqual(1, (try model.read(pair[1], &byte)).?);
-    try t.expectEqual('b', byte[0]);
+    try expect.equal(1, (try model.read(pair[1], &byte)).?);
+    try expect.equal('b', byte[0]);
 }
 
 test "Net accept returns queued connections in virtual handle order" {
@@ -937,9 +938,9 @@ test "Net accept returns queued connections in virtual handle order" {
     const second = try model.connect(only, listener.address);
     model.now = 200000;
     model.pump();
-    try t.expectEqual(first.peer.?, model.accept(listener).?.handle);
-    try t.expectEqual(second.peer.?, model.accept(listener).?.handle);
-    try t.expectEqual(null, model.accept(listener));
+    try expect.equal(first.peer.?, model.accept(listener).?.handle);
+    try expect.equal(second.peer.?, model.accept(listener).?.handle);
+    try expect.equal(null, model.accept(listener));
 }
 
 test "Net file transfer honors headers limits partial writes EOF and cancellation" {
@@ -960,35 +961,35 @@ test "Net file transfer honors headers limits partial writes EOF and cancellatio
             defer pair[1].close(io);
             const outgoing: Io.net.Stream = .{ .socket = pair[0] };
             const incoming: Io.net.Stream = .{ .socket = pair[1] };
-            try t.expectEqual(1, try io.vtable.netWriteFile(io.userdata, pair[0].handle, "H", &reader, .nothing));
-            try t.expectEqual(0, reader.logicalPos());
-            try t.expectEqual(1, try send(io, outgoing, &reader));
-            try t.expectEqual(1, reader.logicalPos());
+            try expect.equal(1, try io.vtable.netWriteFile(io.userdata, pair[0].handle, "H", &reader, .nothing));
+            try expect.equal(0, reader.logicalPos());
+            try expect.equal(1, try send(io, outgoing, &reader));
+            try expect.equal(1, reader.logicalPos());
             var bytes: [2]u8 = undefined;
-            try t.expectEqual(2, try read(io, incoming, &bytes));
+            try expect.equal(2, try read(io, incoming, &bytes));
             try t.expectEqualStrings("Ha", &bytes);
-            try t.expectEqual(1, try io.vtable.netWriteFile(io.userdata, pair[0].handle, &.{}, &reader, .limited(1)));
-            try t.expectEqual(1, try send(io, outgoing, &reader));
-            try t.expectEqual(3, reader.logicalPos());
-            try t.expectEqual(2, try read(io, incoming, &bytes));
+            try expect.equal(1, try io.vtable.netWriteFile(io.userdata, pair[0].handle, &.{}, &reader, .limited(1)));
+            try expect.equal(1, try send(io, outgoing, &reader));
+            try expect.equal(3, reader.logicalPos());
+            try expect.equal(2, try read(io, incoming, &bytes));
             try t.expectEqualStrings("bc", &bytes);
-            try t.expectEqual(1, try send(io, outgoing, &reader));
-            try t.expectEqual(4, reader.logicalPos());
-            try t.expectEqual(1, try read(io, incoming, &bytes));
-            try t.expectEqual('d', bytes[0]);
-            try t.expectError(error.EndOfStream, send(io, outgoing, &reader));
-            try t.expectEqual(0, try io.vtable.netWriteFile(io.userdata, pair[0].handle, &.{}, &reader, .nothing));
+            try expect.equal(1, try send(io, outgoing, &reader));
+            try expect.equal(4, reader.logicalPos());
+            try expect.equal(1, try read(io, incoming, &bytes));
+            try expect.equal('d', bytes[0]);
+            try expect.failure(error.EndOfStream, send(io, outgoing, &reader));
+            try expect.equal(0, try io.vtable.netWriteFile(io.userdata, pair[0].handle, &.{}, &reader, .nothing));
             try reader.seekTo(0);
-            try t.expectEqual(2, try write(io, outgoing, "zz"));
+            try expect.equal(2, try write(io, outgoing, "zz"));
             var blocked = try io.concurrent(send, .{ io, outgoing, &reader });
             try io.sleep(.fromNanoseconds(1), .awake);
-            try t.expectError(error.Canceled, blocked.cancel(io));
-            try t.expectEqual(0, reader.logicalPos());
-            try t.expectEqual(2, try read(io, incoming, &bytes));
+            try expect.failure(error.Canceled, blocked.cancel(io));
+            try expect.equal(0, reader.logicalPos());
+            try expect.equal(2, try read(io, incoming, &bytes));
             try t.expectEqualStrings("zz", &bytes);
-            try t.expectEqual(2, try send(io, outgoing, &reader));
-            try t.expectEqual(2, reader.logicalPos());
-            try t.expectEqual(2, try read(io, incoming, &bytes));
+            try expect.equal(2, try send(io, outgoing, &reader));
+            try expect.equal(2, reader.logicalPos());
+            try expect.equal(2, try read(io, incoming, &bytes));
             try t.expectEqualStrings("ab", &bytes);
         }
     };
@@ -1055,7 +1056,7 @@ const Retry = struct {
         const b = try sim.node("b", .{ .addresses = &.{address} });
         sim.net().partition(&.{a}, &.{b});
         try sim.start(main, .{ r, a.io(), b.io(), address });
-        try t.expectEqual(null, sim.runFor(partitioned));
+        try expect.equal(null, sim.runFor(partitioned));
         return sim.settle(.{ .within = within, .until = until });
     }
 };
@@ -1080,9 +1081,9 @@ test "settle reports a client that gave up as stalled, where it waits, at exactl
     const before = sim.now(.awake).nanoseconds;
     const settled = try r.run(sim, .fromSeconds(10), .fromSeconds(30), .{ .holds = &r.progress });
     try t.expect(settled == .stalled);
-    try t.expectEqual(@as(i96, 40 * std.time.ns_per_s), sim.now(.awake).nanoseconds - before);
+    try expect.equal(@as(i96, 40 * std.time.ns_per_s), sim.now(.awake).nanoseconds - before);
     // The client waits on its reply, the server's task on the network.
-    try t.expectEqual(@as(usize, 2), settled.stalled.len);
+    try expect.equal(@as(usize, 2), settled.stalled.len);
     for (settled.stalled) |report| {
         try t.expect(report.waiting == .futex);
         try t.expect(report.len > 0);
@@ -1133,13 +1134,13 @@ test "settle stops at its bound with the run alive, and goes on from there when 
     try sim.start(Ticks.run, .{ &ticks, sim.io() });
     const short = try sim.settle(.{ .within = .fromSeconds(5), .until = .{ .holds = &ticks.progress } });
     try t.expect(short == .stalled);
-    try t.expectEqual(@as(usize, 1), short.stalled.len);
+    try expect.equal(@as(usize, 1), short.stalled.len);
     try t.expect(short.stalled[0].waiting == .sleep);
-    try t.expectEqual(@as(u32, 5), ticks.count);
+    try expect.equal(@as(u32, 5), ticks.count);
     const long = try sim.settle(.{ .within = .fromSeconds(20), .until = .{ .holds = &ticks.progress } });
-    try t.expectEqual(@as(i96, 5 * std.time.ns_per_s), long.live.nanoseconds);
+    try expect.equal(@as(i96, 5 * std.time.ns_per_s), long.live.nanoseconds);
     const ended = try sim.settle(.{ .within = .fromSeconds(1), .until = .finished });
-    try t.expectEqual(@as(i96, 0), ended.live.nanoseconds);
+    try expect.equal(@as(i96, 0), ended.live.nanoseconds);
 }
 
 test "settle reports a run that ended without its predicate holding" {
@@ -1167,16 +1168,16 @@ fn settlesAfterPartition(_: void, c: *shakedown.Case) !void {
 
 test "a case that is not live after faults heal is found, shrinks, and replays to the same failure" {
     var report: shakedown.CheckReport = undefined;
-    try t.expectError(error.PropertyFailed, shakedown.check(t.allocator, {}, settlesAfterPartition, .{ .cases = 100, .seed = 5, .diagnostics = &report, .fuzz = false }));
+    try expect.failure(error.PropertyFailed, shakedown.check(t.allocator, {}, settlesAfterPartition, .{ .cases = 100, .seed = 5, .diagnostics = &report, .fuzz = false }));
     defer report.deinit();
-    try t.expectEqual(error.NotLive, report.err);
+    try expect.equal(error.NotLive, report.err);
     try t.expect(std.mem.find(u8, report.text, "not live") != null);
     var text: std.Io.Writer.Allocating = .init(t.allocator);
     defer text.deinit();
     try text.writer.print("{f}", .{shakedown.Tape{ .choices = report.tape }});
     var replayed: shakedown.CheckReport = undefined;
-    try t.expectError(error.PropertyFailed, shakedown.check(t.allocator, {}, settlesAfterPartition, .{ .regressions = &.{text.written()}, .cases = 0, .diagnostics = &replayed, .fuzz = false }));
+    try expect.failure(error.PropertyFailed, shakedown.check(t.allocator, {}, settlesAfterPartition, .{ .regressions = &.{text.written()}, .cases = 0, .diagnostics = &replayed, .fuzz = false }));
     defer replayed.deinit();
-    try t.expectEqual(error.NotLive, replayed.err);
-    try t.expectEqualSlices(u64, report.tape, replayed.tape);
+    try expect.equal(error.NotLive, replayed.err);
+    try expect.equalSlices(u64, report.tape, replayed.tape);
 }

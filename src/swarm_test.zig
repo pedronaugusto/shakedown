@@ -2,6 +2,7 @@
 //! cases, all off at choices of 0, shrinking toward the plain configuration,
 //! and nothing drawn under `explore`.
 const std = @import("std");
+const expect = @import("expect.zig");
 const t = std.testing;
 const shakedown = @import("shakedown.zig");
 const swarm = @import("swarm.zig");
@@ -28,8 +29,8 @@ test "swarm: bounds of 0 draw nothing and leave the base as it is" {
     defer s.deinit();
     const base: Sim.Options = .{};
     const drawn = swarm.draw(&s, base, .{});
-    try t.expectEqual(@as(usize, 0), s.tape().choices.len);
-    try t.expectEqual(@as(u32, 1), drawn.knobs.tasks);
+    try expect.equal(@as(usize, 0), s.tape().choices.len);
+    try expect.equal(@as(u32, 1), drawn.knobs.tasks);
     try t.expect(std.meta.eql(base.net.?.default_link, drawn.options.net.?.default_link));
     try t.expect(std.meta.eql(base.fs.?.faults, drawn.options.fs.?.faults));
 }
@@ -42,9 +43,9 @@ test "swarm: every choice at 0 is the plain configuration: the base, the fewest 
     try t.expect(std.meta.eql(swarm.Knobs{ .tasks = 1 }, drawn.knobs));
     try t.expect(std.meta.eql(base.net.?.default_link, drawn.options.net.?.default_link));
     try t.expect(std.meta.eql(base.fs.?.faults, drawn.options.fs.?.faults));
-    try t.expectEqual(base.clock.late, drawn.options.clock.late);
-    try t.expectEqual(base.spurious_wake_per_million, drawn.options.spurious_wake_per_million);
-    try t.expectEqual(base.async_start, drawn.options.async_start);
+    try expect.equal(base.clock.late, drawn.options.clock.late);
+    try expect.equal(base.spurious_wake_per_million, drawn.options.spurious_wake_per_million);
+    try expect.equal(base.async_start, drawn.options.async_start);
 }
 
 test "swarm: each knob stays within its bound and is off in some cases and on in others" {
@@ -61,10 +62,10 @@ test "swarm: each knob stays within its bound and is off in some cases and on in
         try t.expect(k.spurious_wake_per_million <= 100_000 and k.yield_per_million <= 100_000);
         inline for (@typeInfo(Sim.Fs.Faults).@"struct".field_names) |field| try t.expect(@field(k.storage, field) <= 100);
         // What the knobs say is what the options carry.
-        if (k.loss_per_million != 0) try t.expectEqual(k.loss_per_million, d.options.net.?.default_link.loss_per_million);
-        if (k.late != 0) try t.expectEqual(@as(i96, k.late), d.options.clock.late.nanoseconds);
-        if (k.latency != 0) try t.expectEqual(@as(i96, 100_000 + k.latency), d.options.net.?.default_link.latency.uniform.max.nanoseconds);
-        if (k.async_start) |start| try t.expectEqual(start, d.options.async_start);
+        if (k.loss_per_million != 0) try expect.equal(k.loss_per_million, d.options.net.?.default_link.loss_per_million);
+        if (k.late != 0) try expect.equal(@as(i96, k.late), d.options.clock.late.nanoseconds);
+        if (k.latency != 0) try expect.equal(@as(i96, 100_000 + k.latency), d.options.net.?.default_link.latency.uniform.max.nanoseconds);
+        if (k.async_start) |start| try expect.equal(start, d.options.async_start);
         const flags = [_]bool{ k.tasks > 1, k.latency != 0, k.loss_per_million != 0, k.duplicate_per_million != 0, k.reorder_per_million != 0, k.late != 0, k.skew, k.storage.rot_per_million != 0, k.storage.sync_lie_per_million != 0, k.spurious_wake_per_million != 0, k.yield_per_million != 0, k.async_start != null };
         for (flags, &on) |flag, *count| count.* += @intFromBool(flag);
     }
@@ -76,7 +77,7 @@ test "swarm: a sweep's absent subsystems draw nothing: no network, no disk" {
     defer s.deinit();
     const bounds: shakedown.Swarm = .{ .loss_per_million = 1000, .storage = .{ .rot_per_million = 10 } };
     const drawn = swarm.draw(&s, .{ .net = null, .fs = null }, bounds);
-    try t.expectEqual(@as(usize, 0), s.tape().choices.len);
+    try expect.equal(@as(usize, 0), s.tape().choices.len);
     try t.expect(std.meta.eql(swarm.Knobs{ .tasks = 1 }, drawn.knobs));
 }
 
@@ -89,9 +90,9 @@ fn needsLossAndThree(_: void, c: *Case) !void {
 
 test "swarm: a failing case shrinks toward the plain configuration, keeping only the knobs it needs" {
     var report: shakedown.CheckReport = undefined;
-    try t.expectError(error.PropertyFailed, shakedown.check(t.allocator, {}, needsLossAndThree, .{ .seed = 11, .diagnostics = &report, .fuzz = false }));
+    try expect.failure(error.PropertyFailed, shakedown.check(t.allocator, {}, needsLossAndThree, .{ .seed = 11, .diagnostics = &report, .fuzz = false }));
     defer report.deinit();
-    try t.expectEqual(error.LostUnderLoad, report.err);
+    try expect.equal(error.LostUnderLoad, report.err);
     var s: Source = try .init(t.allocator, .{ .replay = report.tape });
     defer s.deinit();
     const k = swarm.draw(&s, .{}, every_knob).knobs;
@@ -111,7 +112,7 @@ test "swarm: under explore it draws nothing and gives the base" {
     var e: Explored = .{};
     const result = try shakedown.explore(t.allocator, &e, Explored.body, .{});
     try t.expect(result.complete);
-    try t.expectEqual(@as(u32, 1), e.runs);
+    try expect.equal(@as(u32, 1), e.runs);
 }
 
 test "swarm: a node made through the swarm takes a drawn clock when skew is on, the simulation's when off" {

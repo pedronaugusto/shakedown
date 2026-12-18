@@ -2,6 +2,7 @@
 //! as the bound; orders that differ only in independent steps searched once;
 //! a body that depends on something besides its source caught.
 const std = @import("std");
+const expect = @import("expect.zig");
 const Io = std.Io;
 const t = std.testing;
 const shakedown = @import("shakedown.zig");
@@ -25,8 +26,8 @@ test "every choice is made once, depth first" {
     var p: Pairs = .{};
     const result = try explored(Pairs.body, &p, .{});
     try t.expect(result.complete);
-    try t.expectEqual(@as(u64, 9), result.runs);
-    for (p.seen) |row| for (row) |count| try t.expectEqual(@as(u32, 1), count);
+    try expect.equal(@as(u64, 9), result.runs);
+    for (p.seen) |row| for (row) |count| try expect.equal(@as(u32, 1), count);
 }
 
 const Wide = struct {
@@ -39,8 +40,8 @@ const Wide = struct {
 
 test "a choice of more alternatives than max_branch keeps its simplest value" {
     const result = try explored(Wide.body, {}, .{ .max_branch = 16 });
-    try t.expectEqual(@as(u64, 2), result.runs);
-    try t.expectEqual(@as(u64, 1), result.held);
+    try expect.equal(@as(u64, 2), result.runs);
+    try expect.equal(@as(u64, 1), result.held);
 }
 
 /// Two tasks add to a counter by reading it, making a call, and writing it
@@ -77,9 +78,9 @@ test "a lost update that needs a preemption is not there without one, and is fou
     const none = try explored(Counter.body, {}, .{ .preemptions = 0 });
     try t.expect(none.complete);
     var report: shakedown.CheckReport = undefined;
-    try t.expectError(error.PropertyFailed, explored(Counter.body, {}, .{ .preemptions = 1, .diagnostics = &report }));
+    try expect.failure(error.PropertyFailed, explored(Counter.body, {}, .{ .preemptions = 1, .diagnostics = &report }));
     defer report.deinit();
-    try t.expectEqual(error.LostUpdate, report.err);
+    try expect.equal(error.LostUpdate, report.err);
 }
 
 /// Three tasks, each through a few calls of its own, with a shared result.
@@ -127,7 +128,7 @@ test "with shared memory, the reduction searches every order the full search doe
     for (0..3) |preemptions| {
         const full = try distinctOrders(.{ .preemptions = @intCast(preemptions), .reduction = .none });
         const reduced = try distinctOrders(.{ .preemptions = @intCast(preemptions) });
-        try t.expectEqual(full.orders, reduced.orders);
+        try expect.equal(full.orders, reduced.orders);
         try t.expect(reduced.runs <= full.runs);
     }
 }
@@ -220,7 +221,7 @@ const Drifting = struct {
 
 test "a body whose choices change between runs of one tape is reported" {
     drift = 0;
-    try t.expectError(error.Nondeterministic, explored(Drifting.body, {}, .{}));
+    try expect.failure(error.Nondeterministic, explored(Drifting.body, {}, .{}));
 }
 
 /// A simulated process and its parent, each with work of its own, meeting
@@ -274,8 +275,8 @@ test "the delay bound makes a body that can always wait once more finite" {
     var longest: u32 = 0;
     const result = try explored(Polls.body, &longest, .{ .max_deviations = 3 });
     try t.expect(result.complete);
-    try t.expectEqual(@as(u64, 4), result.runs);
-    try t.expectEqual(@as(u32, 4), longest);
+    try expect.equal(@as(u64, 4), result.runs);
+    try expect.equal(@as(u32, 4), longest);
 }
 
 /// Tasks that draw choices of their own between calls, with spurious wakes
@@ -335,9 +336,9 @@ test "a point one interleaving reaches is reached by the search, and one no run 
     const found = try explored(LostUpdate.body, {}, .{ .preemptions = 1, .reach = &.{"a lost update"} });
     try t.expect(found.complete);
     var report: shakedown.CheckReport = undefined;
-    try t.expectError(error.PropertyFailed, explored(LostUpdate.body, {}, .{ .preemptions = 0, .reach = &.{"a lost update"}, .diagnostics = &report }));
+    try expect.failure(error.PropertyFailed, explored(LostUpdate.body, {}, .{ .preemptions = 0, .reach = &.{"a lost update"}, .diagnostics = &report }));
     defer report.deinit();
-    try t.expectEqual(error.Unreached, report.err);
+    try expect.equal(error.Unreached, report.err);
     try t.expect(std.mem.find(u8, report.text, "a complete search") != null);
     try t.expect(std.mem.find(u8, report.text, "    a lost update\n") != null);
 }
@@ -396,7 +397,7 @@ test "a task a call makes ready may run before the caller's next step, though th
     try t.expect(found.complete);
     // Two preemptions are one short.
     var report: shakedown.CheckReport = undefined;
-    try t.expectError(error.PropertyFailed, explored(Handoff.body, {}, .{ .preemptions = 2, .reach = &.{point}, .diagnostics = &report }));
+    try expect.failure(error.PropertyFailed, explored(Handoff.body, {}, .{ .preemptions = 2, .reach = &.{point}, .diagnostics = &report }));
     defer report.deinit();
-    try t.expectEqual(error.Unreached, report.err);
+    try expect.equal(error.Unreached, report.err);
 }

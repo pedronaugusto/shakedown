@@ -57,7 +57,8 @@ pub const Injected = every.fault.Injected;
 /// Values drawn from a `Source`, a smaller tape a simpler value.
 pub const gen = @import("gen.zig");
 /// Assertions over values for tests, as std.testing's, printed without a
-/// printer for each type (`expect.equal`, `expect.failure`, `expect.equalSlices`).
+/// printer for each type (`expect.equal`, `expect.equalDeep`, `expect.failure`,
+/// `expect.equalSlices`).
 pub const expect = @import("expect.zig");
 /// A recorded run's choices and spans.
 pub const Tape = Source.Tape;

@@ -2,6 +2,7 @@
 //! others, shrinking to the firings a failure needs, counted, failing a run whose point never
 //! fired, marking reach, and answering only on the case's thread or a simulation's task.
 const std = @import("std");
+const expect = @import("expect.zig");
 const t = std.testing;
 const aegis = @import("aegis");
 const shakedown = @import("shakedown.zig");
@@ -41,7 +42,7 @@ test "points: named points fire in some cases and not others, and the run counts
         try t.expect(count.fired > 0 and count.fired < count.evaluated);
     }
     // A reached point fires each time it is met; it is never armed, it draws nothing.
-    try t.expectEqual(counts[3].evaluated, counts[3].fired);
+    try expect.equal(counts[3].evaluated, counts[3].fired);
     try t.expectEqualStrings("append_fails", counts[0].point.name);
 }
 
@@ -51,11 +52,11 @@ fn failsOnFault(_: void, _: *Case) !void {
 
 test "points: a failure shrinks to the firing it needs: one arming, one firing" {
     var report: shakedown.CheckReport = undefined;
-    try t.expectError(error.PropertyFailed, shakedown.check(t.allocator, {}, failsOnFault, .{ .seed = 3, .fuzz = false, .points = &.{all}, .points_must_fire = false, .diagnostics = &report }));
+    try expect.failure(error.PropertyFailed, shakedown.check(t.allocator, {}, failsOnFault, .{ .seed = 3, .fuzz = false, .points = &.{all}, .points_must_fire = false, .diagnostics = &report }));
     defer report.deinit();
-    try t.expectEqual(error.AppendFailed, report.err);
+    try expect.equal(error.AppendFailed, report.err);
     // The point armed on its first meeting and fired there: two choices, nothing before them.
-    try t.expectEqual(@as(usize, 2), report.tape.len);
+    try expect.equal(@as(usize, 2), report.tape.len);
 }
 
 fn meetsOnlyFault(_: void, _: *Case) !void {
@@ -64,9 +65,9 @@ fn meetsOnlyFault(_: void, _: *Case) !void {
 
 test "points: a named point that no passing case fired fails the run, unless the test says otherwise" {
     var report: shakedown.CheckReport = undefined;
-    try t.expectError(error.PropertyFailed, shakedown.check(t.allocator, {}, meetsOnlyFault, .{ .seed = 4, .fuzz = false, .points = &.{all}, .diagnostics = &report }));
+    try expect.failure(error.PropertyFailed, shakedown.check(t.allocator, {}, meetsOnlyFault, .{ .seed = 4, .fuzz = false, .points = &.{all}, .diagnostics = &report }));
     defer report.deinit();
-    try t.expectEqual(error.Unfired, report.err);
+    try expect.equal(error.Unfired, report.err);
     try t.expect(std.mem.find(u8, report.text, "short_read: 0, 0, 0, 0  <- never fired") != null);
     try shakedown.check(t.allocator, {}, meetsOnlyFault, .{ .seed = 4, .fuzz = false, .points = &.{all}, .points_must_fire = false });
 }
@@ -74,9 +75,9 @@ test "points: a named point that no passing case fired fails the run, unless the
 test "points: a fired point marks the reach label of its name" {
     try shakedown.check(t.allocator, {}, meetsOnlyFault, .{ .seed = 5, .fuzz = false, .points = &.{all}, .points_must_fire = false, .reach = &.{@typeName(Point) ++ ".append_fails"} });
     var report: shakedown.CheckReport = undefined;
-    try t.expectError(error.PropertyFailed, shakedown.check(t.allocator, {}, meetsOnlyFault, .{ .seed = 5, .fuzz = false, .points = &.{all}, .points_must_fire = false, .reach = &.{@typeName(Point) ++ ".short_read"}, .diagnostics = &report }));
+    try expect.failure(error.PropertyFailed, shakedown.check(t.allocator, {}, meetsOnlyFault, .{ .seed = 5, .fuzz = false, .points = &.{all}, .points_must_fire = false, .reach = &.{@typeName(Point) ++ ".short_read"}, .diagnostics = &report }));
     defer report.deinit();
-    try t.expectEqual(error.Unreached, report.err);
+    try expect.equal(error.Unreached, report.err);
 }
 
 /// A real thread of the case's: the driver must not answer there.

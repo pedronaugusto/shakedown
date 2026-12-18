@@ -1,4 +1,5 @@
 const std = @import("std");
+const expect = @import("expect.zig");
 const builtin = @import("builtin");
 const Sim = @import("Sim.zig");
 const Io = std.Io;
@@ -14,7 +15,7 @@ test "Fs basic tree and files" {
             defer file.close(io);
             try file.writePositionalAll(io, "after", 0);
             var bytes: [5]u8 = undefined;
-            try t.expectEqual(5, try file.readPositional(io, &.{&bytes}, 0));
+            try expect.equal(5, try file.readPositional(io, &.{&bytes}, 0));
             try t.expectEqualStrings("after", &bytes);
             try file.sync(io);
             try cwd.rename("new", cwd, "old", io);
@@ -43,7 +44,7 @@ test "Fs snapshots share pages, restore faults, and invalidate handles" {
     _ = try sim.fs().model.put(try sim.fs().model.resolve(0, "file", true), 4096, "b");
     try sim.fs().failReads("file", 0, 1);
     sim.fs().restore(snap);
-    try t.expectError(error.BadHandle, sim.fs().model.handle(file.handle));
+    try expect.failure(error.BadHandle, sim.fs().model.handle(file.handle));
     try bytesEqual(sim.fs(), "file", &page);
     page[0] = 'a';
 }
@@ -68,8 +69,8 @@ test "Fs sector subsets and write reordering are all reachable" {
         mask |= @as(u8, 1) << bits;
         count += 1;
     }
-    try t.expectEqual(4, count);
-    try t.expectEqual(15, mask);
+    try expect.equal(4, count);
+    try expect.equal(15, mask);
     // Both orders of two overlapping writes are explored, including an older
     // pending write overwriting the later one after a crash.
     const second = try Sim.init(t.allocator, .{ .fs = .{ .sector = 1 }, .watchdog = null });
@@ -88,7 +89,7 @@ test "Fs sector subsets and write reordering are all reachable" {
         defer t.allocator.free(b);
         values |= @as(u8, 1) << @as(u3, @intCast(b[0] - '0'));
     }
-    try t.expectEqual(7, values);
+    try expect.equal(7, values);
 }
 
 test "Fs three-file batch has exactly the eight hand-derived atomic name states" {
@@ -117,14 +118,14 @@ test "Fs three-file batch has exactly the eight hand-derived atomic name states"
             try t.expect(is_new or std.mem.eql(u8, b, "old"));
             if (is_new) {
                 bits |= @as(u3, 1) << @intCast(i);
-                try t.expectError(error.FileNotFound, fs.read(t.allocator, tmp));
+                try expect.failure(error.FileNotFound, fs.read(t.allocator, tmp));
             } else try bytesEqual(fs, tmp, "new");
         }
         mask |= @as(u8, 1) << bits;
         count += 1;
     }
-    try t.expectEqual(8, count);
-    try t.expectEqual(255, mask);
+    try expect.equal(8, count);
+    try expect.equal(255, mask);
 }
 
 test "Fs airlock contract: writeout barrier publish and flush on every platform" {
@@ -199,7 +200,7 @@ test "Fs airlock contract detects a missing barrier and distinguishes data from 
     try fs.model.metadata(id, meta);
     try fs.model.flushInode(id, .full);
     try fs.crash(.lose_all);
-    try t.expectEqual(9, fs.model.stat(id).mtime.nanoseconds);
+    try expect.equal(9, fs.model.stat(id).mtime.nanoseconds);
 }
 
 test "Fs ordered metadata requires all earlier file data" {
@@ -227,19 +228,19 @@ test "Fs storage faults, capacity, timestamp rounding and name dialects" {
     const fs = sim.fs();
     try fs.write("file", "1234");
     const id = try fs.model.resolve(0, "file", true);
-    try t.expectEqual(2_000_000_000, fs.model.stat(id).mtime.nanoseconds);
-    try t.expectError(error.NoSpaceLeft, fs.model.put(id, 8, "x"));
+    try expect.equal(2_000_000_000, fs.model.stat(id).mtime.nanoseconds);
+    try expect.failure(error.NoSpaceLeft, fs.model.put(id, 8, "x"));
     try fs.misdirectNextWrite("file", 1);
     _ = try fs.model.put(id, 0, "Q");
     try bytesEqual(fs, "file", "1Q34");
     try fs.failReads("file", 1, 1);
     var one: [1]u8 = undefined;
-    try t.expectError(error.InputOutput, fs.model.get(id, 1, &one));
-    try t.expectEqual(1, try fs.model.get(id, 3, &one));
+    try expect.failure(error.InputOutput, fs.model.get(id, 1, &one));
+    try expect.equal(1, try fs.model.get(id, 3, &one));
     try fs.failReads("file", 0, 0);
     try fs.corrupt("file", 0, 1);
-    try t.expectEqual(1, try fs.model.get(id, 0, &one));
-    try t.expectEqual(@as(u8, '1' ^ 0xff), one[0]);
+    try expect.equal(1, try fs.model.get(id, 0, &one));
+    try expect.equal(@as(u8, '1' ^ 0xff), one[0]);
     for ([_]enum { posix, darwin, windows }{ .posix, .darwin, .windows }) |dialect| {
         const s = try Sim.init(t.allocator, .{ .fs = .{ .names = switch (dialect) {
             .posix => .posix,
@@ -248,12 +249,12 @@ test "Fs storage faults, capacity, timestamp rounding and name dialects" {
         } }, .watchdog = null });
         defer s.deinit();
         try s.fs().write("Name", "x");
-        if (dialect == .posix) try t.expectError(error.FileNotFound, s.fs().read(t.allocator, "name")) else try bytesEqual(s.fs(), "name", "x");
+        if (dialect == .posix) try expect.failure(error.FileNotFound, s.fs().read(t.allocator, "name")) else try bytesEqual(s.fs(), "name", "x");
         try s.fs().write("é", "utf8");
         if (dialect == .darwin) try bytesEqual(s.fs(), "E\u{301}", "utf8");
         if (dialect == .windows) {
-            try t.expectError(error.BadPathName, s.fs().model.create(0, "CON.txt", .file, .default_file, null));
-            try t.expectError(error.BadPathName, s.fs().model.create(0, "trailing.", .file, .default_file, null));
+            try expect.failure(error.BadPathName, s.fs().model.create(0, "CON.txt", .file, .default_file, null));
+            try expect.failure(error.BadPathName, s.fs().model.create(0, "trailing.", .file, .default_file, null));
             try s.fs().mkdir("dir");
             try s.fs().write("dir\\file", "windows");
             try bytesEqual(s.fs(), "DIR/FILE", "windows");
@@ -293,8 +294,8 @@ test "Fs everyCrash sweeps call boundaries and recovery on fresh schedulers" {
     const report = try shakedown.everyCrash(t.allocator, &ctx, .{ .sim = .{ .watchdog = null }, .max_states = 64 });
     try t.expect(report.steps >= 5);
     try t.expect(report.runs + report.repeated > report.steps);
-    try t.expectEqual(0, report.bounded);
-    try t.expectEqual(ctx.recovered + 1, report.runs);
+    try expect.equal(0, report.bounded);
+    try expect.equal(ctx.recovered + 1, report.runs);
     // Before the temporary file is made and after the rename is synced,
     // every point leaves a state another point left: each is recovered once.
     try t.expect(report.repeated > 0);
@@ -305,11 +306,11 @@ test "Fs everyCrash shards: contiguous ranges that tile the points, together rec
         var next: u64 = 0;
         for (0..count) |index| {
             const range = (Shard{ .index = @intCast(index), .count = @intCast(count) }).range(points);
-            try t.expectEqual(next, range.first);
+            try expect.equal(next, range.first);
             try t.expect(range.end >= range.first and range.end - range.first <= points / count + 1);
             next = range.end;
         }
-        try t.expectEqual(points, next);
+        try expect.equal(points, next);
     };
     var whole: CrashContext = .{};
     const all = try shakedown.everyCrash(t.allocator, &whole, .{ .sim = .{ .watchdog = null }, .max_states = 64 });
@@ -317,15 +318,15 @@ test "Fs everyCrash shards: contiguous ranges that tile the points, together rec
     for (0..3) |index| {
         var ctx: CrashContext = .{};
         const report = try shakedown.everyCrash(t.allocator, &ctx, .{ .sim = .{ .watchdog = null }, .max_states = 64, .shard = .{ .index = @intCast(index), .count = 3 } });
-        try t.expectEqual(all.steps, report.steps);
-        try t.expectEqual(ctx.recovered + 1, report.runs);
+        try expect.equal(all.steps, report.steps);
+        try expect.equal(ctx.recovered + 1, report.runs);
         recovered += ctx.recovered;
     }
     // A state two ranges both reach is recovered in each.
     try t.expect(recovered >= whole.recovered);
     var ctx: CrashContext = .{};
-    try t.expectError(error.CheckFailed, shakedown.everyCrash(t.allocator, &ctx, .{ .sim = .{ .watchdog = null }, .shard = .{ .index = 3, .count = 3 } }));
-    try t.expectError(error.CheckFailed, shakedown.everyCrash(t.allocator, &ctx, .{ .sim = .{ .watchdog = null }, .shard = .{ .count = 0 } }));
+    try expect.failure(error.CheckFailed, shakedown.everyCrash(t.allocator, &ctx, .{ .sim = .{ .watchdog = null }, .shard = .{ .index = 3, .count = 3 } }));
+    try expect.failure(error.CheckFailed, shakedown.everyCrash(t.allocator, &ctx, .{ .sim = .{ .watchdog = null }, .shard = .{ .count = 0 } }));
 }
 
 /// The digest of what `build` leaves on a fresh simulated disk.
@@ -388,8 +389,8 @@ test "Fs snapshot digests name a tree, not the history or inode numbers that mad
         }
     };
     const ab = try digestOf(Trees.ab);
-    try t.expectEqual(ab, try digestOf(Trees.ba));
-    try t.expectEqual(ab, try digestOf(Trees.rewritten));
+    try expect.equal(ab, try digestOf(Trees.ba));
+    try expect.equal(ab, try digestOf(Trees.rewritten));
     try t.expect(ab != try digestOf(Trees.changed));
     try t.expect(ab != try digestOf(Trees.moved));
     // Two names for one file are not two files with the same bytes.
@@ -418,7 +419,7 @@ test "Fs crash fault abandons every task and skips defers" {
         try t.expect(!deferred and !finished);
         try bytesEqual(sim.fs(), "dest", "old");
     }
-    try t.expectError(error.FaultNotApplicable, shakedown.FaultIo.init(t.allocator, t.io, .{ .plan = &entries }));
+    try expect.failure(error.FaultNotApplicable, shakedown.FaultIo.init(t.allocator, t.io, .{ .plan = &entries }));
 }
 
 fn allocations(gpa: std.mem.Allocator) !void {
@@ -476,7 +477,7 @@ const LockWork = struct {
         defer waiter.cancel(io) catch {};
         try ready.wait(io);
         try t.expect(!obtained);
-        try t.expectError(error.Canceled, waiter.cancel(io));
+        try expect.failure(error.Canceled, waiter.cancel(io));
         try t.expect(!obtained);
         ready = .unset;
         waiter = try io.concurrent(wait, .{ io, second, &ready, &obtained });
@@ -553,14 +554,14 @@ const Differential = struct {
         // Native Windows pathname conversion needs large stack buffers. Native
         // calls belong on this OS thread, outside the simulated fiber's stack.
         for (ctx.operations, 0..) |op, step| {
-            if (apply(t.io, dir, op)) |_| try ctx.results[step] else |err| try t.expectError(err, ctx.results[step]);
+            if (apply(t.io, dir, op)) |_| try ctx.results[step] else |err| try expect.failure(err, ctx.results[step]);
             for (0..4) |i| {
                 const name = filename(@intCast(i));
                 const fake = ctx.images[step][i];
                 if (contents(t.io, dir, &name)) |a| {
                     const b = try fake;
-                    try t.expectEqualSlices(u8, a.bytes[0..a.len], b.bytes[0..b.len]);
-                } else |err| try t.expectError(err, fake);
+                    try expect.equalSlices(u8, a.bytes[0..a.len], b.bytes[0..b.len]);
+                } else |err| try expect.failure(err, fake);
             }
         }
     }
@@ -621,7 +622,7 @@ test "Fs writeout and a later full directory flush persist implicit file timesta
     try fs.model.flushInode(id, .writeout);
     try fs.flushDir(Io.Dir.cwd().handle, .full);
     try fs.crash(.lose_all);
-    try t.expectEqual(expected, fs.model.stat(id).mtime.nanoseconds);
+    try expect.equal(expected, fs.model.stat(id).mtime.nanoseconds);
 }
 
 pub const NondeterministicCrash = struct {
@@ -639,7 +640,7 @@ pub const NondeterministicCrash = struct {
 };
 test "Fs everyCrash rejects a nondeterministic path even when both opens succeed" {
     var ctx: NondeterministicCrash = .{};
-    try t.expectError(error.Nondeterministic, shakedown.everyCrash(t.allocator, &ctx, .{ .sim = .{ .watchdog = null } }));
+    try expect.failure(error.Nondeterministic, shakedown.everyCrash(t.allocator, &ctx, .{ .sim = .{ .watchdog = null } }));
 }
 
 pub const FailedRecovery = struct {
@@ -660,10 +661,10 @@ pub const FailedRecovery = struct {
 test "Fs everyCrash reports the crash point and the recovery trace" {
     var ctx: FailedRecovery = .{};
     var report: shakedown.EveryFaultReport = .{};
-    try t.expectError(error.CheckFailed, shakedown.everyCrash(t.allocator, &ctx, .{ .sim = .{ .watchdog = null }, .diagnostics = &report }));
+    try expect.failure(error.CheckFailed, shakedown.everyCrash(t.allocator, &ctx, .{ .sim = .{ .watchdog = null }, .diagnostics = &report }));
     defer report.deinit();
-    try t.expectEqual(error.InvariantBroken, report.failure.?.err);
-    try t.expectEqual(1, report.failure.?.injected.?.step);
+    try expect.equal(error.InvariantBroken, report.failure.?.err);
+    try expect.equal(1, report.failure.?.injected.?.step);
     try t.expect(report.failure.?.trace.len > 0);
 }
 pub const LeakingCheck = struct {
@@ -687,12 +688,12 @@ pub const LeakingCheck = struct {
 test "Fs everyCrash fails a recovery that leaks, at its crash point, after running the point again" {
     var ctx: LeakingCheck = .{};
     var report: shakedown.EveryFaultReport = .{};
-    try t.expectError(error.CheckFailed, shakedown.everyCrash(t.allocator, &ctx, .{ .sim = .{ .watchdog = null }, .diagnostics = &report }));
+    try expect.failure(error.CheckFailed, shakedown.everyCrash(t.allocator, &ctx, .{ .sim = .{ .watchdog = null }, .diagnostics = &report }));
     defer report.deinit();
-    try t.expectEqual(error.Leaked, report.failure.?.err);
-    try t.expectEqual(1, report.failure.?.injected.?.step);
+    try expect.equal(error.Leaked, report.failure.?.err);
+    try expect.equal(1, report.failure.?.injected.?.step);
     // The first point's one state, then the same point again, traced.
-    try t.expectEqual(2, ctx.checks);
+    try expect.equal(2, ctx.checks);
 }
 pub const TempLeft = struct {
     inner: CrashContext = .{},
@@ -714,9 +715,9 @@ test "Fs everyCrash in a shard reports a failure at a crash point of its range" 
     var ctx: TempLeft = .{};
     var report: shakedown.EveryFaultReport = .{};
     const shard: shakedown.EveryCrashOptions.Shard = .{ .index = 1, .count = 2 };
-    try t.expectError(error.CheckFailed, shakedown.everyCrash(t.allocator, &ctx, .{ .sim = .{ .watchdog = null }, .diagnostics = &report, .shard = shard }));
+    try expect.failure(error.CheckFailed, shakedown.everyCrash(t.allocator, &ctx, .{ .sim = .{ .watchdog = null }, .diagnostics = &report, .shard = shard }));
     defer report.deinit();
-    try t.expectEqual(error.TempLeft, report.failure.?.err);
+    try expect.equal(error.TempLeft, report.failure.?.err);
     const range = shard.range(report.steps + 1);
     const point = report.failure.?.injected.?.step - 1;
     try t.expect(point >= range.first and point < range.end);
@@ -740,7 +741,7 @@ test "Fs a Windows cross-directory rename permits both or neither name" {
         const bits: u3 = @as(u3, @intFromBool(old != null)) + 2 * @as(u3, @intFromBool(new != null));
         mask |= @as(u8, 1) << bits;
     }
-    try t.expectEqual(15, mask);
+    try expect.equal(15, mask);
 }
 
 test "Fs sparse terabyte images and truncation copy only the changed radix paths" {
@@ -759,11 +760,11 @@ test "Fs sparse terabyte images and truncation copy only the changed radix paths
     try t.expect(count.total_bytes - before < 32 * 1024);
     var bytes: [8]u8 = undefined;
     _ = try fs.model.get(id, large - 8, &bytes);
-    try t.expectEqualSlices(u8, &.{ 0, 0, 0, 0, 0, 0, 0, 'Z' }, &bytes);
+    try expect.equalSlices(u8, &.{ 0, 0, 0, 0, 0, 0, 0, 'Z' }, &bytes);
     try fs.model.setLength(id, 2);
     try fs.model.setLength(id, large);
     _ = try fs.model.get(id, 0, &bytes);
-    try t.expectEqualSlices(u8, &.{ 'f', 'i', 0, 0, 0, 0, 0, 0 }, &bytes);
+    try expect.equalSlices(u8, &.{ 'f', 'i', 0, 0, 0, 0, 0, 0 }, &bytes);
     _ = try fs.model.get(id, large - 8, &bytes);
     try t.expect(std.mem.allEqual(u8, &bytes, 0));
     fs.restore(snap);
@@ -802,7 +803,7 @@ test "Fs reclaim unreachable pending file metadata and inode slots" {
         try model.flushInode(id, .data);
         try model.remove(0, "file", false);
         try model.flushInode(0, .full);
-        try t.expectEqual(0, model.root.pending.items.len);
+        try expect.equal(0, model.root.pending.items.len);
         try t.expect(model.root.nodes.items.len <= 2);
     }
 }
@@ -823,7 +824,7 @@ test "Fs crash-state equality traverses sparse pages, not holes" {
         snap.deinit();
         count += 1;
     }
-    try t.expectEqual(2, count);
+    try expect.equal(2, count);
 }
 
 test "Fs ordered metadata enforces data prerequisites on directory sync and OS crash" {
@@ -859,16 +860,16 @@ test "Fs symlinks, hard links, timestamps and atomic files use the same Io tree"
             const file = try cwd.openFile(io, "dir/sym", .{});
             defer file.close(io);
             const stat = try file.stat(io);
-            try t.expectEqual(2, stat.nlink);
-            try t.expectEqual(6_000_000_000, stat.mtime.nanoseconds);
-            try t.expectEqual(Io.File.Kind.sym_link, (try cwd.statFile(io, "dir/sym", .{ .follow_symlinks = false })).kind);
+            try expect.equal(2, stat.nlink);
+            try expect.equal(6_000_000_000, stat.mtime.nanoseconds);
+            try expect.equal(Io.File.Kind.sym_link, (try cwd.statFile(io, "dir/sym", .{ .follow_symlinks = false })).kind);
             try cwd.symLink(io, "loop", "loop", .{});
-            try t.expectError(error.SymLinkLoop, cwd.openFile(io, "loop", .{}));
+            try expect.failure(error.SymLinkLoop, cwd.openFile(io, "loop", .{}));
             try cwd.deleteFile(io, "dir/file");
             var bytes: [8]u8 = undefined;
-            try t.expectEqual(8, try file.readPositionalAll(io, &bytes, 0));
+            try expect.equal(8, try file.readPositionalAll(io, &bytes, 0));
             try t.expectEqualStrings("contents", &bytes);
-            try t.expectError(error.FileNotFound, cwd.openFile(io, "dir/sym", .{}));
+            try expect.failure(error.FileNotFound, cwd.openFile(io, "dir/sym", .{}));
         }
     };
     try t.expect(sim.run(Work.run, .{sim.io()}) == .finished);
@@ -882,11 +883,11 @@ test "Fs preserves standard output operation routing" {
         fn run(io: Io) !void {
             for ([_]Io.File{ .stdout(), .stderr() }) |file| {
                 const result = try io.operate(.{ .file_write_streaming = .{ .file = file, .data = &.{""} } });
-                try t.expectEqual(0, try result.file_write_streaming);
+                try expect.equal(0, try result.file_write_streaming);
             }
         }
     };
-    try t.expectEqual(Sim.Outcome.finished, sim.run(Work.run, .{sim.io()}));
+    try expect.equal(Sim.Outcome.finished, sim.run(Work.run, .{sim.io()}));
 }
 
 test "Fs setup mkdir rejects a file" {
@@ -894,7 +895,7 @@ test "Fs setup mkdir rejects a file" {
     defer sim.deinit();
     const fs = sim.fs();
     try fs.write("file", "x");
-    try t.expectError(error.NotDir, fs.mkdir("file"));
+    try expect.failure(error.NotDir, fs.mkdir("file"));
 }
 
 test "Fs read faults stop at EOF" {
@@ -905,10 +906,10 @@ test "Fs read faults stop at EOF" {
     try fs.failReads("file", 8, 1);
     const id = try fs.model.resolve(0, "file", true);
     var bytes: [16]u8 = undefined;
-    try t.expectEqual(1, try fs.model.get(id, 0, &bytes));
-    try t.expectEqual(0, try fs.model.get(id, 2, &bytes));
+    try expect.equal(1, try fs.model.get(id, 0, &bytes));
+    try expect.equal(0, try fs.model.get(id, 2, &bytes));
     try fs.failReads("file", 0, 32);
-    try t.expectEqual(0, try fs.model.get(id, 2, &bytes));
+    try expect.equal(0, try fs.model.get(id, 2, &bytes));
 }
 
 test "Fs create follows dangling symlinks and exclusive create refuses them" {
@@ -919,13 +920,13 @@ test "Fs create follows dangling symlinks and exclusive create refuses them" {
             const cwd = Io.Dir.cwd();
             _ = try cwd.createDirPath(io, "dir");
             try cwd.symLink(io, "target", "dir/sym", .{});
-            try t.expectError(error.PathAlreadyExists, cwd.createFile(io, "dir/sym", .{ .exclusive = true }));
+            try expect.failure(error.PathAlreadyExists, cwd.createFile(io, "dir/sym", .{ .exclusive = true }));
             const file = try cwd.createFile(io, "dir/sym", .{});
             defer file.close(io);
             try file.writePositionalAll(io, "through", 0);
             try cwd.symLink(io, "loop", "loop", .{});
-            try t.expectError(error.PathAlreadyExists, cwd.createFile(io, "loop", .{ .exclusive = true }));
-            try t.expectError(error.SymLinkLoop, cwd.createFile(io, "loop", .{}));
+            try expect.failure(error.PathAlreadyExists, cwd.createFile(io, "loop", .{ .exclusive = true }));
+            try expect.failure(error.SymLinkLoop, cwd.createFile(io, "loop", .{}));
         }
     };
     switch (sim.run(Work.run, .{sim.io()})) {
@@ -956,7 +957,7 @@ test "Fs a seam's raw sync from a task is a step of the run, a crash point and a
         foreign += 1;
         dir_sync = r.step;
     }
-    try t.expectEqual(2, foreign);
+    try expect.equal(2, foreign);
     try sim.fs().crash(.lose_all);
     try bytesEqual(sim.fs(), "data", "durable");
 
@@ -966,22 +967,22 @@ test "Fs a seam's raw sync from a task is a step of the run, a crash point and a
     defer stopped.deinit();
     try t.expect(stopped.run(Work.run, .{ stopped.io(), stopped.fs() }) == .step_limit);
     try stopped.fs().crash(.lose_all);
-    try t.expectError(error.FileNotFound, stopped.fs().read(t.allocator, "data"));
+    try expect.failure(error.FileNotFound, stopped.fs().read(t.allocator, "data"));
 }
 
 test "Fs a simulation's Io names its node's disk, and no other Io names one" {
     const sim = try Sim.init(t.allocator, .{ .watchdog = null });
     defer sim.deinit();
-    try t.expectEqual(sim.fs(), Sim.fsOf(sim.io()).?);
+    try expect.equal(sim.fs(), Sim.fsOf(sim.io()).?);
     const node = try sim.node("b", .{});
-    try t.expectEqual(node.fs(), Sim.fsOf(node.io()).?);
-    try t.expectEqual(@as(?*Sim.Fs, null), Sim.fsOf(t.io));
+    try expect.equal(node.fs(), Sim.fsOf(node.io()).?);
+    try expect.equal(@as(?*Sim.Fs, null), Sim.fsOf(t.io));
     const faulty = try Sim.init(t.allocator, .{ .watchdog = null, .faults = &.{.{ .at = .{ .nth = .{ .call = .dirOpenDir, .n = 1 } }, .fault = .{ .fail = error.AccessDenied } }} });
     defer faulty.deinit();
-    try t.expectEqual(faulty.fs(), Sim.fsOf(faulty.io()).?);
+    try expect.equal(faulty.fs(), Sim.fsOf(faulty.io()).?);
     const diskless = try Sim.init(t.allocator, .{ .watchdog = null, .fs = null });
     defer diskless.deinit();
-    try t.expectEqual(@as(?*Sim.Fs, null), Sim.fsOf(diskless.io()));
+    try expect.equal(@as(?*Sim.Fs, null), Sim.fsOf(diskless.io()));
 }
 
 test "Fs a listing that removes what it lists sees every entry once" {
@@ -998,7 +999,7 @@ test "Fs a listing that removes what it lists sees every entry once" {
                 seen += 1;
                 try dir.deleteFile(io, entry.name);
             }
-            try t.expectEqual(4, seen);
+            try expect.equal(4, seen);
         }
     };
     const sim = try Sim.init(t.allocator, .{ .watchdog = null });
@@ -1017,8 +1018,8 @@ test "Fs the create that makes a read-only file writes it, and later opens for w
             const file = try cwd.createFile(io, "object", .{ .exclusive = true, .permissions = read_only });
             try file.writePositionalAll(io, "blob", 0);
             file.close(io);
-            try t.expectError(error.AccessDenied, cwd.createFile(io, "object", .{}));
-            try t.expectError(error.AccessDenied, cwd.openFile(io, "object", .{ .mode = .read_write }));
+            try expect.failure(error.AccessDenied, cwd.createFile(io, "object", .{}));
+            try expect.failure(error.AccessDenied, cwd.openFile(io, "object", .{ .mode = .read_write }));
         }
     };
     try t.expect(sim.run(Work.run, .{sim.io()}) == .finished);
@@ -1045,13 +1046,13 @@ test "Fs answers each inode's device, owner and group: the creator's at create, 
     var stats: [2]Io.File.Stat = undefined;
     try t.expect(sim.run(Work.run, .{ sim.io(), &stats }) == .finished);
     const fs = sim.fs();
-    try t.expectEqual(Sim.Fs.Ownership{ .device = 0x0803, .uid = 501, .gid = 20 }, fs.ownership(stats[0].inode).?);
+    try expect.equal(Sim.Fs.Ownership{ .device = 0x0803, .uid = 501, .gid = 20 }, fs.ownership(stats[0].inode).?);
     const changed: u32 = if (builtin.target.os.tag == .windows) 501 else 0;
-    try t.expectEqual(Sim.Fs.Ownership{ .device = 0x0803, .uid = changed, .gid = 20 }, fs.ownership(stats[1].inode).?);
+    try expect.equal(Sim.Fs.Ownership{ .device = 0x0803, .uid = changed, .gid = 20 }, fs.ownership(stats[1].inode).?);
     try fs.crash(.lose_all);
-    try t.expectEqual(changed, fs.ownership(stats[1].inode).?.uid);
-    try t.expectEqual(@as(?Sim.Fs.Ownership, null), fs.ownership(0));
-    try t.expectEqual(@as(?Sim.Fs.Ownership, null), fs.ownership(1 << 40));
+    try expect.equal(changed, fs.ownership(stats[1].inode).?.uid);
+    try expect.equal(@as(?Sim.Fs.Ownership, null), fs.ownership(0));
+    try expect.equal(@as(?Sim.Fs.Ownership, null), fs.ownership(1 << 40));
 }
 
 test "Fs ownership by default: one volume, an ordinary user's owner and group" {
@@ -1065,7 +1066,7 @@ test "Fs ownership by default: one volume, an ordinary user's owner and group" {
     };
     var stat: Io.File.Stat = undefined;
     try t.expect(sim.run(Work.run, .{ sim.io(), &stat }) == .finished);
-    try t.expectEqual(Sim.Fs.Ownership{ .device = 1, .uid = 1000, .gid = 1000 }, sim.fs().ownership(stat.inode).?);
+    try expect.equal(Sim.Fs.Ownership{ .device = 1, .uid = 1000, .gid = 1000 }, sim.fs().ownership(stat.inode).?);
 }
 
 // Storage faults drawn from the source. Each program is correct on honest
@@ -1089,16 +1090,16 @@ fn storageFailure(comptime property: anytype, regressions: []const []const u8, c
 fn foundShrunkReplayed(comptime property: anytype, comptime clean: anytype, expected: anyerror, most: usize) !void {
     var found = (try storageFailure(property, &.{}, 200)) orelse return error.FaultNotFound;
     defer found.deinit();
-    try t.expectEqual(expected, found.err);
+    try expect.equal(expected, found.err);
     try t.expect(found.tape.len - std.mem.count(u64, found.tape, &.{0}) <= most);
     var text: Io.Writer.Allocating = .init(t.allocator);
     defer text.deinit();
     try text.writer.print("{f}", .{shakedown.Tape{ .choices = found.tape }});
     var replayed = (try storageFailure(property, &.{text.written()}, 0)) orelse return error.ReplayPassed;
     defer replayed.deinit();
-    try t.expectEqual(expected, replayed.err);
-    try t.expectEqualSlices(u64, found.tape, replayed.tape);
-    try t.expectEqual(@as(?shakedown.CheckReport, null), try storageFailure(clean, &.{}, 200));
+    try expect.equal(expected, replayed.err);
+    try expect.equalSlices(u64, found.tape, replayed.tape);
+    try expect.equal(@as(?shakedown.CheckReport, null), try storageFailure(clean, &.{}, 200));
 }
 
 /// A program that writes a record, syncs it and reads it back, trusting
@@ -1189,7 +1190,7 @@ test "Fs a misdirected append lands in another sector of the file, which keeps t
         if (size == 13) sizes |= 2;
         if (size == 525) sizes |= 4;
     }
-    try t.expectEqual(@as(u8, 7), sizes);
+    try expect.equal(@as(u8, 7), sizes);
     // A write that fits nowhere else lands where it was asked to.
     try fs.write("small", "x");
     _ = try fs.model.put(try fs.model.resolve(0, "small", true), 0, "y");
@@ -1205,27 +1206,27 @@ test "Fs bad ranges join, read again once written, survive a crash and are dropp
     try fs.failReads("file", 2, 2);
     try fs.failReads("file", 4, 2);
     try fs.failReads("file", 10, 2);
-    try t.expectEqual(@as(usize, 2), fs.model.root.unreadable.items.len);
+    try expect.equal(@as(usize, 2), fs.model.root.unreadable.items.len);
     var one: [1]u8 = undefined;
-    try t.expectError(error.InputOutput, fs.model.get(id, 5, &one));
+    try expect.failure(error.InputOutput, fs.model.get(id, 5, &one));
     // A write over the middle of a range splits it.
     _ = try fs.model.put(id, 3, "x");
-    try t.expectEqual(1, try fs.model.get(id, 3, &one));
-    try t.expectError(error.InputOutput, fs.model.get(id, 2, &one));
-    try t.expectError(error.InputOutput, fs.model.get(id, 4, &one));
+    try expect.equal(1, try fs.model.get(id, 3, &one));
+    try expect.failure(error.InputOutput, fs.model.get(id, 2, &one));
+    try expect.failure(error.InputOutput, fs.model.get(id, 4, &one));
     try fs.crash(.lose_all);
-    try t.expectError(error.InputOutput, fs.model.get(id, 10, &one));
+    try expect.failure(error.InputOutput, fs.model.get(id, 10, &one));
     // Truncation drops what the file no longer holds.
     try fs.model.setLength(id, 4);
     try fs.model.setLength(id, 16);
-    try t.expectEqual(1, try fs.model.get(id, 10, &one));
-    try t.expectError(error.InputOutput, fs.model.get(id, 2, &one));
+    try expect.equal(1, try fs.model.get(id, 10, &one));
+    try expect.failure(error.InputOutput, fs.model.get(id, 2, &one));
     try fs.failReads("file", 0, 0);
-    try t.expectEqual(1, try fs.model.get(id, 2, &one));
+    try expect.equal(1, try fs.model.get(id, 2, &one));
     try fs.failReads("file", 0, 1);
     try fs.model.remove(0, "file", false);
     try fs.flushDir(Io.Dir.cwd().handle, .full);
-    try t.expectEqual(@as(usize, 0), fs.model.root.unreadable.items.len);
+    try expect.equal(@as(usize, 0), fs.model.root.unreadable.items.len);
 }
 
 test "Fs read faults fall only on sectors at rest, and setup draws none" {
@@ -1238,10 +1239,10 @@ test "Fs read faults fall only on sectors at rest, and setup draws none" {
     // A sector a write waits over is read from the cache.
     _ = try fs.model.put(id, 0, "abcd");
     var four: [4]u8 = undefined;
-    try t.expectEqual(4, try fs.model.get(id, 0, &four));
-    try t.expectError(error.InputOutput, fs.model.get(id, 4, &four));
+    try expect.equal(4, try fs.model.get(id, 0, &four));
+    try expect.failure(error.InputOutput, fs.model.get(id, 4, &four));
     try fs.model.flushInode(id, .writeout);
-    try t.expectError(error.InputOutput, fs.model.get(id, 0, &four));
+    try expect.failure(error.InputOutput, fs.model.get(id, 0, &four));
 }
 
 /// A program that commits a record to a file and syncs it: once `commit`
@@ -1335,7 +1336,7 @@ test "Fs a lying sync is a writeout: an OS crash keeps it, power loss need not, 
     const b = try fs.model.resolve(0, "b", true);
     _ = try fs.model.put(a, 0, "new");
     try fs.model.flushInode(a, .full);
-    try t.expectEqual(@as(u32, 1), fs.model.syncs);
+    try expect.equal(@as(u32, 1), fs.model.syncs);
     const lied = try fs.snapshot();
     defer lied.deinit();
     try fs.crash(.os_crash);
@@ -1393,17 +1394,17 @@ test "Fs everyCrash explores the images lying syncs leave, and a publish ordered
     _ = try shakedown.everyCrash(t.allocator, &ctx, .{ .sim = .{ .watchdog = null } });
     // The record's sync lies and the index's write reaches storage first.
     var report: shakedown.EveryFaultReport = .{};
-    try t.expectError(error.CheckFailed, shakedown.everyCrash(t.allocator, &ctx, .{ .sim = .{ .watchdog = null }, .lying_syncs = 1, .diagnostics = &report }));
+    try expect.failure(error.CheckFailed, shakedown.everyCrash(t.allocator, &ctx, .{ .sim = .{ .watchdog = null }, .lying_syncs = 1, .diagnostics = &report }));
     defer report.deinit();
-    try t.expectEqual(error.PublishedWithoutRecord, report.failure.?.err);
+    try expect.equal(error.PublishedWithoutRecord, report.failure.?.err);
     // Each lie explored is one more prefix run at each point after enough
     // syncs, and adds images; the points before any sync add nothing.
     var tolerant: Published = .{ .tolerant = true };
     var reports: [3]shakedown.EveryFaultReport = undefined;
     for (&reports, 0..) |*r, lies| r.* = try shakedown.everyCrash(t.allocator, &tolerant, .{ .sim = .{ .watchdog = null }, .lying_syncs = @intCast(lies) });
     for (reports[1..], reports[0..2]) |more, fewer| {
-        try t.expectEqual(fewer.steps, more.steps);
-        try t.expectEqual(@as(u64, 0), more.bounded);
+        try expect.equal(fewer.steps, more.steps);
+        try expect.equal(@as(u64, 0), more.bounded);
         try t.expect(more.runs + more.repeated > fewer.runs + fewer.repeated);
     }
 }
@@ -1429,9 +1430,9 @@ test "Fs settle ends drawn storage faults: a writer that retries until its recor
     };
     try sim.start(Writer.run, .{sim.io()});
     // Every second record lands on the first while the faults go on.
-    try t.expectEqual(null, sim.runFor(.fromSeconds(10)));
+    try expect.equal(null, sim.runFor(.fromSeconds(10)));
     const settled = try sim.settle(.{ .within = .fromSeconds(10) });
     try t.expect(settled == .live);
     try t.expect(settled.live.nanoseconds <= std.time.ns_per_s);
-    try t.expectEqual(@as(u32, 0), sim.fs().model.options.faults.misdirect_per_million);
+    try expect.equal(@as(u32, 0), sim.fs().model.options.faults.misdirect_per_million);
 }

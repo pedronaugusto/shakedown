@@ -404,6 +404,16 @@ and keeps `.shared`. Under `Case.sim` a simulation allocates from the case's
 arena, so a search pays no allocator per run: 53k runs a second of four tasks
 contending a mutex on an M3.
 
+### Assertions
+
+`shakedown.expect` holds std.testing's value assertions: `equal`,
+`equalDeep`, `failure` (`expectError`) and `equalSlices`. Each compares as
+std's does and fails with the same error and the same line, but prints a value
+through one printer that is not generic: std prints a failure with `{any}`, a
+formatter compiled for every type a test compares, failing or not, and in this
+suite that was most of its formatting code. `std.testing.expect` and
+`expectEqualStrings` print nothing generic and stay std's.
+
 ### Simulation
 
 `Sim` is one simulated `Io`. Its tasks run one at a time, on fibers of their own

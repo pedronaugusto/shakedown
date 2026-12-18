@@ -89,6 +89,74 @@ fn equalAs(comptime T: type, expected: T, actual: T) !void {
     }
 }
 
+/// `expected` and `actual` are deeply equal, as std.testing.expectEqualDeep
+/// compares them: a slice by its length and each element, a single pointer
+/// by what it points to, an array, a vector and a struct element by element
+/// and field by field. A failure names the elements and fields it went
+/// through, innermost first, as std's does.
+pub inline fn equalDeep(expected: anytype, actual: anytype) error{TestExpectedEqual}!void {
+    const T = @TypeOf(expected, actual);
+    return equalDeepAs(T, expected, actual);
+}
+
+fn equalDeepAs(comptime T: type, expected: T, actual: T) error{TestExpectedEqual}!void {
+    switch (@typeInfo(T)) {
+        .pointer => |pointer| switch (pointer.size) {
+            .c, .many => if (actual != expected) return failEqual("", address(T, expected), address(T, actual)),
+            .one => switch (@typeInfo(pointer.child)) {
+                .@"fn", .@"opaque" => if (actual != expected) return failEqual("", address(T, expected), address(T, actual)),
+                else => try equalDeep(expected.*, actual.*),
+            },
+            .slice => {
+                if (expected.len != actual.len) return failLengths("Slice", expected.len, actual.len);
+                for (expected, actual, 0..) |e, a, i| equalDeep(e, a) catch |err| {
+                    failAt(i, e, a);
+                    return err;
+                };
+            },
+        },
+        .array => for (expected, actual, 0..) |e, a, i| equalDeep(e, a) catch |err| {
+            failAt(i, e, a);
+            return err;
+        },
+        .vector => |vector| {
+            const expected_array: [vector.len]vector.child = expected;
+            const actual_array: [vector.len]vector.child = actual;
+            try equalDeep(expected_array, actual_array);
+        },
+        .@"struct" => |info| inline for (info.field_names) |name| {
+            equalDeep(@field(expected, name), @field(actual, name)) catch |err| {
+                failField(name, @field(expected, name), @field(actual, name));
+                return err;
+            };
+        },
+        .@"union" => |info| {
+            const Tag = info.tag_type orelse @compileError("an untagged union is not compared: " ++ @typeName(T));
+            try equal(@as(Tag, expected), @as(Tag, actual));
+            switch (expected) {
+                inline else => |expected_payload, tag| try equalDeep(expected_payload, @field(actual, @tagName(tag))),
+            }
+        },
+        .optional => if (expected) |expected_payload| {
+            if (actual) |actual_payload| {
+                try equalDeep(expected_payload, actual_payload);
+            } else return failEqual("", show(expected_payload), .null);
+        } else if (actual) |actual_payload| {
+            return failEqual("", .null, show(actual_payload));
+        },
+        .error_union => if (expected) |expected_payload| {
+            if (actual) |actual_payload| {
+                try equalDeep(expected_payload, actual_payload);
+            } else |actual_error| return failEqual("", show(expected_payload), .{ .error_name = @errorName(actual_error) });
+        } else |expected_error| {
+            if (actual) |actual_payload| {
+                return failEqual("", .{ .error_name = @errorName(expected_error) }, show(actual_payload));
+            } else |actual_error| try equal(expected_error, actual_error);
+        },
+        else => try equalAs(T, expected, actual),
+    }
+}
+
 /// `expected` and `actual` hold the same elements, compared by std.meta.eql.
 /// A failure names the first index that differs; bytes are printed as a
 /// string and in hex around it.
@@ -210,6 +278,35 @@ fn failText2(a: []const u8, b: []const u8, c: []const u8, d: []const u8) void {
     const w = lock() orelse return;
     defer unlock();
     written(w.print("{s}{s}{s}{s}\n", .{ a, b, c, d }));
+}
+
+fn failLengths(what: []const u8, expected: usize, actual: usize) error{TestExpectedEqual} {
+    const w = lock() orelse return error.TestExpectedEqual;
+    defer unlock();
+    written(w.print("{s} len not the same, expected {d}, found {d}\n", .{ what, expected, actual }));
+    return error.TestExpectedEqual;
+}
+
+/// The element at `index` of what differed, after the difference inside it.
+fn failAt(index: usize, expected: anytype, actual: anytype) void {
+    const w = lock() orelse return;
+    defer unlock();
+    written(w.print("index {d} incorrect. expected ", .{index}));
+    written(describe(w, expected));
+    written(w.writeAll(", found "));
+    written(describe(w, actual));
+    written(w.writeByte('\n'));
+}
+
+/// The field `name` of what differed, after the difference inside it.
+fn failField(name: []const u8, expected: anytype, actual: anytype) void {
+    const w = lock() orelse return;
+    defer unlock();
+    written(w.print("Field {s} incorrect. expected ", .{name}));
+    written(describe(w, expected));
+    written(w.writeAll(", found "));
+    written(describe(w, actual));
+    written(w.writeByte('\n'));
 }
 
 fn failEqual(what: []const u8, expected: Shown, actual: Shown) error{TestExpectedEqual} {
@@ -353,4 +450,13 @@ test "a value equal to itself passes, as std compares it" {
     try equal([3]u8{ 1, 2, 3 }, [3]u8{ 1, 2, 3 });
     try equalSlices(u16, &.{ 1, 2 }, &.{ 1, 2 });
     try failure(error.NotFound, @as(anyerror!u8, error.NotFound));
+}
+
+test "a value deeply equal to itself passes, as std compares it" {
+    const Node = struct { name: []const u8, sizes: []const u32, next: ?*const u8 };
+    const one: u8 = 1;
+    const other: u8 = 1;
+    try equalDeep(Node{ .name = "a", .sizes = &.{ 1, 2 }, .next = &one }, Node{ .name = "a", .sizes = &.{ 1, 2 }, .next = &other });
+    try std.testing.expectError(error.TestExpectedEqual, equalDeep(Node{ .name = "a", .sizes = &.{ 1, 2 }, .next = null }, Node{ .name = "a", .sizes = &.{ 1, 3 }, .next = null }));
+    try std.testing.expectError(error.TestExpectedEqual, equalDeep(@as([]const u8, "ab"), @as([]const u8, "abc")));
 }

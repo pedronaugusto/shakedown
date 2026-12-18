@@ -1,6 +1,7 @@
 //! Simulated processes from outside: `std.process` spawning registered
 //! programs, their pipes, environment, working directory, exit and kill.
 const std = @import("std");
+const expect = @import("expect.zig");
 const builtin = @import("builtin");
 const Io = std.Io;
 const t = std.testing;
@@ -50,7 +51,7 @@ test "std.process.run runs a registered program and collects its output" {
     const sim = try Sim.init(t.allocator, .{ .watchdog = null });
     defer sim.deinit();
     try sim.programs().register("echo", echo, .{});
-    try t.expectEqual(Sim.Outcome.finished, sim.run(Run.echoRun, .{sim.io()}));
+    try expect.equal(Sim.Outcome.finished, sim.run(Run.echoRun, .{sim.io()}));
 }
 
 fn pipeThrough(io: Io, input: []const u8) !void {
@@ -78,11 +79,11 @@ fn pipeThrough(io: Io, input: []const u8) !void {
     const said = try er.interface.allocRemaining(t.allocator, .unlimited);
     defer t.allocator.free(said);
     const term = try child.wait(io);
-    try t.expectEqual(input.len, got.items.len);
-    for (input, got.items) |a, b| try t.expectEqual(std.ascii.toUpper(a), b);
+    try expect.equal(input.len, got.items.len);
+    for (input, got.items) |a, b| try expect.equal(std.ascii.toUpper(a), b);
     var line: [32]u8 = undefined;
     try t.expectEqualStrings(try std.mem.print(&line, "{d}\n", .{input.len}), said);
-    try t.expectEqual(Sim.Programs.Term{ .exited = @truncate(input.len) }, term);
+    try expect.equal(Sim.Programs.Term{ .exited = @truncate(input.len) }, term);
 }
 
 test "a child's stdin and stdout are pipes that carry a megabyte through a small buffer" {
@@ -94,7 +95,7 @@ test "a child's stdin and stdout are pipes that carry a megabyte through a small
         const sim = try Sim.init(t.allocator, .{ .seed = seed, .watchdog = null, .programs = .{ .pipe_capacity = 4096 } });
         defer sim.deinit();
         try sim.programs().register("upper", upper, .{});
-        try t.expectEqual(Sim.Outcome.finished, sim.run(pipeThrough, .{ sim.io(), input }));
+        try expect.equal(Sim.Outcome.finished, sim.run(pipeThrough, .{ sim.io(), input }));
     }
 }
 
@@ -115,7 +116,7 @@ test "Windows: a child's output and errors stay apart where the test's own share
     defer sim.deinit();
     try t.expect(params.hStdError != params.hStdOutput);
     try sim.programs().register("upper", upper, .{});
-    try t.expectEqual(Sim.Outcome.finished, sim.run(pipeThrough, .{ sim.io(), "some words" }));
+    try expect.equal(Sim.Outcome.finished, sim.run(pipeThrough, .{ sim.io(), "some words" }));
 }
 
 const Failing = struct {
@@ -124,8 +125,8 @@ const Failing = struct {
         defer t.allocator.free(result.stdout);
         defer t.allocator.free(result.stderr);
         try t.expectEqualStrings("error: AccessDenied\n", result.stderr);
-        try t.expectEqual(Sim.Programs.Term{ .exited = 1 }, result.term);
-        try t.expectError(error.FileNotFound, std.process.spawn(io, .{ .argv = &.{"missing"} }));
+        try expect.equal(Sim.Programs.Term{ .exited = 1 }, result.term);
+        try expect.failure(error.FileNotFound, std.process.spawn(io, .{ .argv = &.{"missing"} }));
     }
 };
 
@@ -133,7 +134,7 @@ test "a program that returns an error says so on stderr and exits with 1; an unk
     const sim = try Sim.init(t.allocator, .{ .watchdog = null });
     defer sim.deinit();
     try sim.programs().register("fails", failing, .{});
-    try t.expectEqual(Sim.Outcome.finished, sim.run(Failing.run, .{sim.io()}));
+    try expect.equal(Sim.Outcome.finished, sim.run(Failing.run, .{sim.io()}));
 }
 
 /// Writes the values of the variables its arguments name, or `-` for one
@@ -182,7 +183,7 @@ test "a child inherits the test's environment, or gets the one it is given" {
     const sim = try Sim.init(t.allocator, .{ .watchdog = null, .programs = .{ .environ = &.{.{ .name = "HOME", .value = "/home/sim" }} } });
     defer sim.deinit();
     try sim.programs().register("env", printEnv, .{});
-    try t.expectEqual(Sim.Outcome.finished, sim.run(Environment.run, .{sim.io()}));
+    try expect.equal(Sim.Outcome.finished, sim.run(Environment.run, .{sim.io()}));
 }
 
 /// Writes its working directory to a file named by its first argument, in
@@ -210,7 +211,7 @@ test "a child runs in its own working directory, and changing it changes only it
     const sim = try Sim.init(t.allocator, .{ .watchdog = null });
     defer sim.deinit();
     try sim.programs().register("where", whereAmI, .{});
-    try t.expectEqual(Sim.Outcome.finished, sim.run(Directories.run, .{sim.io()}));
+    try expect.equal(Sim.Outcome.finished, sim.run(Directories.run, .{sim.io()}));
     const here = try sim.fs().read(t.allocator, "work/here");
     defer t.allocator.free(here);
     try t.expectEqualStrings("/work", here);
@@ -239,7 +240,7 @@ const Faked = struct {
     fn run(io: Io) !void {
         for (0..3) |_| {
             var child = try std.process.spawn(io, .{ .argv = &.{ "git", "status" }, .stdout = .ignore, .stderr = .close });
-            try t.expectEqual(Sim.Programs.Term{ .exited = 3 }, try child.wait(io));
+            try expect.equal(Sim.Programs.Term{ .exited = 3 }, try child.wait(io));
         }
     }
 };
@@ -249,8 +250,8 @@ test "a fake program reaches the test's state through its registered context" {
     defer sim.deinit();
     var recorder: Recorder = .{};
     try sim.programs().register("git", fake, .{&recorder});
-    try t.expectEqual(Sim.Outcome.finished, sim.run(Faked.run, .{sim.io()}));
-    try t.expectEqual(@as(u32, 3), recorder.calls);
+    try expect.equal(Sim.Outcome.finished, sim.run(Faked.run, .{sim.io()}));
+    try expect.equal(@as(u32, 3), recorder.calls);
     try t.expectEqualStrings("status", recorder.last[0..recorder.last_len]);
 }
 
@@ -290,7 +291,7 @@ test "a killed child ends at once with its tasks, and gives back its locks and m
     const sim = try Sim.init(t.allocator, .{ .watchdog = null });
     defer sim.deinit();
     try sim.programs().register("stubborn", stubborn, .{});
-    try t.expectEqual(Sim.Outcome.finished, sim.run(Killing.run, .{sim.io()}));
+    try expect.equal(Sim.Outcome.finished, sim.run(Killing.run, .{sim.io()}));
 }
 
 /// Replaces itself with `echo`, its arguments passed on.
@@ -312,7 +313,7 @@ const Replacing = struct {
         defer t.allocator.free(result.stderr);
         try t.expectEqualStrings("replaced\nimage\n", result.stdout);
         try t.expect(result.term.success());
-        try t.expectEqual(error.OperationUnsupported, std.process.replace(io, .{ .argv = &.{"echo"} }));
+        try expect.equal(error.OperationUnsupported, std.process.replace(io, .{ .argv = &.{"echo"} }));
     }
 };
 
@@ -321,7 +322,7 @@ test "a process replaces its image with another program under the same streams" 
     defer sim.deinit();
     try sim.programs().register("echo", echo, .{});
     try sim.programs().register("exec", exec, .{});
-    try t.expectEqual(Sim.Outcome.finished, sim.run(Replacing.run, .{sim.io()}));
+    try expect.equal(Sim.Outcome.finished, sim.run(Replacing.run, .{sim.io()}));
 }
 
 /// Spawns `echo` itself and passes on what it printed.
@@ -346,7 +347,7 @@ test "a process spawns processes of its own" {
     defer sim.deinit();
     try sim.programs().register("echo", echo, .{});
     try sim.programs().register("nest", nest, .{});
-    try t.expectEqual(Sim.Outcome.finished, sim.run(Nesting.run, .{sim.io()}));
+    try expect.equal(Sim.Outcome.finished, sim.run(Nesting.run, .{sim.io()}));
 }
 
 const Waiting = struct {
@@ -368,8 +369,8 @@ test "a wait for a child that waits for its parent is a deadlock that names both
     };
     var process_waits: usize = 0;
     for (reports) |r| process_waits += @intFromBool(r.waiting == .process);
-    try t.expectEqual(@as(usize, 1), process_waits);
-    try t.expectEqual(@as(usize, 2), reports.len);
+    try expect.equal(@as(usize, 1), process_waits);
+    try expect.equal(@as(usize, 2), reports.len);
 }
 
 fn writeAfterClose(init: std.process.Init) !void {
@@ -386,7 +387,7 @@ const Broken = struct {
         var buffer: [64]u8 = undefined;
         var r = child.stderr.?.reader(io, &buffer);
         try t.expectEqualStrings("error: BrokenPipe", try r.interface.takeDelimiterExclusive('\n'));
-        try t.expectEqual(Sim.Programs.Term{ .exited = 1 }, try child.wait(io));
+        try expect.equal(Sim.Programs.Term{ .exited = 1 }, try child.wait(io));
     }
 };
 
@@ -394,14 +395,14 @@ test "a write into a pipe whose reader closed fails" {
     const sim = try Sim.init(t.allocator, .{ .watchdog = null });
     defer sim.deinit();
     try sim.programs().register("late", writeAfterClose, .{});
-    try t.expectEqual(Sim.Outcome.finished, sim.run(Broken.run, .{sim.io()}));
+    try expect.equal(Sim.Outcome.finished, sim.run(Broken.run, .{sim.io()}));
 }
 
 fn traceOf(seed: u64, input: []const u8) !u64 {
     const sim = try Sim.init(t.allocator, .{ .seed = seed, .watchdog = null, .programs = .{ .pipe_capacity = 512 }, .trace = .off });
     defer sim.deinit();
     try sim.programs().register("upper", upper, .{});
-    try t.expectEqual(Sim.Outcome.finished, sim.run(pipeThrough, .{ sim.io(), input }));
+    try expect.equal(Sim.Outcome.finished, sim.run(pipeThrough, .{ sim.io(), input }));
     return sim.trace().hash();
 }
 
@@ -411,14 +412,14 @@ test "a run with processes repeats from its seed" {
     var hashes: [4]u64 = undefined;
     for (&hashes, 0..) |*h, seed| {
         h.* = try traceOf(seed, &input);
-        try t.expectEqual(h.*, try traceOf(seed, &input));
+        try expect.equal(h.*, try traceOf(seed, &input));
     }
     try t.expect(hashes[0] != hashes[1] or hashes[1] != hashes[2]);
 }
 
 const Faulted = struct {
     fn run(io: Io) !void {
-        try t.expectError(error.SystemResources, std.process.spawn(io, .{ .argv = &.{"echo"} }));
+        try expect.failure(error.SystemResources, std.process.spawn(io, .{ .argv = &.{"echo"} }));
         const result = try std.process.run(t.allocator, io, .{ .argv = &.{ "echo", "after" } });
         defer t.allocator.free(result.stdout);
         defer t.allocator.free(result.stderr);
@@ -430,7 +431,7 @@ test "a fault plan reaches spawns" {
     const sim = try Sim.init(t.allocator, .{ .watchdog = null, .faults = &.{.{ .at = .{ .nth = .{ .call = .processSpawn, .n = 1 } }, .fault = .{ .fail = error.SystemResources } }} });
     defer sim.deinit();
     try sim.programs().register("echo", echo, .{});
-    try t.expectEqual(Sim.Outcome.finished, sim.run(Faulted.run, .{sim.io()}));
+    try expect.equal(Sim.Outcome.finished, sim.run(Faulted.run, .{sim.io()}));
 }
 
 fn sleeper(woke: *u32, init: std.process.Init) !void {
@@ -458,15 +459,15 @@ test "a node that goes down takes its processes with it" {
     try sim.programs().register("sleeper", sleeper, .{&woke});
     const node = try sim.node("b", .{});
     try node.restart(OnNode.spawnThere, .{node.io()});
-    try t.expectEqual(Sim.Outcome.finished, sim.run(OnNode.run, .{ sim.io(), node }));
-    try t.expectEqual(@as(u32, 0), woke);
+    try expect.equal(Sim.Outcome.finished, sim.run(OnNode.run, .{ sim.io(), node }));
+    try expect.equal(@as(u32, 0), woke);
 }
 
 test "processes need no disk" {
     const sim = try Sim.init(t.allocator, .{ .watchdog = null, .fs = null });
     defer sim.deinit();
     try sim.programs().register("echo", echo, .{});
-    try t.expectEqual(Sim.Outcome.finished, sim.run(Run.echoRun, .{sim.io()}));
+    try expect.equal(Sim.Outcome.finished, sim.run(Run.echoRun, .{sim.io()}));
 }
 
 /// Says whether its streams are a terminal, then echoes a line it reads.
@@ -496,7 +497,7 @@ const Seams = struct {
         term.slave.close(io);
         try term.master.writeStreamingAll(io, "hi\n");
         try programs.setWindowSize(term.master, .{ .rows = 50, .cols = 132 });
-        try t.expectEqual(@as(u16, 132), (try programs.windowSize(term.master)).cols);
+        try expect.equal(@as(u16, 132), (try programs.windowSize(term.master)).cols);
         var buffer: [64]u8 = undefined;
         var r = term.master.reader(io, &buffer);
         const all = try r.interface.allocRemaining(t.allocator, .unlimited);
@@ -507,14 +508,14 @@ const Seams = struct {
 
     fn endAndWait(io: Io, programs: Sim.Programs) !void {
         var child = try std.process.spawn(io, .{ .argv = &.{"forever"}, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
-        try t.expectEqual(@as(?Sim.Programs.Term, null), try programs.poll(&child));
+        try expect.equal(@as(?Sim.Programs.Term, null), try programs.poll(&child));
         const before = io.vtable.now(io.userdata, .awake);
-        try t.expectEqual(@as(?Sim.Programs.Term, null), try programs.waitFor(&child, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } }));
+        try expect.equal(@as(?Sim.Programs.Term, null), try programs.waitFor(&child, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } }));
         const after = io.vtable.now(io.userdata, .awake);
-        try t.expectEqual(@as(i96, std.time.ns_per_s * 5), after.nanoseconds - before.nanoseconds);
+        try expect.equal(@as(i96, std.time.ns_per_s * 5), after.nanoseconds - before.nanoseconds);
         programs.end(&child, .{ .exited = 3 });
         const ended = try programs.waitFor(&child, .none);
-        try t.expectEqual(Sim.Programs.Term{ .exited = 3 }, ended.?);
+        try expect.equal(Sim.Programs.Term{ .exited = 3 }, ended.?);
     }
 };
 
@@ -522,13 +523,13 @@ test "a seam's terminal: a child on it sees a terminal, and the master reads it 
     const sim = try Sim.init(t.allocator, .{ .watchdog = null });
     defer sim.deinit();
     try sim.programs().register("term-echo", termEcho, .{});
-    try t.expectEqual(Sim.Outcome.finished, sim.run(Seams.onTerminal, .{ sim.io(), Sim.programsOf(sim.io()).? }));
+    try expect.equal(Sim.Outcome.finished, sim.run(Seams.onTerminal, .{ sim.io(), Sim.programsOf(sim.io()).? }));
 }
 
 test "a seam's end and timed wait: a child polled, waited for past a deadline, ended and reaped" {
     const sim = try Sim.init(t.allocator, .{ .watchdog = null });
     defer sim.deinit();
     try sim.programs().register("forever", forever, .{});
-    try t.expectEqual(Sim.Outcome.finished, sim.run(Seams.endAndWait, .{ sim.io(), sim.programs().* }));
-    try t.expectEqual(@as(?Sim.Programs, null), Sim.programsOf(t.io));
+    try expect.equal(Sim.Outcome.finished, sim.run(Seams.endAndWait, .{ sim.io(), sim.programs().* }));
+    try expect.equal(@as(?Sim.Programs, null), Sim.programsOf(t.io));
 }

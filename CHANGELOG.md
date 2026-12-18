@@ -6,6 +6,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- `expect`: std.testing's `expectEqual`, `expectEqualDeep`, `expectError` and `expectEqualSlices` as `expect.equal`, `expect.equalDeep`, `expect.failure` and `expect.equalSlices`, comparing as std's do and failing with their errors and lines, a value printed through one printer that is not generic. std prints a failure with `{any}`, a formatter per compared type compiled into every test binary: shakedown's own suite uses these, and its largest compile (riscv64 ReleaseSafe) is 8% smaller in LLVM instructions (1.31M to 1.20M; std's formatting 77k to 6k), the order-free sorts made unstable with it.
+
 ### Breaking
 
 - `Case.io` is gone: a property's body uses `std.testing.io`, which is the case's own under Zig's fuzzer too. The fuzzer's test runner makes a `std.testing.allocator` for each input and checks it as the input returns, but keeps one `std.testing.io` for every input, and a task of an `Io.Group` is freed by its worker after its await has returned: a body that ran tasks on `std.testing.io` had them freed into an allocator already checked (warp's parallel snappy decoder test, `free of invalid memory` in a hardened fuzz run). `check` now ends `std.testing.io` as each input ends, its threads joined, and makes it again, as it gives each case one outside the fuzzer; `Case.io` was the way around it, and every property body using `std.testing.io` is now right. Migration: `case.io()` becomes `std.testing.io`.
