@@ -170,7 +170,7 @@ test "blocks allocated and freed on several threads never share an address" {
     var flat: std.ArrayList([2]usize) = .empty;
     defer flat.deinit(testing.allocator);
     for (&all) |*ranges| try flat.appendSlice(testing.allocator, ranges);
-    std.mem.sort([2]usize, flat.items, {}, struct {
+    std.mem.sortUnstable([2]usize, flat.items, {}, struct {
         fn less(_: void, a: [2]usize, b: [2]usize) bool {
             return a[0] < b[0];
         }

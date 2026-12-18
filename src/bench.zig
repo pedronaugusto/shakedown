@@ -44,7 +44,7 @@ pub fn statistics(gpa: std.mem.Allocator, samples: []const f64) StatisticsError!
     for (samples) |s| if (!std.math.isFinite(s) or s <= 0 or !std.math.isFinite(1e9 / s)) return error.InvalidSamples;
     const sorted = try gpa.dupe(f64, samples);
     defer gpa.free(sorted);
-    std.mem.sort(f64, sorted, {}, std.sort.asc(f64));
+    std.mem.sortUnstable(f64, sorted, {}, std.sort.asc(f64));
     const middle = sorted.len / 2;
     const median = if (sorted.len % 2 == 0) sorted[middle - 1] / 2 + sorted[middle] / 2 else sorted[middle];
     // ceil(0.99*n)-1, without multiplying n and overflowing.

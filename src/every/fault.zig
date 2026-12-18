@@ -176,7 +176,8 @@ pub fn everyFault(gpa: Allocator, base: Io, ctx: anytype, options: EveryFaultOpt
     // The clean run's calls by step, for each faulted run to be held to.
     const by_step = gpa.dupe(Entry, clean.trace().entriesKept().?) catch return error.OutOfMemory;
     defer gpa.free(by_step);
-    std.mem.sort(Entry, by_step, {}, earlier);
+    // Each call has a step of its own.
+    std.mem.sortUnstable(Entry, by_step, {}, earlier);
     var faults: [max_faults]IoFault = undefined;
     for (records[@intCast(range.first)..@intCast(range.end)]) |record| {
         for (candidates(ctx, options, record, &faults)) |fault| {

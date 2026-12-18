@@ -94,7 +94,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, context: anytype, options: Options) R
         if (round == 0) {
             const sorted = try gpa.dupe(f64, times[0..count]);
             defer gpa.free(sorted);
-            std.mem.sort(f64, sorted, {}, std.sort.asc(f64));
+            std.mem.sortUnstable(f64, sorted, {}, std.sort.asc(f64));
             for (&cuts, 0..) |*cut, i| {
                 const fraction = 1 - std.math.pow(f64, 0.5, 10 * @as(f64, @floatFromInt(i + 1)) / crops);
                 cut.* = sorted[@min(sorted.len - 1, @as(usize, @intFromFloat(fraction * @as(f64, @floatFromInt(sorted.len)))))];

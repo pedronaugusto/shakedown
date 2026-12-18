@@ -358,7 +358,7 @@ pub fn init(gpa: Allocator, options: Options, source: *Source) InitError!Core {
         .pct => |pct| {
             c.change_count = pct.depth - 1;
             for (c.change_points[0..c.change_count]) |*point| point.* = 1 + c.draw(pct.length - 1);
-            std.mem.sort(u64, c.change_points[0..c.change_count], {}, std.sort.asc(u64));
+            std.mem.sortUnstable(u64, c.change_points[0..c.change_count], {}, std.sort.asc(u64));
         },
         .fifo, .random, .bounded => {},
     }

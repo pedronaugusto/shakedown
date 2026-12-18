@@ -191,7 +191,8 @@ pub fn status(m: *Model, a: NodeId, b: NodeId, held: ?bool, partitioned: ?bool) 
     // Rebuild event priorities after a link changes. This allocates no memory.
     const count = m.queue.items.len;
     for (m.queue.items[0..count]) |p| m.adjust(p);
-    std.mem.sort(*Packet, m.queue.items[0..count], {}, struct {
+    // `order` is total: equal times go by sequence.
+    std.mem.sortUnstable(*Packet, m.queue.items[0..count], {}, struct {
         fn less(_: void, left: *Packet, right: *Packet) bool {
             return order({}, left, right) == .lt;
         }
