@@ -6,7 +6,6 @@
 //! Steps are numbered from 0. Taking one is a single atomic add, so tasks
 //! on a threaded base may share a counter; the order they take steps in is
 //! then the order the base ran them in.
-const std = @import("std");
 const expect = @import("expect.zig");
 const aegis = @import("aegis");
 const wide = @import("wide.zig");

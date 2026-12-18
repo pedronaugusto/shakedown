@@ -100,10 +100,10 @@ pub fn equalSlices(comptime T: type, expected: []const T, actual: []const T) !vo
     if (T == u8) return failBytes(expected, actual, index);
     const w = lock() orelse return error.TestExpectedEqual;
     defer unlock();
-    header(w, @typeName(T), expected.len, actual.len, index) catch {};
+    written(header(w, @typeName(T), expected.len, actual.len, index));
     if (index < shortest) {
-        describeLine(w, "expected: ", expected[index]) catch {};
-        describeLine(w, "found:    ", actual[index]) catch {};
+        written(describeLine(w, "expected: ", expected[index]));
+        written(describeLine(w, "found:    ", actual[index]));
     }
     return error.TestExpectedEqual;
 }
@@ -113,8 +113,8 @@ pub fn failure(expected_error: anyerror, actual_error_union: anytype) !void {
     if (actual_error_union) |actual_payload| {
         const w = lock() orelse return error.TestExpectedError;
         defer unlock();
-        expectedError(w, @errorName(expected_error)) catch {};
-        describeLine(w, "", actual_payload) catch {};
+        written(expectedError(w, @errorName(expected_error)));
+        written(describeLine(w, "", actual_payload));
         return error.TestExpectedError;
     } else |actual_error| if (expected_error != actual_error) {
         failText2("expected error.", @errorName(expected_error), ", found error.", @errorName(actual_error));
@@ -182,6 +182,13 @@ fn show(value: anytype) Shown {
     };
 }
 
+/// A failure's line written to stderr, or not: the test fails with its error
+/// either way.
+fn written(result: Writer.Error!void) void {
+    // glint-ignore: Z026 -- a failure's line on stderr; the test fails with its error whether or not it is written
+    result catch {};
+}
+
 fn lock() ?*Writer {
     if (!std.testing.backend_can_print) return null;
     // Std's own printing takes the debug stderr, not the test's Io.
@@ -195,20 +202,20 @@ fn unlock() void {
 fn failText(text: []const u8) error{TestExpectedEqual} {
     const w = lock() orelse return error.TestExpectedEqual;
     defer unlock();
-    w.print("{s}\n", .{text}) catch {};
+    written(w.print("{s}\n", .{text}));
     return error.TestExpectedEqual;
 }
 
 fn failText2(a: []const u8, b: []const u8, c: []const u8, d: []const u8) void {
     const w = lock() orelse return;
     defer unlock();
-    w.print("{s}{s}{s}{s}\n", .{ a, b, c, d }) catch {};
+    written(w.print("{s}{s}{s}{s}\n", .{ a, b, c, d }));
 }
 
 fn failEqual(what: []const u8, expected: Shown, actual: Shown) error{TestExpectedEqual} {
     const w = lock() orelse return error.TestExpectedEqual;
     defer unlock();
-    printEqual(w, what, expected, actual) catch {};
+    written(printEqual(w, what, expected, actual));
     return error.TestExpectedEqual;
 }
 
@@ -233,7 +240,7 @@ fn header(w: *Writer, type_name: []const u8, expected_len: usize, actual_len: us
 fn failBytes(expected: []const u8, actual: []const u8, index: usize) error{TestExpectedEqual} {
     const w = lock() orelse return error.TestExpectedEqual;
     defer unlock();
-    printBytes(w, expected, actual, index) catch {};
+    written(printBytes(w, expected, actual, index));
     return error.TestExpectedEqual;
 }
 
