@@ -46,19 +46,6 @@ pub const Case = struct {
     /// Private: the run this case belongs to.
     runner: *Runner,
 
-    /// The `Io` for the case's own work: `std.testing.io`, except under
-    /// Zig's own fuzzing runner, where each input has an `Io` of its own,
-    /// joined when the input ends. That runner keeps one `std.testing.io` for
-    /// all of a target's inputs while `std.testing.allocator` is a new one per
-    /// input, and a group's task is freed by the thread that ran it after the
-    /// group's await has returned: through the shared `Io`, into the next
-    /// input's allocator. A case with a `std.testing.allocator` of its own
-    /// (`check`) has a `std.testing.io` of its own too, ended before its
-    /// allocator is checked.
-    pub fn io(c: *const Case) std.Io {
-        return c.runner.io orelse std.testing.io;
-    }
-
     /// Kept, and printed, only for the final, minimal failing case.
     pub fn note(c: *Case, comptime fmt: []const u8, args: anytype) void {
         const notes = &(c.runner.notes orelse return);
@@ -499,9 +486,6 @@ pub const Runner = struct {
     /// Whether the test runner handed `check`'s fuzz function an input of its
     /// own: it does not fuzz.
     probed: bool = false,
-    /// The fuzzer's input's own `Io`, which `Case.io` hands out; null
-    /// otherwise.
-    io: ?std.Io = null,
     /// Each case's own `std.testing.allocator` and `Io`, when `check` gives
     /// them.
     per_case: ?*PerCase = null,
@@ -966,20 +950,26 @@ fn fuzzOne(r: *Runner, smith: *std.testing.Smith) anyerror!void {
         r.probed = true;
         return;
     }
+    return fuzzInput(r, .{ .smith = smith });
+}
+
+/// One input of the fuzzer's as one case. The test runner makes a
+/// `std.testing.allocator` for each input and checks it when the input
+/// returns, but keeps one `std.testing.io` for all of them, and a task of an
+/// `Io.Group` wakes its awaiter and only then frees itself on its worker,
+/// through that `Io` into whichever input's allocator is current. Each
+/// input's `std.testing.io` is its own instead, as a case's is outside the
+/// fuzzer (`PerCase`): made as the input begins, and ended, its threads
+/// joined, before the input returns.
+fn fuzzInput(r: *Runner, backend: Source.Backend) anyerror!void {
+    renewTestingIo();
+    defer renewTestingIo();
     // A runner of its own per input: the test runner checks for leaks after
     // each input, and the shared one keeps its arena and tape between cases.
     var own: Runner = try .init(r.gpa, r.options);
     defer own.deinit();
     own.body = r.body;
-    // Its `deinit` joins the input's tasks before the runner checks the
-    // input's allocator (`Case.io`).
-    var io: std.Io.Threaded = .init(std.testing.allocator, .{
-        .argv0 = std.testing.io_instance.argv0,
-        .environ = std.testing.io_instance.environ.process_environ,
-    });
-    defer io.deinit();
-    own.io = io.io();
-    switch (try own.once(.{ .smith = smith })) {
+    switch (try own.once(backend)) {
         .pass, .discard => {},
         .fail => |err| {
             var buffer: [256]u8 = undefined;
@@ -989,6 +979,53 @@ fn fuzzOne(r: *Runner, smith: *std.testing.Smith) anyerror!void {
             return err;
         },
     }
+}
+
+/// `std.testing.io` ended, its threads joined and their tasks freed, and made
+/// again over `std.testing.allocator`, holding nothing of it.
+fn renewTestingIo() void {
+    if (comptime !builtin.is_test) unreachable;
+    const argv0 = std.testing.io_instance.argv0;
+    const environ = std.testing.io_instance.environ.process_environ;
+    std.testing.io_instance.deinit();
+    std.testing.io_instance = .init(std.testing.allocator, .{ .argv0 = argv0, .environ = environ });
+}
+
+test "an input of the fuzzer's ends std.testing.io with it: no thread of it is left to free a task into the input's allocator after its check" {
+    // As the fuzzer's test runner runs each input: an allocator of the
+    // input's own, checked as the input returns, under the one
+    // `std.testing.io` the run keeps. A body that awaits its tasks on that
+    // `Io` still has their workers free them after the await; before each
+    // input ended its `Io`, a worker could free into an allocator already
+    // checked, and the next input's leak check failed or a free panicked.
+    const kept = std.testing.allocator_instance;
+    defer std.testing.allocator_instance = kept;
+    var runner: Runner = try .init(std.heap.page_allocator, .{});
+    defer runner.deinit();
+    const Body = Bound(void, runsTasks);
+    var bound: Body = .{ .ctx = {} };
+    runner.body = .{ .ctx = &bound, .run = Body.run };
+    for (0..4) |seed| {
+        std.testing.allocator_instance = .init(std.heap.page_allocator, .{});
+        try fuzzInput(&runner, .{ .prng = seed });
+        try std.testing.expect(std.testing.io_instance.worker_threads.load(.acquire) == null);
+        try std.testing.expectEqual(0, std.testing.allocator_instance.deinit());
+    }
+}
+
+/// Runs tasks on `std.testing.io`'s threads (`concurrent`, so each has a
+/// thread of the `Io`'s), each task's memory from `std.testing.allocator`.
+fn runsTasks(_: void, c: *Case) !void {
+    var sums: [8]u64 = @splat(0);
+    const n = @import("gen.zig").intRange(c.source, usize, 1, 8);
+    var group: std.Io.Group = .init;
+    for (sums[0..n], 0..) |*sum, i| try group.concurrent(std.testing.io, struct {
+        fn square(out: *u64, k: usize) void {
+            out.* = k * k;
+        }
+    }.square, .{ sum, i });
+    try group.await(std.testing.io);
+    for (sums[0..n], 0..) |sum, i| try std.testing.expectEqual(i * i, sum);
 }
 
 test "case seeds differ by index and repeat by seed" {

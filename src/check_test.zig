@@ -82,12 +82,12 @@ test "a case that keeps std.testing.allocator's memory for the next fails as a l
 }
 
 /// Frees what it takes from std.testing.allocator before the case ends,
-/// and works through the case's `Io`.
+/// and works through `std.testing.io`, the case's own.
 fn freesItsOwn(_: void, c: *Case) !void {
     const bytes = try testing.allocator.alloc(u8, @as(usize, gen.int(c.source, u8)) + 1);
     defer testing.allocator.free(bytes);
-    var future = c.io().async(widen, .{bytes.len});
-    try testing.expectEqual(@as(u64, bytes.len), future.await(c.io()));
+    var future = testing.io.async(widen, .{bytes.len});
+    try testing.expectEqual(@as(u64, bytes.len), future.await(testing.io));
 }
 
 fn widen(n: usize) u64 {
@@ -227,7 +227,7 @@ test "every case's simulation shares the run's one watchdog" {
 
 fn groupWork(_: void, c: *Case) !void {
     const n = gen.intRange(c.source, usize, 1, 8);
-    const io = c.io();
+    const io = testing.io;
     var sums: [8]u64 = @splat(0);
     var group: std.Io.Group = .init;
     for (sums[0..n], 0..) |*sum, i| group.async(io, struct {
