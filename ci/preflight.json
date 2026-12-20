@@ -1,4 +1,5 @@
 {
+  "site": {"description": "Test doubles and deterministic simulation for Zig", "category": "testing", "license": "MIT"},
   "policy": "family",
   "sources": [
     "src",
