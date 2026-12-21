@@ -24,9 +24,10 @@
 //!   limit.
 //! - The size. A floor hides a fast function's growth, so `n` is doubled
 //!   until the small input's own cost makes the limit at least as large as
-//!   the floor: the floor then at most doubles the limit, which stays below
-//!   half the next power's cost. A function too cheap for that at the
-//!   largest size allowed is `error.Unmeasurable`, never a pass.
+//!   the floor: the floor then at most doubles the limit, which with a
+//!   multiple of 16 is still no more than half the next power's cost. A
+//!   function too cheap for that at the largest size allowed is
+//!   `error.Unmeasurable`, never a pass.
 //!
 //! What it cannot see: work given to other threads, memory taken from another
 //! allocator than the one `run` works on, and growth that only another input
@@ -45,7 +46,9 @@ pub const GrowthOptions = struct {
     /// levels. Large enough that the work that depends on it is most of the
     /// run's: a fixed cost hides the growth beside it.
     n: usize = 1 << 12,
-    /// The large input is this many times the small one, 4 at the least.
+    /// The large input is this many times the small one, 4 at the least. The
+    /// room on either side of the limit is its square root, so below 16 a
+    /// cost one power past its bound may lie within the floor and pass.
     multiple: usize = 16,
     /// What the thread's CPU time may grow by; null does not hold it to any.
     time: ?Bound = .linear,
