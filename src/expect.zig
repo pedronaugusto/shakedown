@@ -159,10 +159,11 @@ fn equalDeepAs(comptime T: type, expected: T, actual: T) error{TestExpectedEqual
 
 /// `value` is one its type allows, as far as `equalDeep` cannot see: every
 /// array and slice whose type names a sentinel is followed by it in memory,
-/// and every slice and single pointer is aligned as its type says. It goes
-/// into elements, fields, payloads and what single pointers point to; a
-/// packed value and a pointer to a number of items its type does not give
-/// are not gone into. For what a decoder, a layout or a clone made.
+/// and every slice and single pointer is aligned as its type says, but for an
+/// empty slice with no sentinel, which points to nothing. It goes into
+/// elements, fields, payloads and what single pointers point to; a packed
+/// value and a pointer to a number of items its type does not give are not
+/// gone into. For what a decoder, a layout or a clone made.
 pub fn wellFormed(value: anytype) error{TestUnexpectedResult}!void {
     return wellFormedAt(@TypeOf(value), &value);
 }
@@ -188,6 +189,7 @@ fn wellFormedAt(comptime T: type, value: *align(1) const T) error{TestUnexpected
             }
         },
         .optional => |optional| if (value.*) |*payload| try wellFormedAt(optional.child, payload),
+        .error_union => |union_info| if (value.*) |*payload| try wellFormedAt(union_info.payload, payload) else |_| {},
         .pointer => |pointer| switch (pointer.size) {
             .one => switch (@typeInfo(pointer.child)) {
                 .@"fn", .@"opaque" => {},
@@ -199,7 +201,8 @@ fn wellFormedAt(comptime T: type, value: *align(1) const T) error{TestUnexpected
             },
             .slice => {
                 const items = value.*;
-                if (items.len > 0 and !aligned(pointer, @intFromPtr(items.ptr))) return failForm(@typeName(T) ++ " is not aligned as its type says");
+                // An empty slice's sentinel is read, so it must be aligned too.
+                if ((items.len > 0 or pointer.sentinel_ptr != null) and !aligned(pointer, @intFromPtr(items.ptr))) return failForm(@typeName(T) ++ " is not aligned as its type says");
                 if (comptime pointer.sentinel()) |sentinel| {
                     if (!std.meta.eql(items[items.len], sentinel)) return failForm(@typeName(T) ++ " is not followed by its sentinel");
                 }
@@ -546,6 +549,8 @@ test "a sentinel missing from memory and a pointer aligned to less than its type
     try std.testing.expectError(error.TestUnexpectedResult, wellFormed(name.*));
     try std.testing.expectError(error.TestUnexpectedResult, wellFormed(Name{ .id = 1, .name = name.* }));
     try std.testing.expectError(error.TestUnexpectedResult, wellFormed(@as([]const Name, &.{.{ .id = 1, .name = name.* }})));
+    try std.testing.expectError(error.TestUnexpectedResult, wellFormed(@as(anyerror![3:0]u8, name.*)));
+    try wellFormed(@as(anyerror![3:0]u8, error.NotFound));
 
     const Text = union(enum) { none, some: ?[:0]const u8 };
     var text = "ab\x00".*;
@@ -561,4 +566,11 @@ test "a sentinel missing from memory and a pointer aligned to less than its type
     // pointer would make, and never read through.
     @as(*[2]usize, @ptrCast(&block.words)).* = .{ 0x1001, 1 };
     try std.testing.expectError(error.TestUnexpectedResult, wellFormed(block));
+    // Empty, it points to nothing, unless a sentinel lies there.
+    @as(*[2]usize, @ptrCast(&block.words)).* = .{ 0x1001, 0 };
+    try wellFormed(block);
+    const Ended = struct { words: [:0]align(8) const u8 };
+    var ended: Ended = undefined;
+    @as(*[2]usize, @ptrCast(&ended.words)).* = .{ 0x1001, 0 };
+    try std.testing.expectError(error.TestUnexpectedResult, wellFormed(ended));
 }
