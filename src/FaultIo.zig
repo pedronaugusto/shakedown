@@ -1198,6 +1198,12 @@ fn rearmedLands(f: *FaultIo) bool {
     return true;
 }
 
+/// Internal: takes the cancel the calling task re-armed here, if it did, as
+/// a cancelation point would, with no call and no step.
+pub fn takeRearmed(f: *FaultIo) void {
+    _ = f.rearmedLands();
+}
+
 /// A stalled call's wait: on the base, until a cancel ends it.
 fn stall(f: *FaultIo) Io.Cancelable {
     if (f.rearmedLands()) return error.Canceled;

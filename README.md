@@ -266,6 +266,23 @@ tries each of its errors after the call, at every step that can lose its answer.
 Every run's `io.random` draws from `options.random_seed`, so a temp name drawn
 from it is the same name in every run.
 
+A context that also declares `writeState(ctx, io, writer)` has its object held to
+more. `setUp` makes the object, `run` is one call on it, and only the steps `run`
+makes are faulted. `writeState` writes what a failed call must leave alone, in any
+form in which equal states are equal bytes. After each fault that failed the call,
+what it writes must equal what it wrote before the call, or the sweep fails with
+`error.StateChanged` and shows where the two part; then `run` is made again on the
+same object, with no fault, and must succeed and pass `check` as a clean run does
+(`Failure.retry` marks a failure there). `EveryFaultReport.retried` counts the
+calls that passed both.
+
+```zig
+pub fn writeState(ctx: *Ctx, io: Io, w: *Io.Writer) !void {
+    _ = io;
+    try w.print("version {d}, {any}", .{ ctx.log.version, ctx.log.items() });
+}
+```
+
 ### Properties
 
 Every random decision draws from a `Source`, as an integer below a bound, and a

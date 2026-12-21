@@ -8,6 +8,10 @@
 //! first record that differed, so a faulted run never silently tests the
 //! wrong call. Every run's `io.random` draws from the same seed, so a
 //! name drawn from it is the same in every run.
+//!
+//! A context that can write its object's state down (`writeState`) has two
+//! promises more checked of every call its fault failed: it left the state
+//! as it was, and made again on the same object it succeeds.
 const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -82,8 +86,8 @@ pub const EveryFaultOptions = struct {
     sim: ?Sim.Options = null,
 };
 
-/// Why `everyFault` failed: a run failed its check (or its `setUp`), a
-/// faulted run left the clean run's calls, the clean run took more than
+/// Why `everyFault` failed: a run failed its check (or its `setUp`, or what
+/// `writeState` promises of a failed call), a faulted run left the clean run's calls, the clean run took more than
 /// `max_steps`, or memory ran out.
 pub const EveryFaultError = error{ OutOfMemory, Nondeterministic, CheckFailed, TooManySteps };
 
@@ -106,6 +110,9 @@ pub const EveryFaultReport = struct {
     /// fault's step, that were still waiting when the fault fired, so their
     /// outcomes were not compared (an accept, a read another task waits on).
     excused: u64 = 0,
+    /// everyFault, for a context with `writeState`: calls their fault failed
+    /// that left the state as it was and succeeded when made again.
+    retried: u64 = 0,
     failure: ?Failure = null,
     /// Private: what `failure.trace` was allocated with.
     gpa: ?Allocator = null,
@@ -113,12 +120,19 @@ pub const EveryFaultReport = struct {
     pub const Failure = struct {
         /// Null when the clean run failed its check.
         injected: ?Injected,
-        /// What `check` (or `setUp`) returned, or `error.Nondeterministic`.
+        /// What `check` (or `setUp`) returned, or `error.Nondeterministic`,
+        /// or `error.StateChanged`: the call failed and `writeState` wrote
+        /// something else than before it.
         err: anyerror,
+        /// The failure is the call's made again, with no fault, after the
+        /// one `injected` failed: what `run` returned, or what `check`
+        /// returned of it.
+        retry: bool = false,
         /// For `Nondeterministic`: the first record of the failing run that
         /// the clean run did not have.
         difference: ?u64 = null,
-        /// The failing run's trace, one line per record.
+        /// The failing run's trace, one line per record; for
+        /// `StateChanged`, then where the two states part.
         trace: []const u8,
     };
 
@@ -137,6 +151,7 @@ pub const EveryFaultReport = struct {
 ///     fn check(ctx, io: Io, result: anyerror!void, injected: ?Injected) anyerror!void
 ///     fn tearDown(ctx) void
 ///     fn faultsFor(ctx, record: IoTrace.Record) []const IoFault   optional, for a seam's calls
+///     fn writeState(ctx, io: Io, w: *Io.Writer) anyerror!void     optional, the object's state
 ///
 /// `check` gets the run's `Io` and judges what the operation left behind;
 /// it fails the whole by returning an error. Its `injected` is the fault
@@ -155,6 +170,20 @@ pub const EveryFaultReport = struct {
 /// Keep what `run` saw in `ctx`, and let `check` judge that; it may make
 /// calls of its own on an `Io` no fault reaches.
 ///
+/// With `writeState`, `run` is one call on an object `setUp` made, and only
+/// the steps `run` makes are faulted, so `setUp` may make the object with
+/// `fio.allocator`. `writeState` writes what a failed call must leave as it
+/// was, in any form in which equal states are equal bytes: a list's
+/// elements, a file's contents, a version, and not a capacity or a count of
+/// attempts. It is written before `run` and again after a `run` its fault
+/// failed, and the two must be the same (`error.StateChanged`). `check`
+/// judges that run as any other. Then `run` is made again on the same
+/// object, with no fault: it must succeed, and `check` judges it as a clean
+/// run, its `injected` null. `check` must therefore leave the object as it
+/// is. A cancel the failed call put back (`Io.recancel`) is taken before
+/// the state is written, as a caller that goes on takes it. A `run` that
+/// succeeds in spite of its fault is judged by `check` alone.
+///
 /// Faulted runs are compared with the clean run by step, not by the order
 /// calls returned in: a fault that ends a waiting call early (an accept, a
 /// read another task waits on) moves its record and nothing else. Up to the
@@ -167,7 +196,8 @@ pub fn everyFault(gpa: Allocator, base: Io, ctx: anytype, options: EveryFaultOpt
     const clean_run = try Run.init(gpa, base, options, &report, .all, &.{});
     defer clean_run.deinit();
     const clean = clean_run.fio;
-    try clean_run.once(gpa, ctx, options, &report, null);
+    var swept: Swept = .{};
+    try clean_run.once(gpa, ctx, options, &report, .{ .clean = &swept });
     report.steps = clean.steps().peek();
     if (report.steps > options.max_steps) return error.TooManySteps;
 
@@ -180,12 +210,13 @@ pub fn everyFault(gpa: Allocator, base: Io, ctx: anytype, options: EveryFaultOpt
     std.mem.sortUnstable(Entry, by_step, {}, earlier);
     var faults: [max_faults]IoFault = undefined;
     for (records[@intCast(range.first)..@intCast(range.end)]) |record| {
+        if (record.step < swept.first or record.step >= swept.end) continue;
         for (candidates(ctx, options, record, &faults)) |fault| {
             const injected: Injected = .{ .step = record.step, .call = record.event.call, .fault = fault };
             const mode: IoTrace.Mode = if (options.trace == .off) .{ .last = 1 } else options.trace;
             const run = try Run.init(gpa, base, options, &report, mode, &.{.{ .at = .{ .step = record.step }, .fault = fault }});
             defer run.deinit();
-            try run.once(gpa, ctx, options, &report, .{ .injected = injected, .clean = by_step, .clean_run = clean });
+            try run.once(gpa, ctx, options, &report, .{ .faulted = .{ .injected = injected, .clean = by_step, .clean_run = clean } });
         }
     }
     return report;
@@ -227,15 +258,15 @@ const Run = struct {
     /// calls are not steps of the run. A run the
     /// simulation ends otherwise (a deadlock, a stuck task, a call it does
     /// not model) fails the whole as `CheckFailed`, named by its outcome.
-    fn once(r: Run, gpa: Allocator, ctx: anytype, options: EveryFaultOptions, report: *EveryFaultReport, faulted: ?Faulted) EveryFaultError!void {
-        const sim = r.sim orelse return onceOn(gpa, ctx, r.fio, r.fio.io(), r.fio.io(), options, report, faulted);
+    fn once(r: Run, gpa: Allocator, ctx: anytype, options: EveryFaultOptions, report: *EveryFaultReport, kind: Kind) EveryFaultError!void {
+        const sim = r.sim orelse return onceOn(gpa, ctx, r.fio, r.fio.io(), r.fio.io(), options, report, kind);
         var verdict: EveryFaultError!void = {};
         const Root = struct {
-            fn root(g: Allocator, c: @TypeOf(ctx), fio: *FaultIo, io: Io, judged: Io, o: EveryFaultOptions, into: *EveryFaultReport, f: ?Faulted, out: *(EveryFaultError!void)) void {
-                out.* = onceOn(g, c, fio, io, judged, o, into, f);
+            fn root(g: Allocator, c: @TypeOf(ctx), fio: *FaultIo, io: Io, judged: Io, o: EveryFaultOptions, into: *EveryFaultReport, k: Kind, out: *(EveryFaultError!void)) void {
+                out.* = onceOn(g, c, fio, io, judged, o, into, k);
             }
         };
-        const err: anyerror = switch (sim.run(Root.root, .{ gpa, ctx, r.fio, sim.io(), sim.unfaultedIo(), options, report, faulted, &verdict })) {
+        const err: anyerror = switch (sim.run(Root.root, .{ gpa, ctx, r.fio, sim.io(), sim.unfaultedIo(), options, report, kind, &verdict })) {
             .finished => return verdict,
             .step_limit => return error.TooManySteps,
             .failed => |err| err,
@@ -245,7 +276,7 @@ const Run = struct {
             .double_close => error.DoubleClose,
             .unmodeled => error.Unmodeled,
         };
-        return fail(gpa, options, r.fio, report.*, .{ .injected = if (faulted) |f| f.injected else null, .err = err, .trace = "" });
+        return fail(gpa, options, r.fio, report.*, .{ .injected = if (kind.fault()) |f| f.injected else null, .err = err, .trace = "" });
     }
 };
 
@@ -263,30 +294,117 @@ fn earlier(_: void, a: Entry, b: Entry) bool {
 /// report shows beside the faulted run's.
 const Faulted = struct { injected: Injected, clean: []const Entry, clean_run: *FaultIo };
 
+/// The steps a sweep faults, from `first` up to `end`: all of them, or, for
+/// a context with `writeState`, those the clean run's `run` made.
+const Swept = struct { first: u64 = 0, end: u64 = std.math.maxInt(u64) };
+
+/// Which run is made: the clean one, which says what the sweep faults, or
+/// one with a fault.
+const Kind = union(enum) {
+    clean: *Swept,
+    faulted: Faulted,
+
+    fn fault(k: Kind) ?Faulted {
+        return switch (k) {
+            .clean => null,
+            .faulted => |f| f,
+        };
+    }
+};
+
+/// Whether a context writes its object's state down.
+fn writesState(comptime Ctx: type) bool {
+    return @hasDecl(@typeInfo(Ctx).pointer.child, "writeState");
+}
+
 /// One run: set up, run, check, tear down. `check` judges the run before
 /// `tearDown` releases what it left, and `tearDown` follows every run whose
-/// `setUp` succeeded, the failing ones included.
-fn onceOn(gpa: Allocator, ctx: anytype, fio: *FaultIo, io: Io, judged: Io, options: EveryFaultOptions, report: *EveryFaultReport, faulted: ?Faulted) EveryFaultError!void {
+/// `setUp` succeeded, the failing ones included. With `writeState`, a run its
+/// fault failed is held to the state before it, then made again.
+fn onceOn(gpa: Allocator, ctx: anytype, fio: *FaultIo, io: Io, judged: Io, options: EveryFaultOptions, report: *EveryFaultReport, kind: Kind) EveryFaultError!void {
+    const stated = comptime writesState(@TypeOf(ctx));
+    const faulted = kind.fault();
     report.runs += 1;
     ctx.setUp(fio) catch |err| {
         if (options.diagnostics) |d| d.* = .{ .runs = report.runs, .failure = .{ .injected = null, .err = err, .trace = "" } };
         return error.CheckFailed;
     };
     defer ctx.tearDown();
+    // Every run writes the state before its call, the clean one too: what
+    // `writeState` calls takes steps, the same in each.
+    var before: Io.Writer.Allocating = .init(gpa);
+    defer before.deinit();
+    if (stated) {
+        try stateOf(gpa, ctx, fio, judged, options, report.*, if (faulted) |f| f.injected else null, &before);
+        switch (kind) {
+            .clean => |swept| swept.first = fio.steps().peek(),
+            .faulted => {},
+        }
+    }
     const result = ctx.run(io);
+    if (stated) switch (kind) {
+        .clean => |swept| swept.end = fio.steps().peek(),
+        .faulted => {},
+    };
     // A planned fault that could not be held for memory was not made: the
     // run proves nothing of it, and passing it would count it covered.
     if (fio.faultsNotMade() != 0) return error.OutOfMemory;
     var injected = if (faulted) |f| f.injected else null;
     if (faulted) |f| {
         if (divergence(f.clean, fio, f.injected.step, &report.excused)) |at| {
-            return failWith(gpa, options, fio, f.clean_run, report.*, .{ .injected = injected, .err = error.Nondeterministic, .difference = at, .trace = "" });
+            return failWith(gpa, options, fio, f.clean_run, "", report.*, .{ .injected = injected, .err = error.Nondeterministic, .difference = at, .trace = "" });
         }
         if (!landed(f.clean, fio, f.injected.step)) injected = null;
     }
+    // What the fault failed, and `writeState` lets be judged further.
+    const failed = if (stated) injected != null and std.meta.isError(result) else false;
+    if (stated) if (failed) {
+        fio.takeRearmed();
+        var after: Io.Writer.Allocating = .init(gpa);
+        defer after.deinit();
+        try stateOf(gpa, ctx, fio, judged, options, report.*, injected, &after);
+        if (!std.mem.eql(u8, before.written(), after.written())) {
+            return stateChanged(gpa, options, fio, report.*, injected.?, before.written(), after.written());
+        }
+    };
     ctx.check(judged, result, injected) catch |err| {
         return fail(gpa, options, fio, report.*, .{ .injected = injected, .err = err, .trace = "" });
     };
+    if (!failed) return;
+    ctx.run(io) catch |err| {
+        return fail(gpa, options, fio, report.*, .{ .injected = injected, .err = err, .retry = true, .trace = "" });
+    };
+    ctx.check(judged, {}, null) catch |err| {
+        return fail(gpa, options, fio, report.*, .{ .injected = injected, .err = err, .retry = true, .trace = "" });
+    };
+    report.retried += 1;
+}
+
+/// The object's state now, as the context writes it, into `into`.
+fn stateOf(gpa: Allocator, ctx: anytype, fio: *FaultIo, judged: Io, options: EveryFaultOptions, report: EveryFaultReport, injected: ?Injected, into: *Io.Writer.Allocating) EveryFaultError!void {
+    ctx.writeState(judged, &into.writer) catch |err| {
+        // The writer fails for memory alone.
+        if (err == error.WriteFailed) return error.OutOfMemory;
+        return fail(gpa, options, fio, report, .{ .injected = injected, .err = err, .trace = "" });
+    };
+}
+
+/// How many bytes of a state a report shows before the first that differs,
+/// and from it on.
+const state_shown = .{ .before = 32, .after = 64 };
+
+fn stateChanged(gpa: Allocator, options: EveryFaultOptions, fio: *FaultIo, report: EveryFaultReport, injected: Injected, before: []const u8, after: []const u8) EveryFaultError {
+    const at = std.mem.findDiff(u8, before, after).?; // the states are not equal
+    const from = at -| state_shown.before;
+    var note: Io.Writer.Allocating = .init(gpa);
+    defer note.deinit();
+    note.writer.print("the state before the call and after it part at byte {d}; from byte {d}:\n  before \"{f}\"\n  after  \"{f}\"\n", .{
+        at,
+        from,
+        std.zig.fmtString(before[from..@min(at + state_shown.after, before.len)]),
+        std.zig.fmtString(after[from..@min(at + state_shown.after, after.len)]),
+    }) catch return error.OutOfMemory;
+    return failWith(gpa, options, fio, null, note.written(), report, .{ .injected = injected, .err = error.StateChanged, .trace = "" });
 }
 
 /// Whether the faulted run's fault did something at its step: a cancel
@@ -412,19 +530,20 @@ fn atStepIndex(by_step: []const Entry, step: u64) u64 {
 }
 
 fn fail(gpa: Allocator, options: EveryFaultOptions, fio: *FaultIo, report: EveryFaultReport, failure: EveryFaultReport.Failure) EveryFaultError {
-    return failWith(gpa, options, fio, null, report, failure);
+    return failWith(gpa, options, fio, null, "", report, failure);
 }
 
-/// `fail`, and for a `Nondeterministic` run the clean run's records from a
-/// little before the first difference to a little past the fault's step,
-/// after the faulted run's: the two sides of the difference, where the
-/// faulted run's alone named one.
-fn failWith(gpa: Allocator, options: EveryFaultOptions, fio: *FaultIo, clean: ?*FaultIo, report: EveryFaultReport, failure: EveryFaultReport.Failure) EveryFaultError {
+/// `fail`, with `note` after the trace. For a `Nondeterministic` run the
+/// clean run's records from a little before the first difference to a
+/// little past the fault's step come last: the two sides of the difference,
+/// where the faulted run's alone named one.
+fn failWith(gpa: Allocator, options: EveryFaultOptions, fio: *FaultIo, clean: ?*FaultIo, note: []const u8, report: EveryFaultReport, failure: EveryFaultReport.Failure) EveryFaultError {
     const err: EveryFaultError = if (failure.err == error.Nondeterministic) error.Nondeterministic else error.CheckFailed;
     const diagnostics = options.diagnostics orelse return err;
     var text: Io.Writer.Allocating = .init(gpa);
     errdefer text.deinit();
     fio.trace().format(&text.writer) catch return error.OutOfMemory;
+    text.writer.writeAll(note) catch return error.OutOfMemory;
     if (clean) |run| if (failure.difference) |at| if (failure.injected) |injected| {
         const theirs = fio.trace().entriesKept() orelse &.{};
         var from: u64 = injected.step;

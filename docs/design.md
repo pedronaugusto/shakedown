@@ -390,6 +390,31 @@ follows single pointers, each an allocation, and an optional pointer is null pas
 the depth at which lists are empty, so a type that recurs through one ends as a
 type that recurs through a slice does.
 
+## The state after a failed call
+
+`everyFault`'s `check` can ask anything of a faulted run, so it could always ask
+whether a failed call left its object alone and can be made again. Written by hand
+in each context, the question was left out or asked of one field. A context's
+`writeState` makes the sweep ask it, at every fault. The state is bytes a writer
+is given: one function, where a snapshot and an equality would be two and an
+allocation of the caller's to release, and a report can show where two states part.
+What the context leaves out is what the call may change on its way to an error: a
+capacity, a cache, a count of attempts.
+
+The call made again is judged by `check` as a clean run, not by the state the
+clean run left: a second attempt may draw another name or number, and whether that
+matters is the context's to say. It catches the call that notes its work as done
+before the step that failed, whose second attempt succeeds and does nothing. A run
+that succeeds in spite of its fault has changed the state rightly, so only `check`
+judges it, and a cancel that did not land leaves a clean run.
+
+The object is made in `setUp`, often through `fio.allocator`, since it keeps the
+allocator its calls use. So with `writeState` only the steps between the start and
+the end of the clean run's `run` are faulted: not `setUp`'s, nor those `writeState`
+and `check` make through an `Io` that counts them. `writeState` is called before
+`run` in every run, the clean one too, so what it calls takes the same steps in
+each. A context without `writeState` is swept over every step of the clean run.
+
 ## Points to reach
 
 A property can pass without testing what it was written for: the retry

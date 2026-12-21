@@ -742,3 +742,213 @@ test "on a simulation, a sweep repeats under the same seed, run for run" {
     try expect.equal(first.logs.items.len, second.logs.items.len);
     for (first.logs.items, second.logs.items) |x, y| try testing.expectEqualStrings(x, y);
 }
+
+// The state a failed call leaves, and the call made again.
+
+/// Two lists that hold an entry each per `run`, made by `setUp` with one.
+const Pair = struct {
+    how: How,
+    gpa: std.mem.Allocator = undefined,
+    names: std.ArrayList(u8) = .empty,
+    sizes: std.ArrayList(u32) = .empty,
+    /// What a failed call may leave behind and `writeState` does not write.
+    begun: bool = false,
+
+    const How = enum {
+        /// Makes room in both lists, then adds: a call adds twice or fails.
+        whole,
+        /// Adds to one list, then to the other, which may have no room.
+        halfway,
+        /// As whole, but notes first that it began, and refuses a second
+        /// call until one ends.
+        latched,
+        /// As whole, but notes first that it is done, and a call made again
+        /// does nothing.
+        forgetful,
+    };
+
+    pub fn setUp(p: *Pair, fio: *FaultIo) !void {
+        p.* = .{ .how = p.how, .gpa = try fio.allocator(testing.allocator) };
+        errdefer p.tearDown();
+        // Room for the first entry alone, so the next must be made.
+        try p.names.ensureTotalCapacityPrecise(p.gpa, 1);
+        try p.sizes.ensureTotalCapacityPrecise(p.gpa, 1);
+        p.names.appendAssumeCapacity('a');
+        p.sizes.appendAssumeCapacity(1);
+    }
+
+    pub fn run(p: *Pair, io: Io) !void {
+        _ = io;
+        switch (p.how) {
+            .whole => try p.add(),
+            .halfway => {
+                try p.names.append(p.gpa, 'b');
+                try p.sizes.append(p.gpa, 2);
+            },
+            .latched => {
+                if (p.begun) return error.Busy;
+                p.begun = true;
+                try p.add();
+                p.begun = false;
+            },
+            .forgetful => {
+                if (p.begun) return;
+                p.begun = true;
+                try p.add();
+            },
+        }
+    }
+
+    fn add(p: *Pair) !void {
+        try p.names.ensureUnusedCapacity(p.gpa, 1);
+        try p.sizes.ensureUnusedCapacity(p.gpa, 1);
+        p.names.appendAssumeCapacity('b');
+        p.sizes.appendAssumeCapacity(2);
+    }
+
+    pub fn writeState(p: *Pair, io: Io, w: *Io.Writer) !void {
+        _ = io;
+        try w.print("names {s} sizes {any}", .{ p.names.items, p.sizes.items });
+    }
+
+    pub fn check(p: *Pair, io: Io, result: anyerror!void, injected: ?shakedown.Injected) !void {
+        _ = io;
+        result catch |err| {
+            if (injected == null) return err;
+            return;
+        };
+        if (p.names.items.len != 2 or p.sizes.items.len != 2) return error.NotAdded;
+    }
+
+    pub fn tearDown(p: *Pair) void {
+        p.names.deinit(p.gpa);
+        p.sizes.deinit(p.gpa);
+    }
+};
+
+test "a call that fails whole leaves the state as it was and succeeds made again, at every fault" {
+    var pair: Pair = .{ .how = .whole };
+    const report = try shakedown.everyFault(testing.allocator, testing.io, &pair, .{});
+    // One allocation for each list: `setUp`'s own are not faulted.
+    try expect.equal(@as(u64, 3), report.runs);
+    try expect.equal(@as(u64, 2), report.retried);
+}
+
+/// The failure of a sweep of `how` that must fail its check, into `report`.
+fn pairFails(how: Pair.How, report: *shakedown.EveryFaultReport) !shakedown.EveryFaultReport.Failure {
+    var pair: Pair = .{ .how = how };
+    try expect.failure(error.CheckFailed, shakedown.everyFault(testing.allocator, testing.io, &pair, .{ .diagnostics = report }));
+    return report.failure.?;
+}
+
+test "a call that fails halfway is caught by the state it leaves" {
+    var report: shakedown.EveryFaultReport = .{};
+    defer report.deinit();
+    const failure = try pairFails(.halfway, &report);
+    try expect.equal(@as(anyerror, error.StateChanged), failure.err);
+    try testing.expect(!failure.retry);
+    try expect.equal(shakedown.IoCall.alloc, failure.injected.?.call);
+    // The first list's room was refused in the run before, with nothing added yet.
+    try expect.equal(@as(u64, 1), report.retried);
+    try testing.expect(std.mem.find(u8, failure.trace, "before \"names a sizes") != null);
+    try testing.expect(std.mem.find(u8, failure.trace, "after  \"names ab sizes") != null);
+}
+
+test "a call that cannot be made again after a failure is caught, and so is one that then does nothing" {
+    var latched: shakedown.EveryFaultReport = .{};
+    defer latched.deinit();
+    const busy = try pairFails(.latched, &latched);
+    try expect.equal(@as(anyerror, error.Busy), busy.err);
+    try testing.expect(busy.retry);
+
+    var forgetful: shakedown.EveryFaultReport = .{};
+    defer forgetful.deinit();
+    const skipped = try pairFails(.forgetful, &forgetful);
+    // The second call succeeded, and `check` judged what it left.
+    try expect.equal(@as(anyerror, error.NotAdded), skipped.err);
+    try testing.expect(skipped.retry);
+}
+
+/// Replaces a file on a simulated disk. Its state is what the file holds.
+const Replace = struct {
+    in_place: bool,
+
+    pub fn setUp(_: *Replace, fio: *FaultIo) !void {
+        try shakedown.Sim.fsOf(fio.io()).?.write("save", "old");
+    }
+
+    pub fn run(r: *Replace, io: Io) !void {
+        const dir = Io.Dir.cwd();
+        const name = if (r.in_place) "save" else "save.tmp";
+        {
+            const file = try dir.createFile(io, name, .{});
+            defer file.close(io);
+            try file.writePositionalAll(io, "new", 0);
+            try file.sync(io);
+        }
+        if (!r.in_place) try dir.rename(name, dir, "save", io);
+    }
+
+    pub fn writeState(_: *Replace, io: Io, w: *Io.Writer) !void {
+        const held = try shakedown.Sim.fsOf(io).?.read(testing.allocator, "save");
+        defer testing.allocator.free(held);
+        try w.writeAll(held);
+    }
+
+    pub fn check(_: *Replace, io: Io, result: anyerror!void, injected: ?shakedown.Injected) !void {
+        result catch |err| {
+            if (injected == null) return err;
+            return;
+        };
+        const held = try shakedown.Sim.fsOf(io).?.read(testing.allocator, "save");
+        defer testing.allocator.free(held);
+        try testing.expectEqualStrings("new", held);
+    }
+
+    pub fn tearDown(_: *Replace) void {}
+};
+
+test "on a simulation, a file's contents are a state: replaced by a rename it stands every fault, written in place it does not" {
+    const sim: shakedown.Sim.Options = .{ .schedule = .fifo, .watchdog = null };
+    var whole: Replace = .{ .in_place = false };
+    const report = try shakedown.everyFault(testing.allocator, testing.io, &whole, .{ .sim = sim });
+    try testing.expect(report.retried > 4);
+
+    var in_place: Replace = .{ .in_place = true };
+    var failed: shakedown.EveryFaultReport = .{};
+    defer failed.deinit();
+    try expect.failure(error.CheckFailed, shakedown.everyFault(testing.allocator, testing.io, &in_place, .{ .sim = sim, .diagnostics = &failed }));
+    try expect.equal(@as(anyerror, error.StateChanged), failed.failure.?.err);
+}
+
+/// Sleeps, and puts a cancel back for its caller before it fails.
+const PutsBack = struct {
+    canceled: u32 = 0,
+
+    pub fn setUp(_: *PutsBack, _: *FaultIo) !void {}
+
+    pub fn run(p: *PutsBack, io: Io) !void {
+        io.sleep(.zero, .awake) catch |err| switch (err) {
+            error.Canceled => {
+                p.canceled += 1;
+                io.recancel();
+                return error.Interrupted;
+            },
+        };
+    }
+
+    pub fn writeState(_: *PutsBack, _: Io, _: *Io.Writer) !void {}
+
+    pub fn check(_: *PutsBack, _: Io, result: anyerror!void, injected: ?shakedown.Injected) !void {
+        if (injected == null) try result else try expect.failure(error.Interrupted, result);
+    }
+
+    pub fn tearDown(_: *PutsBack) void {}
+};
+
+test "a cancel the failed call puts back does not cancel the call made again" {
+    var puts_back: PutsBack = .{};
+    const report = try shakedown.everyFault(testing.allocator, testing.io, &puts_back, .{});
+    try expect.equal(@as(u64, 1), report.retried);
+    try expect.equal(@as(u32, 1), puts_back.canceled);
+}
