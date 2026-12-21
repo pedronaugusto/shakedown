@@ -95,9 +95,10 @@ test "property: a deep copy of a value of every kind is well formed and equal to
 }
 
 /// The property fails for a clone that makes `mistake`, on a value of `T`.
+/// Not shrunk: each replay of a failure prints what differed.
 fn caught(comptime mistake: Mistake, comptime T: type) !void {
     var report: shakedown.CheckReport = undefined;
-    try expect.failure(error.PropertyFailed, shakedown.check(testing.allocator, {}, copies(mistake, T), .{ .seed = 1, .diagnostics = &report, .fuzz = false }));
+    try expect.failure(error.PropertyFailed, shakedown.check(testing.allocator, {}, copies(mistake, T), .{ .seed = 1, .max_shrink_runs = 0, .diagnostics = &report, .fuzz = false }));
     report.deinit();
 }
 
