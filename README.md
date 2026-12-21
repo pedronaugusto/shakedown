@@ -331,7 +331,7 @@ long tape the fuzzer found comes back minimal.
 `sample` has types for testing code that takes any type apart: a serializer, a
 layout, a clone, a hash. Their fields are the kinds such code has a case for,
 each in the shape a wrong case gets wrong: integers of odd widths (`u1` to
-`u40`, and past 64 bits), an enum and a tagged union whose values are not their
+`i63`, and past 64 bits), an enum and a tagged union whose values are not their
 fields' positions, an enum with values below 0, arrays and slices with a
 sentinel that is 0 and one that is not, slices of bytes, structs and slices that
 may each be empty, optionals of what has an empty value of its own, single
