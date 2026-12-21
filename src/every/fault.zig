@@ -87,8 +87,9 @@ pub const EveryFaultOptions = struct {
 };
 
 /// Why `everyFault` failed: a run failed its check (or its `setUp`, or what
-/// `writeState` promises of a failed call), a faulted run left the clean run's calls, the clean run took more than
-/// `max_steps`, or memory ran out.
+/// is asked of a failed call with `writeState`), a faulted run left the
+/// clean run's calls, the clean run took more than `max_steps`, or memory
+/// ran out.
 pub const EveryFaultError = error{ OutOfMemory, Nondeterministic, CheckFailed, TooManySteps };
 
 /// The fault a run injected, and where.
@@ -182,7 +183,10 @@ pub const EveryFaultReport = struct {
 /// run, its `injected` null. `check` must therefore leave the object as it
 /// is. A cancel the failed call put back (`Io.recancel`) is taken before
 /// the state is written, as a caller that goes on takes it. A `run` that
-/// succeeds in spite of its fault is judged by `check` alone.
+/// succeeds in spite of its fault is judged by `check` alone. A call failed
+/// by a lost answer (`EveryFaultOptions.lost_answers`) is held to the same,
+/// though the step was made: sweep those with a context that has no
+/// `writeState` when the call may not undo it.
 ///
 /// Faulted runs are compared with the clean run by step, not by the order
 /// calls returned in: a fault that ends a waiting call early (an accept, a

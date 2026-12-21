@@ -275,7 +275,9 @@ what it writes must equal what it wrote before the call, or the sweep fails with
 `error.StateChanged` and shows where the two part; then `run` is made again on the
 same object, with no fault, and must succeed and pass `check` as a clean run does
 (`Failure.retry` marks a failure there). `EveryFaultReport.retried` counts the
-calls that passed both.
+calls that passed both. A call failed by a lost answer is held to the same,
+though its step was made, so an operation that cannot undo one is swept for
+those by a context without `writeState`.
 
 ```zig
 pub fn writeState(ctx: *Ctx, io: Io, w: *Io.Writer) !void {
@@ -431,7 +433,10 @@ const Openers = struct {
         @memset(o.text, '['); // never closed
     }
     pub fn run(o: *Openers, gpa: Allocator) !void {
-        var tree = try parse(gpa, o.text);
+        var tree = parse(gpa, o.text) catch |err| switch (err) {
+            error.Unclosed => return, // refused, after the work measured
+            else => return err,
+        };
         tree.deinit(gpa);
     }
     pub fn tearDown(o: *Openers, gpa: Allocator) void {
