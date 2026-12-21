@@ -307,9 +307,11 @@ fn codePoint(s: *Source) u21 {
 }
 
 /// Any value of `T` by reflection: integers, floats, booleans, enums,
-/// optionals (null simplest), arrays, vectors, structs, tagged unions and
-/// slices, allocated from `gpa`. Collections grow shorter as values nest
-/// deeper, so a recursive type ends.
+/// optionals (null simplest), arrays, vectors, structs, tagged unions, and
+/// slices and single pointers, allocated from `gpa` with the alignment and
+/// the sentinel their types name. Collections grow shorter as values nest
+/// deeper, and an optional pointer is null once they nest deepest, so a
+/// type that recurs through either ends.
 pub fn any(s: *Source, comptime T: type, gpa: Allocator) error{OutOfMemory}!T {
     switch (@typeInfo(T)) {
         .void => return {},
@@ -318,6 +320,7 @@ pub fn any(s: *Source, comptime T: type, gpa: Allocator) error{OutOfMemory}!T {
         .float => return float(s, T),
         .@"enum" => return enumValue(s, T),
         .optional => |o| {
+            if (comptime singlePointer(o.child)) if (s.depth >= deepest) return null;
             const mark = s.begin();
             defer s.end(mark);
             if (s.below(1) == 0) return null;
@@ -328,6 +331,8 @@ pub fn any(s: *Source, comptime T: type, gpa: Allocator) error{OutOfMemory}!T {
             const mark = s.begin();
             defer s.end(mark);
             for (&out) |*item| item.* = try any(s, a.child, gpa);
+            // `undefined` writes no sentinel, and the loop stops before it.
+            if (comptime a.sentinel()) |sentinel| out[a.len] = sentinel;
             return out;
         },
         .vector => |v| {
@@ -352,12 +357,35 @@ pub fn any(s: *Source, comptime T: type, gpa: Allocator) error{OutOfMemory}!T {
                 inline else => |tag| return @unionInit(T, @tagName(tag), try any(s, @FieldType(T, @tagName(tag)), gpa)),
             }
         },
-        .pointer => |p| {
-            if (p.size != .slice) @compileError("any draws slices, not single pointers: " ++ @typeName(T));
-            return anySlice(s, T, p, gpa);
+        .pointer => |p| switch (p.size) {
+            .slice => return anySlice(s, T, p, gpa),
+            .one => {
+                const out = try gpa.alignedCreate(p.child, comptime alignmentOf(p));
+                errdefer gpa.destroy(out);
+                out.* = try any(s, p.child, gpa);
+                return out;
+            },
+            .many, .c => @compileError("any draws slices and single pointers, not a pointer to a number of items its type does not give: " ++ @typeName(T)),
         },
         else => @compileError("any cannot draw " ++ @typeName(T)),
     }
+}
+
+/// How many spans deep a value may lie before its lists are empty and its
+/// optional pointers null.
+const deepest = 24;
+
+fn singlePointer(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        .pointer => |p| p.size == .one,
+        else => false,
+    };
+}
+
+/// The alignment a pointer type names, or null when it names none and its
+/// element's own holds.
+fn alignmentOf(comptime p: std.lang.Type.Pointer) ?std.mem.Alignment {
+    return if (p.attrs.@"align") |bytes| .fromByteUnits(bytes) else null;
 }
 
 fn anySlice(s: *Source, comptime T: type, comptime p: std.lang.Type.Pointer, gpa: Allocator) error{OutOfMemory}!T {
@@ -367,20 +395,18 @@ fn anySlice(s: *Source, comptime T: type, comptime p: std.lang.Type.Pointer, gpa
     const mark = s.begin();
     defer s.end(mark);
     // Deeper values get shorter lists: 8 on average at the top, none
-    // past 24 open spans.
-    const average: u32 = if (s.depth >= 24) 0 else @as(u32, 8) >> @intCast(s.depth / 6);
+    // past `deepest` open spans.
+    const average: u32 = if (s.depth >= deepest) 0 else @as(u32, 8) >> @intCast(s.depth / 6);
     while (true) {
         const item = s.begin();
         defer s.end(item);
         if (!s.more(average)) break;
         try list.append(gpa, if (Elem == u8) @intCast(s.below(255)) else try any(s, Elem, gpa));
     }
-    if (comptime p.sentinel()) |sentinel| {
-        const out = try gpa.allocSentinel(Elem, list.items.len, sentinel);
-        @memcpy(out, list.items);
-        return out;
-    }
-    return list.toOwnedSlice(gpa);
+    if (comptime p.sentinel() == null and p.attrs.@"align" == null) return list.toOwnedSlice(gpa);
+    const out = try gpa.allocWithOptions(Elem, list.items.len, comptime alignmentOf(p), comptime p.sentinel());
+    @memcpy(out, list.items);
+    return out;
 }
 
 /// A `draw` that `keep` accepts, trying `tries` times; each rejected try
@@ -462,6 +488,60 @@ test "any draws slices of every element type, lists shorter the deeper they lie"
         longest = @max(longest, v.names.len, v.rows.len, v.nested.len);
     }
     try std.testing.expect(longest > 0);
+}
+
+test "any draws arrays and slices with their sentinels written, slices as aligned as their types say, and what single pointers point to" {
+    const Node = struct { value: u16, next: ?*const @This() };
+    const Value = struct {
+        name: [7:0]u8,
+        marks: [2:0xffff]u16,
+        text: [:0]const u8,
+        words: [:9]const u32,
+        block: []align(16) const u8,
+        padded: [:0]align(32) const u8,
+        one: *const u24,
+        two: *const *const Color,
+        wide: *align(64) const u8,
+        chain: ?*const Node,
+    };
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var zero: Source = try .init(std.testing.allocator, .{ .replay = &.{} });
+    defer zero.deinit();
+    const simplest = try any(&zero, Value, arena.allocator());
+    try expect.wellFormed(simplest);
+    try expect.equal(@as(u24, 0), simplest.one.*);
+    try expect.equal(Color.red, simplest.two.*.*);
+    try std.testing.expect(simplest.chain == null);
+    var longest: usize = 0;
+    var linked: usize = 0;
+    for (0..64) |seed| {
+        var s: Source = try .init(std.testing.allocator, .{ .prng = seed });
+        defer s.deinit();
+        const v = try any(&s, Value, arena.allocator());
+        try expect.wellFormed(v);
+        longest = @max(longest, v.block.len);
+        var length: usize = 0;
+        var at = v.chain;
+        while (at) |node| : (at = node.next) length += 1;
+        linked = @max(linked, length);
+    }
+    try std.testing.expect(longest > 0);
+    try std.testing.expect(linked > 1);
+}
+
+test "an optional pointer ends a recursive type however the choices fall" {
+    const Node = struct { next: ?*const @This() };
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    // Every choice says to go on, far past where the values must end.
+    const onward: [256]u64 = @splat(1);
+    var s: Source = try .initRecording(std.testing.allocator, .{ .replay = &onward }, .{ .max_choices = onward.len });
+    defer s.deinit();
+    var at: ?*const Node = (try any(&s, Node, arena.allocator())).next;
+    var length: usize = 0;
+    while (at) |node| : (at = node.next) length += 1;
+    try std.testing.expect(length > 1 and length < deepest);
 }
 
 test "a range's values alternate around its target, then run along the longer side" {

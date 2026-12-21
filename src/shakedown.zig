@@ -56,9 +56,12 @@ pub const EveryFaultReport = every.fault.EveryFaultReport;
 pub const Injected = every.fault.Injected;
 /// Values drawn from a `Source`, a smaller tape a simpler value.
 pub const gen = @import("gen.zig");
+/// Sample types with a field of every kind a serializer, a layout or a clone
+/// has a case for, for `gen.any` to draw values of.
+pub const sample = @import("sample.zig");
 /// Assertions over values for tests, as std.testing's, printed without a
 /// printer for each type (`expect.equal`, `expect.equalDeep`, `expect.failure`,
-/// `expect.equalSlices`).
+/// `expect.equalSlices`), and `expect.wellFormed`, for what they cannot see.
 pub const expect = @import("expect.zig");
 /// A recorded run's choices and spans.
 pub const Tape = Source.Tape;

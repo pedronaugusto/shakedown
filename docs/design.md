@@ -364,6 +364,32 @@ search. The jump exists because shakedown draws a yes-or-no decision as a
 threshold inside a wide range (`more`, `chance`): crossing it by steps costs
 some forty replays, and one jump does it.
 
+## Sample types
+
+`gen.any` draws a value of whatever type it is given, so what a test of generic
+code covers is decided by the types it gives. `sample` holds the kinds whose
+wrong handling goes unseen on ordinary types. Three of `Shuffled`'s values are
+each another field's position and the fourth is past them all: code that takes a
+tag's value for a position reads the wrong payload for the first three, whose
+payloads differ in size and kind, and leaves its table at the fourth. `Eights`
+and `Sixteens` end with a slice of aligned elements, since a layout that reserves
+the room for the elements' alignment with the first element is wrong only where
+there is no element and nothing after it. For the same reason `types` gives each
+type on its own as well as in `All`: some faults show only at the end of a value.
+`Eight` and `Sixteen` name their alignment, which `u64` and `u128` do not have on
+every target, and carry padding. There are no floats, since a drawn NaN is not
+equal to itself and each test would have to say what its round trip means.
+
+Two of these kinds cannot be judged by comparing elements: a sentinel never
+written, and a pointer aligned to less than its type says. `expect.equalDeep`
+compares as std does and passes both, so `expect.wellFormed` looks at the memory:
+an array's sentinel is read through a slice, since indexing the array itself past
+its end gives the sentinel its type names. `gen.any` writes sentinels and
+allocates with the pointer's own alignment, so what it draws is well formed. It
+follows single pointers, each an allocation, and an optional pointer is null past
+the depth at which lists are empty, so a type that recurs through one ends as a
+type that recurs through a slice does.
+
 ## Points to reach
 
 A property can pass without testing what it was written for: the retry

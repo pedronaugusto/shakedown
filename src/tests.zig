@@ -66,6 +66,7 @@ test {
     _ = @import("fault_test.zig");
     _ = @import("every_fault_test.zig");
     _ = @import("check_test.zig");
+    _ = @import("sample_test.zig");
     _ = @import("target_test.zig");
     _ = @import("fuzz.zig");
     _ = @import("crash.zig");

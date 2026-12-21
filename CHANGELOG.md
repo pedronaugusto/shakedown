@@ -6,6 +6,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- `sample`: types with a field of every kind a serializer, a layout, a clone or a hash has a case for, for `gen.any` to draw values of: integers of odd widths up to 64 bits (`sample.Integers`) and past them (`sample.WideIntegers`), enums whose values are not their positions or are below 0 (`sample.Enums`), a tagged union over such an enum (`sample.Choice`), arrays and slices with a sentinel (`sample.Terminated`), slices that may be empty (`sample.Slices`), optionals (`sample.Optionals`), nested and recursive pointers (`sample.Pointers`), a slice aligned past its elements (`sample.Overaligned`), and slices of elements aligned to 16 and to 8 that end their value (`sample.Sixteens`, `sample.Eights`). `sample.types` lists them and `sample.All` has a field of each.
+- `expect.wellFormed(value)`: every array and slice in `value` is followed by the sentinel its type names, and every slice and single pointer is aligned as its type says. `expect.equalDeep` compares elements, as std's does, and sees neither.
+- `gen.any` draws single pointers, each pointing to a drawn value allocated from `gpa`, and slices whose type names an alignment, allocated with it. Both were compile errors. An optional pointer is null where values nest too deep for lists, so a type that recurs through one ends.
+
+### Fixed
+
+- `gen.any` writes the sentinel of an array whose type names one. It was left `undefined`.
+
 ## [0.8.1] - 2026-12-20
 
 ### Changed

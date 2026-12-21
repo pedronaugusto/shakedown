@@ -7,7 +7,7 @@
 //! number, a name, bytes, an address, or its type's name) and one printer
 //! prints that; a struct is printed field by field, each field a `Shown`.
 //! `std.testing.expect` and `expectEqualStrings` print nothing generic and
-//! stay std's.
+//! stay std's. `wellFormed` is shakedown's own: what `equalDeep` cannot see.
 const std = @import("std");
 const Writer = std.Io.Writer;
 
@@ -155,6 +155,79 @@ fn equalDeepAs(comptime T: type, expected: T, actual: T) error{TestExpectedEqual
         },
         else => try equalAs(T, expected, actual),
     }
+}
+
+/// `value` is one its type allows, as far as `equalDeep` cannot see: every
+/// array and slice whose type names a sentinel is followed by it in memory,
+/// and every slice and single pointer is aligned as its type says. It goes
+/// into elements, fields, payloads and what single pointers point to; a
+/// packed value and a pointer to a number of items its type does not give
+/// are not gone into. For what a decoder, a layout or a clone made.
+pub fn wellFormed(value: anytype) error{TestUnexpectedResult}!void {
+    return wellFormedAt(@TypeOf(value), &value);
+}
+
+fn wellFormedAt(comptime T: type, value: *align(1) const T) error{TestUnexpectedResult}!void {
+    switch (@typeInfo(T)) {
+        .array => |array| {
+            if (comptime array.sentinel()) |sentinel| {
+                // Read through a slice: the array indexed past its end is
+                // the sentinel its type names, not what is in memory.
+                const items: [:sentinel]align(1) const array.child = value;
+                if (!std.meta.eql(items[items.len], sentinel)) return failForm(@typeName(T) ++ " is not followed by its sentinel");
+            }
+            if (comptime !scalar(array.child)) for (value) |*item| try wellFormedAt(array.child, item);
+        },
+        .@"struct" => |info| if (info.layout != .@"packed") inline for (info.field_names, info.field_types) |name, Field| {
+            try wellFormedAt(Field, &@field(value, name));
+        },
+        .@"union" => |info| if (info.layout != .@"packed") {
+            if (info.tag_type == null) @compileError("an untagged union is not gone into: " ++ @typeName(T));
+            switch (value.*) {
+                inline else => |*payload| try wellFormedAt(@TypeOf(payload.*), payload),
+            }
+        },
+        .optional => |optional| if (value.*) |*payload| try wellFormedAt(optional.child, payload),
+        .pointer => |pointer| switch (pointer.size) {
+            .one => switch (@typeInfo(pointer.child)) {
+                .@"fn", .@"opaque" => {},
+                else => {
+                    const at = value.*;
+                    if (!aligned(pointer, @intFromPtr(at))) return failForm(@typeName(T) ++ " is not aligned as its type says");
+                    try wellFormedAt(pointer.child, at);
+                },
+            },
+            .slice => {
+                const items = value.*;
+                if (items.len > 0 and !aligned(pointer, @intFromPtr(items.ptr))) return failForm(@typeName(T) ++ " is not aligned as its type says");
+                if (comptime pointer.sentinel()) |sentinel| {
+                    if (!std.meta.eql(items[items.len], sentinel)) return failForm(@typeName(T) ++ " is not followed by its sentinel");
+                }
+                if (comptime !scalar(pointer.child)) for (items) |*item| try wellFormedAt(pointer.child, item);
+            },
+            .many, .c => {},
+        },
+        else => {},
+    }
+}
+
+/// Whether a `T` holds nothing `wellFormed` looks at.
+fn scalar(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        .void, .bool, .int, .float, .@"enum" => true,
+        else => false,
+    };
+}
+
+fn aligned(comptime pointer: std.lang.Type.Pointer, at: usize) bool {
+    return at % (pointer.attrs.@"align" orelse @alignOf(pointer.child)) == 0;
+}
+
+fn failForm(text: []const u8) error{TestUnexpectedResult} {
+    const w = lock() orelse return error.TestUnexpectedResult;
+    defer unlock();
+    written(w.print("{s}\n", .{text}));
+    return error.TestUnexpectedResult;
 }
 
 /// `expected` and `actual` hold the same elements, compared by std.meta.eql.
@@ -459,4 +532,33 @@ test "a value deeply equal to itself passes, as std compares it" {
     try equalDeep(Node{ .name = "a", .sizes = &.{ 1, 2 }, .next = &one }, Node{ .name = "a", .sizes = &.{ 1, 2 }, .next = &other });
     try std.testing.expectError(error.TestExpectedEqual, equalDeep(Node{ .name = "a", .sizes = &.{ 1, 2 }, .next = null }, Node{ .name = "a", .sizes = &.{ 1, 3 }, .next = null }));
     try std.testing.expectError(error.TestExpectedEqual, equalDeep(@as([]const u8, "ab"), @as([]const u8, "abc")));
+}
+
+test "a sentinel missing from memory and a pointer aligned to less than its type says are not well formed, wherever they lie" {
+    const Name = struct { id: u8, name: [3:0]u8 };
+    var bytes: [4]u8 = .{ 'a', 'b', 'c', 0 };
+    const name: *const [3:0]u8 = bytes[0..3 :0];
+    try wellFormed(name.*);
+    try wellFormed(Name{ .id = 1, .name = name.* });
+    bytes[3] = 0xaa;
+    // Its elements are what they were: `equalDeep` sees nothing.
+    try equalDeep([3:0]u8{ 'a', 'b', 'c' }, name.*);
+    try std.testing.expectError(error.TestUnexpectedResult, wellFormed(name.*));
+    try std.testing.expectError(error.TestUnexpectedResult, wellFormed(Name{ .id = 1, .name = name.* }));
+    try std.testing.expectError(error.TestUnexpectedResult, wellFormed(@as([]const Name, &.{.{ .id = 1, .name = name.* }})));
+
+    const Text = union(enum) { none, some: ?[:0]const u8 };
+    var text = "ab\x00".*;
+    const whole: [:0]const u8 = text[0..2 :0];
+    try wellFormed(Text{ .some = whole });
+    text[2] = 'c';
+    try std.testing.expectError(error.TestUnexpectedResult, wellFormed(Text{ .some = whole }));
+
+    const Block = struct { words: []align(8) const u8 };
+    var block: Block = .{ .words = &.{} };
+    try wellFormed(block);
+    // An odd address and a length of 1, written past the check a cast of a
+    // pointer would make, and never read through.
+    @as(*[2]usize, @ptrCast(&block.words)).* = .{ 0x1001, 1 };
+    try std.testing.expectError(error.TestUnexpectedResult, wellFormed(block));
 }

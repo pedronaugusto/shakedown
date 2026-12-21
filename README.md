@@ -274,7 +274,8 @@ simplest: 0, `false`, the first enum field, the end of a list, no fault, the
 first task. The generators in `gen` are laid out so that smaller choices make
 simpler values: integers shrink toward 0 with the positive side first, ranges
 toward the end nearest 0, lists toward empty, and `any(T)` draws any value of a
-type by reflection. A number is one choice. When drawing, about one number in
+type by reflection: single pointers and what they point to, sentinels written,
+slices as aligned as their types say. A number is one choice. When drawing, about one number in
 five is an edge (0, ±1, the type's extremes, powers of two and their
 neighbours; ±0, infinities, NaN and the subnormals for floats), and the rest
 spread over magnitudes, small as often as large. Only the drawing leans: the
@@ -306,6 +307,31 @@ await, would free into the next input's). `corpus.fromTape` turns any tape into
 a fuzzer's input.
 `SHAKEDOWN_TAPE` shrinks the tape it replays when the property fails, so a
 long tape the fuzzer found comes back minimal.
+
+### Sample types
+
+`sample` has types for testing code that takes any type apart: a serializer, a
+layout, a clone, a hash. Their fields are the kinds such code has a case for,
+each in the shape a wrong case gets wrong: integers of odd widths (`u1` to
+`u40`, and past 64 bits), an enum and a tagged union whose values are not their
+fields' positions, an enum with values below 0, arrays and slices with a
+sentinel that is 0 and one that is not, slices of bytes, structs and slices that
+may each be empty, optionals of what has an empty value of its own, single
+pointers nested and recursive, a slice aligned to more than its elements, and
+slices of elements aligned to 8 and to 16 that end the value they are in.
+`sample.types` lists the types, for code to take those it has cases for, and
+`sample.All` has a field of each. Draw values with `gen.any`, and compare what
+comes back with `expect.equalDeep`, and with `expect.wellFormed` for the
+sentinels and alignments that an equality of elements does not see.
+
+```zig
+fn cloned(_: void, case: *shakedown.Case) !void {
+    const value = try shakedown.gen.any(case.source, shakedown.sample.All, case.gpa);
+    const copy = try clone(case.gpa, value);
+    try shakedown.expect.wellFormed(copy);
+    try shakedown.expect.equalDeep(value, copy);
+}
+```
 
 ### Targeted search
 
@@ -412,7 +438,10 @@ std's does and fails with the same error and the same line, but prints a value
 through one printer that is not generic: std prints a failure with `{any}`, a
 formatter compiled for every type a test compares, failing or not, and in this
 suite that was most of its formatting code. `std.testing.expect` and
-`expectEqualStrings` print nothing generic and stay std's.
+`expectEqualStrings` print nothing generic and stay std's. `expect.wellFormed`
+is shakedown's own: every array and slice in a value is followed by the sentinel
+its type names, and every slice and single pointer is aligned as its type says,
+which a value built from `undefined` or from bytes may break unseen.
 
 ### Simulation
 

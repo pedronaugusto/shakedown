@@ -32,6 +32,7 @@ pub const layers: []const gantry.rules.Layer = &.{
         "src/crash.zig",
         "src/gen.zig",
         "src/plan.zig",
+        "src/sample.zig",
         "src/shrink.zig",
         "src/target.zig",
         "src/trace.zig",
