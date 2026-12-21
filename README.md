@@ -9,7 +9,8 @@ reproduces a whole run, schedule included. `check` runs a property over many
 generated cases and shrinks a failure to its smallest form, schedules included.
 The rest are test doubles: a `Clock` moves time only when the test moves it,
 a `FaultIo` counts, traces and fails any `Io` call by plan, `everyFault`
-injects every single fault at every step of an operation, a `Layer` overrides
+injects every single fault at every step of an operation, `expectGrowth` holds
+what a function costs to how it may grow with its input, a `Layer` overrides
 some `Io` slots and forwards the rest, and five allocators count memory,
 quarantine it, refuse to resize it, see a free of memory that still holds a
 secret, or see a call made while a lock is held.
@@ -411,6 +412,50 @@ from the cache, as Zig exits 0 from a bounded session either way; a test binary
 built without the fuzzer's instrumentation (the self-hosted x86_64 backend's)
 is named as such.
 
+### Growth
+
+`expectGrowth(gpa, io, ctx, options)` fails when what a function costs grows
+faster with the size of its input than its bound. It compares two sizes, `n` and
+`multiple` times that (16 by default), and two costs, each with a bound of its own
+(`.constant`, `.linear`, `.quadratic`, `.cubic`, or null to hold it to none): the
+calling thread's CPU time, and the most bytes held at once on the allocator `run`
+is given. `ctx.setUp(gpa, n)` makes an input, `ctx.run(gpa)` is the function on
+it, alone measured, and `ctx.tearDown(gpa)` frees what both left.
+
+```zig
+const Openers = struct {
+    text: []u8 = &.{},
+
+    pub fn setUp(o: *Openers, gpa: Allocator, n: usize) !void {
+        o.text = try gpa.alloc(u8, n);
+        @memset(o.text, '['); // never closed
+    }
+    pub fn run(o: *Openers, gpa: Allocator) !void {
+        var tree = try parse(gpa, o.text);
+        tree.deinit(gpa);
+    }
+    pub fn tearDown(o: *Openers, gpa: Allocator) void {
+        gpa.free(o.text);
+    }
+};
+
+test "parsing time and memory grow linearly with unclosed openers" {
+    var openers: Openers = .{};
+    _ = try shakedown.expectGrowth(testing.allocator, testing.io, &openers, .{});
+}
+```
+
+The input decides what is found: repeat each construct the code searches the rest
+of its input for, one test each. Thread CPU time leaves out what else the machine
+runs (on Windows it is the thread's cycle count, since the clock there steps by
+15.6 ms), each size's cost is the least of `samples` runs, and the limit is the
+bound's own growth times the square root of `multiple`: with 16, linear work costs
+16 times as much, quadratic 256, and the limit is 64, plus 5 ms for a coarse clock.
+So a loaded machine does not fail linear work, and n log n passes as linear. `n` is
+doubled, up to `max_doublings` times, until the function's time stands clear of
+those 5 ms; one still too cheap is `error.Unmeasurable`, not a pass. Work given to
+other threads is not seen. A `GrowthReport` holds the sizes and costs.
+
 ### Exhaustive search
 
 `explore(gpa, ctx, body, options)` runs the same body once for every way its
@@ -780,8 +825,8 @@ clock's resolution.
 
 ## Platforms
 
-`Clock`, `Layer`, `FaultIo`, `everyFault`, `everyCrash`, `check`, `Counting`, `NoResize` and
-`corpus` are portable Zig. A `Sim` runs its tasks on fibers on x86_64, aarch64
+`Clock`, `Layer`, `FaultIo`, `everyFault`, `everyCrash`, `check`, `expectGrowth`, `Counting`,
+`NoResize`, `sample` and `corpus` are portable Zig. A `Sim` runs its tasks on fibers on x86_64, aarch64
 and riscv64, Windows included, and on threads elsewhere; the threads executor
 runs wherever threads do, and gives the same run of a seed. Each fiber's stack
 has an inaccessible guard below it. The simulation's

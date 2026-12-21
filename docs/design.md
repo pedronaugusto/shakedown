@@ -415,6 +415,37 @@ and `check` make through an `Io` that counts them. `writeState` is called before
 `run` in every run, the clean one too, so what it calls takes the same steps in
 each. A context without `writeState` is swept over every step of the clean run.
 
+## Growth
+
+`expectGrowth` compares a function with itself on a larger input, never with a
+number of milliseconds, so it is no timing threshold: the build mode and the speed
+of the machine cancel out. What is left is noise, and each choice is about it.
+
+The wall clock charges a run for its neighbours' turns, and a loaded machine then
+fails linear work, so the time is the thread's own. On Linux and macOS that clock
+counts nanoseconds. Windows moves it at the scheduler's tick, so there the cost is
+the thread's cycle count (`os_thread.cycles`), which is exact. The two sizes are
+run in turn and each keeps its least cost, so a slow spell is shared.
+
+The bounds are whole powers and the limit stands at the geometric middle between
+the bound and the next power, `multiple^d * sqrt(multiple)`. That is not an option:
+nearer to either side, one of the two verdicts would have less room. It also means a
+logarithm cannot be told from noise, so there is no bound that names one.
+
+A floor of 5 ms is added to the limit, for a clock that steps and for a run that is
+interrupted. Alone it would let a fast function's quadratic growth pass, since both
+its costs lie under it. So `n` is doubled until `multiple^d * sqrt(multiple)` times
+the small cost reaches the floor: the limit is then at most twice that, still half
+the next power's cost at a multiple of 16. (At 4, the least allowed, the two meet, so
+work one power past the bound is caught only once its cost is clear of the floor.)
+A function still too cheap at the largest size is an error, because a pass would say
+nothing. A cost already past the limit fails at once, whatever its size.
+
+Memory is what `alloc.Counting` sees held at once during `run`, past what `setUp`
+left: the bytes allocated over a run are time, and show there. It needs no
+repetition, but has the same room, for a list whose capacity doubles, and a floor of
+a page.
+
 ## Points to reach
 
 A property can pass without testing what it was written for: the retry

@@ -104,6 +104,15 @@ pub const DeterminismOptions = @import("determinism.zig").DeterminismOptions;
 pub const DeterminismReport = @import("determinism.zig").DeterminismReport;
 /// Why `expectDeterministic` failed.
 pub const DeterminismError = @import("determinism.zig").DeterminismError;
+/// What a function costs, in CPU time and in memory held, grows no faster
+/// with its input than its bound says.
+pub const expectGrowth = @import("growth.zig").expectGrowth;
+/// The sizes `expectGrowth` measures and the bounds it holds.
+pub const GrowthOptions = @import("growth.zig").GrowthOptions;
+/// The two sizes `expectGrowth` compared and what each cost.
+pub const GrowthReport = @import("growth.zig").GrowthReport;
+/// Why `expectGrowth` failed, besides an error of the function's own.
+pub const GrowthError = @import("growth.zig").GrowthError;
 /// Every std.Io guarantee as a check, run against any Io.
 pub const conformance = @import("conformance.zig");
 /// A panic handler that names the simulation a panicking task ran in.

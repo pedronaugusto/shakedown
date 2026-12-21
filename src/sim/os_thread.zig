@@ -7,7 +7,8 @@
 //!
 //! Linux reads `/proc/self/task/<tid>/stat` and the thread's CPU clock,
 //! macOS `thread_info`, Windows the system's process snapshot. Elsewhere
-//! nothing can be read, and `read` returns null.
+//! nothing can be read, and `read` returns null. `cycles` is the one reading
+//! a thread takes of itself.
 const builtin = @import("builtin");
 const std = @import("std");
 const expect = @import("../expect.zig");
@@ -53,6 +54,25 @@ pub fn read(thread: Thread) ?Reading {
         .linux => readLinux(@intCast(@backingInt(thread))),
         .macos, .ios, .tvos, .watchos, .visionos => readMach(@intCast(@backingInt(thread))),
         .windows => readWindows(@intCast(@backingInt(thread))),
+        else => null,
+    };
+}
+
+/// Whether the calling thread's work is to be read from `cycles`, not from
+/// its CPU clock: Windows charges a thread's CPU time at its scheduler's
+/// tick alone, about 15.6 ms, so a short piece of work reads as none there,
+/// while the cycles it counts for each thread are exact. Linux and macOS
+/// keep a thread's CPU time in nanoseconds (`Io.Clock.cpu_thread`).
+pub const counts_cycles = builtin.target.os.tag == .windows;
+
+/// The processor cycles the calling thread has had, where the system counts
+/// them by thread (`counts_cycles`); null where it does not or will not say.
+pub fn cycles() ?u64 {
+    if (!counts_cycles) return null;
+    // THREAD_CYCLE_TIME_INFORMATION, as QueryThreadCycleTime reads it.
+    var counted: extern struct { accumulated: u64, current: u64 } = undefined;
+    return switch (windows.ntdll.NtQueryInformationThread(windows.GetCurrentThread(), .CycleTime, &counted, @sizeOf(@TypeOf(counted)), null)) {
+        .SUCCESS => counted.accumulated,
         else => null,
     };
 }
@@ -212,6 +232,12 @@ test "a thread reads its own CPU time going up while it spins" {
     var later = first;
     while (later.cpu.eql(first.cpu)) later = read(current()).?;
     try std.testing.expect(later.cpu.compare(first.cpu) == .gt);
+}
+
+test "a thread counts its own cycles going up where the system counts them, and nothing elsewhere" {
+    if (!counts_cycles) return expect.equal(@as(?u64, null), cycles());
+    const first = cycles().?;
+    while (cycles().? == first) {}
 }
 
 test "a thread blocked in the kernel reads as blocked, its CPU time still" {
