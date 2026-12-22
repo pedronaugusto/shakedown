@@ -446,6 +446,20 @@ left: the bytes allocated over a run are time, and show there. It needs no
 repetition, but has the same room, for a list whose capacity doubles, and a floor of
 a page.
 
+## Output in pieces
+
+`std.Io.Writer.Discarding` counts bytes, and bytes are the same however they are cut.
+`CountingWriter` counts drains, which are what a sink pays for. It is the
+sink itself, not a layer over another writer: counting needs nothing behind it. The
+buffer is given by the test, because it is the question: without one the counts are
+the code's writes, with one they are the sink's. Keeping the bytes is
+`Io.Writer.Allocating`'s work, so a test checks the text and its pieces in one run.
+
+A drain that carries nothing is not counted: `Io.Writer.rebase` makes them to move
+what is buffered, and they reach no sink. A drain whose bytes could not be kept is not
+counted either, so the counts and the bytes kept always agree. A file sent through the
+writer is read into its buffer, as std does for any writer without a `sendFile`.
+
 ## Points to reach
 
 A property can pass without testing what it was written for: the retry

@@ -31,6 +31,7 @@ test {
     _ = @import("alloc/Erased.zig");
     _ = @import("alloc/lock_probe.zig");
     _ = @import("alloc/Untraced.zig");
+    _ = @import("CountingWriter.zig");
     _ = @import("corpus.zig");
     _ = @import("Source.zig");
     _ = @import("Steps.zig");

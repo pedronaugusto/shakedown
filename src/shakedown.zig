@@ -13,6 +13,9 @@ pub const Overrides = @import("layer.zig").Overrides;
 pub const Clock = @import("Clock.zig");
 /// Allocators for tests: `Counting`, `Quarantine`, `NoResize`, `Unwiped` and `LockProbe`.
 pub const alloc = @import("alloc.zig");
+/// A `std.Io.Writer` that counts what reaches it: drains, bytes, and the
+/// smallest and largest drain.
+pub const CountingWriter = @import("CountingWriter.zig");
 /// Test inputs built at compile time: fuzz corpus entries in
 /// `std.testing.Smith`'s input format, and repeated text.
 pub const corpus = @import("corpus.zig");

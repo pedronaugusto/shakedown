@@ -10,10 +10,11 @@ generated cases and shrinks a failure to its smallest form, schedules included.
 The rest are test doubles: a `Clock` moves time only when the test moves it,
 a `FaultIo` counts, traces and fails any `Io` call by plan, `everyFault`
 injects every single fault at every step of an operation, `expectGrowth` holds
-what a function costs to how it may grow with its input, a `Layer` overrides
-some `Io` slots and forwards the rest, and five allocators count memory,
-quarantine it, refuse to resize it, see a free of memory that still holds a
-secret, or see a call made while a lock is held.
+what a function costs to how it may grow with its input, a `CountingWriter`
+counts the drains output reaches it in, a `Layer` overrides some `Io` slots and
+forwards the rest, and five allocators count memory, quarantine it, refuse to
+resize it, see a free of memory that still holds a secret, or see a call made
+while a lock is held.
 
 ## Install
 
@@ -461,6 +462,29 @@ doubled, up to `max_doublings` times, until the function's time stands clear of
 those 5 ms; one still too cheap is `error.Unmeasurable`, not a pass. Work given to
 other threads is not seen. A `GrowthReport` holds the sizes and costs.
 
+### Output in pieces
+
+A `CountingWriter` is a `std.Io.Writer` that counts what reaches it: `drains`,
+`bytes`, and the `smallest` and `largest` drain. A drain is what a sink pays for, a
+system call or a packet, and code that hands finished output on in small pieces
+writes the right bytes in many of them.
+
+```zig
+test "a row of any length is one drain" {
+    var counting: shakedown.CountingWriter = .init(&.{}, .{ .keep = testing.allocator });
+    defer counting.deinit();
+    try writeRow(&counting.writer, &.{ "a", "b", "c" });
+    try testing.expectEqualStrings("a,b,c\n", counting.written());
+    try testing.expect(counting.drains == 1);
+}
+```
+
+The buffer is the test's choice. With none, as here, every write the code makes is a
+drain; with the one its caller would give it, the counts are what the sink sees, the
+code's own flushes included. `.discard` counts the bytes and keeps none. What is still
+in the buffer is not counted until it is flushed, and a drain that carries nothing
+never is.
+
 ### Exhaustive search
 
 `explore(gpa, ctx, body, options)` runs the same body once for every way its
@@ -831,7 +855,7 @@ clock's resolution.
 ## Platforms
 
 `Clock`, `Layer`, `FaultIo`, `everyFault`, `everyCrash`, `check`, `expectGrowth`, `Counting`,
-`NoResize`, `sample` and `corpus` are portable Zig. A `Sim` runs its tasks on fibers on x86_64, aarch64
+`CountingWriter`, `NoResize`, `sample` and `corpus` are portable Zig. A `Sim` runs its tasks on fibers on x86_64, aarch64
 and riscv64, Windows included, and on threads elsewhere; the threads executor
 runs wherever threads do, and gives the same run of a seed. Each fiber's stack
 has an inaccessible guard below it. The simulation's
