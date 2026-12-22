@@ -189,7 +189,9 @@ fn wellFormedAt(comptime T: type, value: *align(1) const T) error{TestUnexpected
             }
         },
         .optional => |optional| if (value.*) |*payload| try wellFormedAt(optional.child, payload),
-        .error_union => |union_info| if (value.*) |*payload| try wellFormedAt(union_info.payload, payload) else |_| {},
+        .error_union => |union_info| if (value.*) |*payload| try wellFormedAt(union_info.payload, payload) else |_| {
+            // An error is a number: it leads to nothing to look at.
+        },
         .pointer => |pointer| switch (pointer.size) {
             .one => switch (@typeInfo(pointer.child)) {
                 .@"fn", .@"opaque" => {},

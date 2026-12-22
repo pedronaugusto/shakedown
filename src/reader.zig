@@ -231,7 +231,8 @@ fn once(gpa: Allocator, ctx: anytype, expected: []const u8, options: ReaderOptio
         .takeDelimiterInclusive, .takeDelimiterExclusive, .takeDelimiter => reach != 0 or options.reserved == 0,
     };
     if (!makes) return;
-    var guard: Guard = .{ .inner = r.vtable };
+    var guard: Guard = undefined;
+    guard = .{ .itself = &guard, .inner = r.vtable };
     r.vtable = &guard.vtable;
     defer r.vtable = guard.inner;
     var walk: Walk = .{ .r = r, .guard = &guard, .expected = expected, .operation = operation };
@@ -501,6 +502,8 @@ fn delimited(r: *Io.Reader, operation: ReaderReport.Operation, delimiter: u8) Io
 /// calls another through its interface, and may change them.
 const Guard = struct {
     vtable: Io.Reader.VTable = .{ .stream = stream, .discard = discard, .readVec = readVec, .rebase = rebase },
+    /// This guard: the reader holds its `vtable` as a constant.
+    itself: *Guard,
     inner: *const Io.Reader.VTable,
     /// Calls in a row that gave nothing.
     idle: u32 = 0,
@@ -513,7 +516,7 @@ const Guard = struct {
     fn enter(r: *Io.Reader) *Guard {
         const g: *const Guard = @alignCast(@fieldParentPtr("vtable", r.vtable)); // `once` put it there, and `leave` puts it back
         r.vtable = g.inner;
-        return @constCast(g); // `once`'s variable
+        return g.itself;
     }
 
     fn leave(g: *Guard, r: *Io.Reader) void {
