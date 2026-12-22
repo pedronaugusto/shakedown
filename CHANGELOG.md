@@ -18,6 +18,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- `IoFault.short`, `EveryFaultOptions.short` and the README say what `short(0)` is on a network read: the peer's close, where std's `net.Stream.Reader` ends the stream. On a write and on a streaming read of a file it is no progress.
 - `gen.any` writes the sentinel of an array whose type names one. It was left `undefined`.
 
 ## [0.8.1] - 2026-12-20

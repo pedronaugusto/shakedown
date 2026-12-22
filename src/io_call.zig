@@ -207,8 +207,11 @@ pub const IoFault = union(enum) {
     /// release (a file, a socket, a process, a task, a lock).
     fail_after: anyerror,
     /// Reads and writes: move at most this many bytes, through the real
-    /// call. 0 = no progress, without making the call; refused on a
-    /// positional read, where moving nothing is the end of the file.
+    /// call. 0 = move nothing, without making the call. On a write and on a
+    /// streaming read of a file that is no progress. On a network read it is
+    /// what a peer's close gives, and std's `net.Stream.Reader` ends the
+    /// stream there. Refused on a positional read, where moving nothing is
+    /// the end of the file.
     short: u32,
     /// A cancel lands here, as std delivers one: at a cancelation point of
     /// a task whose cancel protection is unblocked, the call returns

@@ -1700,8 +1700,9 @@ fn shortOperate(f: *FaultIo, comptime tag: Io.Operation.Tag, op: @FieldType(Io.O
     return f.base.vtable.operate(f.base.userdata, cutOperation(tag, op, n, &buffers));
 }
 
-/// What a read or write that moved nothing returns: not the end of a
-/// stream.
+/// What a read or write that moved nothing returns. For a network read it is
+/// also what the peer's close returns, and std's `net.Stream.Reader` takes it
+/// for the end of the stream; elsewhere it is no progress.
 fn noProgress(comptime tag: Io.Operation.Tag) Io.Operation.Result {
     if (tag == .net_read) return @unionInit(Io.Operation.Result, "net_read", .{ .data_len = 0 });
     return @unionInit(Io.Operation.Result, @tagName(tag), 0);
