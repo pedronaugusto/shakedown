@@ -10,11 +10,11 @@ generated cases and shrinks a failure to its smallest form, schedules included.
 The rest are test doubles: a `Clock` moves time only when the test moves it,
 a `FaultIo` counts, traces and fails any `Io` call by plan, `everyFault`
 injects every single fault at every step of an operation, `expectGrowth` holds
-what a function costs to how it may grow with its input, a `CountingWriter`
-counts the drains output reaches it in, a `Layer` overrides some `Io` slots and
-forwards the rest, and five allocators count memory, quarantine it, refuse to
-resize it, see a free of memory that still holds a secret, or see a call made
-while a lock is held.
+what a function costs to how it may grow with its input, `expectReader`
+holds an `Io.Reader` to what std counts on, a `CountingWriter` counts the drains
+output reaches it in, a `Layer` overrides some `Io` slots and forwards the rest,
+and five allocators count memory, quarantine it, refuse to resize it, see a free
+of memory that still holds a secret, or see a call made while a lock is held.
 
 ## Install
 
@@ -485,6 +485,47 @@ code's own flushes included. `.discard` counts the bytes and keeps none. What is
 in the buffer is not counted until it is flushed, and a drain that carries nothing
 never is.
 
+### Readers
+
+`expectReader(gpa, ctx, expected, options)` holds an implementation of
+`std.Io.Reader` to what std's functions over it count on. `ctx.setUp(gpa, buffer,
+pace)` makes a fresh reader over that buffer, `expected` is every byte it must give,
+and `ctx.tearDown(gpa)` frees what is left. The same bytes are read with `stream`,
+`readSliceShort`, `peek`, `take`, the three `takeDelimiter` functions, `discard` and
+`discardShort`, over each of `options.buffers` (0, 1, 2, 3, 16, 64 and 4096 bytes by
+default), with several amounts, delimiters within the buffer, past it and absent, and
+a source that gives all it has or one byte at a time. The end is reached exactly, and
+asked for again.
+
+```zig
+const Upper = struct {
+    calls: [1]testing.Reader.Call = .{.{ .buffer = "one line\nand the last" }},
+    source: testing.Reader = undefined,
+    upper: UpperReader = undefined, // the reader under test, over another
+
+    pub fn setUp(u: *Upper, _: Allocator, buffer: []u8, pace: Io.Limit) !*Io.Reader {
+        u.source = .init(&.{}, &u.calls);
+        u.source.artificial_limit = pace;
+        u.upper = .init(&u.source.interface, buffer);
+        return &u.upper.interface;
+    }
+    pub fn tearDown(_: *Upper, _: Allocator) void {}
+};
+
+test "UpperReader keeps std's contract" {
+    var upper: Upper = .{};
+    try shakedown.expectReader(testing.allocator, &upper, "ONE LINE\nAND THE LAST", .{});
+}
+```
+
+A failure is `error.ContractBroken`, and its `ReaderReport` names the call:
+`takeDelimiter(0xa) at byte 40, over a buffer of 16 and a source that gives 1 at a
+time: what follows is not the bytes it had to leave`. A reader that gives more than
+its limit, which std asserts, or gives nothing for ever, which std waits out, is
+reported too, not a panic or a hang. `reserved` is the part of its buffer a reader keeps for itself, as a
+decompressor keeps its window: no `peek`, `take` or delimiter asks for more than the
+rest.
+
 ### Exhaustive search
 
 `explore(gpa, ctx, body, options)` runs the same body once for every way its
@@ -854,8 +895,8 @@ clock's resolution.
 
 ## Platforms
 
-`Clock`, `Layer`, `FaultIo`, `everyFault`, `everyCrash`, `check`, `expectGrowth`, `Counting`,
-`CountingWriter`, `NoResize`, `sample` and `corpus` are portable Zig. A `Sim` runs its tasks on fibers on x86_64, aarch64
+`Clock`, `Layer`, `FaultIo`, `everyFault`, `everyCrash`, `check`, `expectGrowth`,
+`expectReader`, `Counting`, `CountingWriter`, `NoResize`, `sample` and `corpus` are portable Zig. A `Sim` runs its tasks on fibers on x86_64, aarch64
 and riscv64, Windows included, and on threads elsewhere; the threads executor
 runs wherever threads do, and gives the same run of a seed. Each fiber's stack
 has an inaccessible guard below it. The simulation's

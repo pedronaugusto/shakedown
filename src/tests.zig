@@ -70,6 +70,8 @@ test {
     _ = @import("sample_test.zig");
     _ = @import("growth.zig");
     _ = @import("growth_test.zig");
+    _ = @import("reader.zig");
+    _ = @import("reader_test.zig");
     _ = @import("target_test.zig");
     _ = @import("fuzz.zig");
     _ = @import("crash.zig");

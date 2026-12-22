@@ -116,6 +116,15 @@ pub const GrowthOptions = @import("growth.zig").GrowthOptions;
 pub const GrowthReport = @import("growth.zig").GrowthReport;
 /// Why `expectGrowth` failed, besides an error of the function's own.
 pub const GrowthError = @import("growth.zig").GrowthError;
+/// An `std.Io.Reader` does what std's functions over it count on, over every
+/// buffer and from a source at any pace.
+pub const expectReader = @import("reader.zig").expectReader;
+/// The buffers `expectReader` tries.
+pub const ReaderOptions = @import("reader.zig").ReaderOptions;
+/// The call a reader got wrong, over which buffer and where in the stream.
+pub const ReaderReport = @import("reader.zig").ReaderReport;
+/// Why `expectReader` failed, besides an error of the reader's `setUp`.
+pub const ReaderError = @import("reader.zig").ReaderError;
 /// Every std.Io guarantee as a check, run against any Io.
 pub const conformance = @import("conformance.zig");
 /// A panic handler that names the simulation a panicking task ran in.

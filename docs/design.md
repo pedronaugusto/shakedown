@@ -460,6 +460,37 @@ what is buffered, and they reach no sink. A drain whose bytes could not be kept 
 counted either, so the counts and the bytes kept always agree. A file sent through the
 writer is read into its buffer, as std does for any writer without a `sendFile`.
 
+## Readers
+
+A reader implements up to four functions and std builds every other over them, so the
+check calls those: they are what the reader's users call, and what they need of an
+implementation is written in their code. Every expectation is taken from
+`Io/Reader.zig`, its comments first and its code where they are silent. An end asked
+for again is an end, because `Reader.readVec` drops one that follows bytes and relies
+on the next call to repeat it. A refused byte is not read, because
+`peekDelimiterInclusive` tells a full buffer from an ended stream by offering a byte
+to `Writer.failing`.
+
+Two answers are allowed at one place. When exactly a buffer's bytes are left and hold
+no delimiter, `Reader.fixed` says the stream ended, and std's network reader, which
+asks its writer for room before it reads, says the buffer is full. A test of either
+alone would refuse one of std's own. `discard` that meets the end behind buffered
+bytes gives an error and loses their count, so the check counts them itself.
+
+std asserts a reader's limits and loops while one gives nothing. Both would end a
+test without saying what was wrong, so the check puts its own functions between std's
+and the reader's: a call past its limit, a refused byte counted, and a million calls
+in a row that gave nothing each become the finding, and the call under way fails. The
+reader's own functions are back in place while one of them runs, because a reader may
+call itself through its interface.
+
+A reader that ignores its writer and only fills its own buffer
+(`std.testing.ReaderIndirect`) has no answer to the refused byte: std's delimiter
+functions wait for ever on one whose buffer is full. The check reports that, since a
+user of the reader would hang there. `reserved` says that the buffer's last bytes are
+not to be asked for, which is also what a decompressor needs, whose `rebase` asserts
+that nobody asks for its window.
+
 ## Points to reach
 
 A property can pass without testing what it was written for: the retry

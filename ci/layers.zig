@@ -78,6 +78,7 @@ pub const layers: []const gantry.rules.Layer = &.{
         "src/conformance/files.zig",
         "src/determinism.zig",
         "src/growth.zig",
+        "src/reader.zig",
         "src/every/fault.zig",
         "src/every.zig",
         "src/every/crash.zig",
