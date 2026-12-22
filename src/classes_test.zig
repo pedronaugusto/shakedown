@@ -20,6 +20,13 @@ fn drawn(fs: *Model, random: std.Random) !void {
     const files = [_][]const u8{ "a", "b", "d/c" };
     // Where time moves a call leaves the times of a file or a directory pending too.
     const moves = random.uintLessThan(u8, 3) == 0;
+    // And a barrier may tie the root's own to the names that come after it,
+    // which too few of the calls below would come to by themselves.
+    if (moves and random.boolean()) {
+        fs.at = .fromNanoseconds(1);
+        _ = try fs.openOrCreate(0, "b", .default_file, false);
+        try fs.flushInode(0, .barrier);
+    }
     var steps: u32 = 0;
     while (steps < 8) : (steps += 1) {
         var units: usize = 0;
@@ -44,6 +51,16 @@ fn drawn(fs: *Model, random: std.Random) !void {
             },
         }
     }
+}
+
+/// Whether a barrier orders the root's own times before a name that is pending.
+fn tiesRoot(fs: *const Model) bool {
+    const pending = fs.root.pending.items;
+    for (pending) |times| {
+        if (!times.ordered or times.op.effect != .metadata or times.op.effect.metadata.inode != 0) continue;
+        for (pending) |name| if (name.op.effect == .entries and times.op.serial <= name.op.before) return true;
+    }
+    return false;
 }
 
 /// The digests `states` gives, each once.
@@ -138,6 +155,7 @@ test "the states of a context that classes no bytes are every state the disk cou
     // What the disks were to have among them, counted so that none is tried in name alone.
     var linked: u32 = 0;
     var timed: u32 = 0;
+    var tied: u32 = 0;
     var fewer: u32 = 0;
     for (0..200) |seed| for ([_]Model.Durability{ .strict, .ordered_metadata }) |durability| {
         var source: Source = try .init(gpa, .{ .prng = seed });
@@ -150,6 +168,8 @@ test "the states of a context that classes no bytes are every state the disk cou
             timed += 1;
             break;
         };
+
+        tied += @intFromBool(tiesRoot(fs));
 
         var images: Model.ImageDigests = .init(gpa);
         defer images.deinit();
@@ -190,7 +210,7 @@ test "the states of a context that classes no bytes are every state the disk cou
         try expect.equal(states.unmerged, classed.unmerged);
         fewer += @intFromBool(kept.count() < found.count());
     };
-    try t.expect(linked > 0 and timed > 0 and fewer > 0);
+    for ([_]u32{ linked, timed, tied, fewer }) |met| try t.expect(met > 0);
 }
 
 test "the root's own times are told apart where a barrier ties them to its names" {
