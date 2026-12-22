@@ -698,7 +698,30 @@ since `check` may judge them otherwise by then: the old file is right while a wr
 is under way and a loss once it has returned. A context whose sweep is too slow for
 that declares `promised(ctx) u64`, a number that changes whenever what `check` would
 accept does, such as how many writes have returned; a state is then recovered once
-for each number. The report's `rejudged` counts the states recovered again. `max_states` bounds images per point; the returned report's
+for each number. The report's `rejudged` counts the states recovered again.
+
+A file that is checked before it is believed, and made again when it is refused (an
+index or a cache with a checksum), can be left torn in more ways than a sweep can
+recover, all of which come to the same. A context that declares
+`class(ctx, path, bytes) !?u64` says so: bytes it returns one number for are one
+class, and bytes it returns null for are like no others.
+
+```zig
+pub fn class(_: *const Sweep, path: []const u8, bytes: []const u8) !?u64 {
+    if (!std.mem.endsWith(u8, path, ".index")) return null;
+    return if (Index.parse(bytes)) |_| null else |_| 0; // refused: made again, whatever it held
+}
+```
+
+A point then recovers one state for each combination of classes with the rest of the
+disk. A whole older version of the file is still a state of its own beside every state of
+the others, wherever the disk could bring it back. The class is a claim that `recover` and
+`check` do the same whichever of its bytes they find, so test that by itself; a file that
+is written over in place, and not replaced, may need one class for each length. An error
+from `class` fails the sweep. The report's `unmerged` and `classed` count the states
+before the classes and after.
+
+`max_states` bounds images per point; the returned report's
 `bounded` count says how many points exceeded it. `shard` explores one of `count`
 contiguous ranges of the points, so a long operation's sweep runs as several
 tests; a range keeps together the points that leave the same states, so shards

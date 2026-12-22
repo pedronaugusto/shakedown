@@ -141,7 +141,7 @@ pub fn deinit(fs: *Model) void {
     fs.root.release(fs.gpa);
     fs.gpa.destroy(fs);
 }
-fn unique(fs: *Model) !void {
+pub fn unique(fs: *Model) !void {
     if (fs.root.refs == 1) return;
     const next = try fs.root.clone(fs.gpa);
     fs.root.release(fs.gpa);
@@ -1101,6 +1101,11 @@ pub const Snapshot = struct {
     /// crash point, which share every file a state did not change, hash
     /// each file once.
     pub fn digest(snap: Snapshot, images: *ImageDigests) error{OutOfMemory}!u128 {
+        return snap.digestAs(images, null);
+    }
+
+    /// `digest`, with what `contents` holds for an inode in place of its bytes' digest.
+    pub fn digestAs(snap: Snapshot, images: *ImageDigests, contents: ?*const Contents) error{OutOfMemory}!u128 {
         const tree = snap.root;
         const entries = tree.entries.items;
         // Entries by parent, then name: each directory's children are one
@@ -1125,12 +1130,15 @@ pub const Snapshot = struct {
         const order = try snap.gpa.alloc(u32, tree.nodes.items.len);
         defer snap.gpa.free(order);
         @memset(order, std.math.maxInt(u32));
-        var w: Walk = .{ .snap = snap, .images = images, .sorted = sorted, .first = first, .order = order };
+        var w: Walk = .{ .snap = snap, .images = images, .contents = contents, .sorted = sorted, .first = first, .order = order };
         order[0] = 0;
         try w.node(0);
         try w.directory(0);
         return w.h.final();
     }
+
+    /// What stands for an inode's bytes in `digestAs`, by inode.
+    pub const Contents = std.AutoHashMapUnmanaged(u32, u128);
 
     pub const Digest = struct {
         a: std.hash.Wyhash = .init(0x5348_414b_4544_4f57),
@@ -1139,7 +1147,7 @@ pub const Snapshot = struct {
             d.a.update(bytes);
             d.b.update(bytes);
         }
-        fn final(d: *Digest) u128 {
+        pub fn final(d: *Digest) u128 {
             return (@as(u128, d.a.final()) << 64) | d.b.final();
         }
     };
@@ -1147,6 +1155,7 @@ pub const Snapshot = struct {
     const Walk = struct {
         snap: Snapshot,
         images: *ImageDigests,
+        contents: ?*const Contents,
         sorted: []const u32,
         first: []const u32,
         order: []u32,
@@ -1189,7 +1198,8 @@ pub const Snapshot = struct {
             const target = if (n.target) |t| t.bytes else "";
             w.h.update(std.mem.asBytes(&target.len));
             w.h.update(target);
-            const bytes = try w.images.of(n.live);
+            const stands = if (w.contents) |c| c.get(id) else null;
+            const bytes = stands orelse try w.images.of(n.live);
             w.h.update(std.mem.asBytes(&bytes));
         }
     };
@@ -1212,7 +1222,7 @@ pub const ImageDigests = struct {
         d.held.deinit(d.gpa);
     }
 
-    fn of(d: *ImageDigests, image: *Image) error{OutOfMemory}!u128 {
+    pub fn of(d: *ImageDigests, image: *Image) error{OutOfMemory}!u128 {
         const slot = try d.held.getOrPut(d.gpa, image);
         if (slot.found_existing) return slot.value_ptr.*;
         var h: Snapshot.Digest = .{};
@@ -1284,7 +1294,7 @@ pub fn snapshot(fs: *Model) error{OutOfMemory}!Snapshot {
     return .{ .root = fs.root, .gpa = fs.gpa };
 }
 /// Restore storage only. Handles and advisory locks are invalidated.
-fn restoreStorage(fs: *Model, snap: Snapshot) void {
+pub fn restoreStorage(fs: *Model, snap: Snapshot) void {
     snap.root.refs += 1;
     fs.root.release(fs.gpa);
     fs.root = snap.root;
@@ -1392,7 +1402,7 @@ pub const CrashStateIterator = struct {
     /// Whether applying `a` and `b` in either order can leave different
     /// trees: the same sector, the same file's length or metadata, or the
     /// same name. Names are compared without case, which only adds orders.
-    fn conflicts(it: *const CrashStateIterator, a: Unit, b: Unit) bool {
+    pub fn conflicts(it: *const CrashStateIterator, a: Unit, b: Unit) bool {
         const records = it.before.root.pending.items;
         const x = records[a.record].op.effect;
         const y = records[b.record].op.effect;
@@ -1420,21 +1430,25 @@ pub const CrashStateIterator = struct {
             },
         };
     }
-    fn allowed(it: *const CrashStateIterator, chosen: []const Unit, unit: Unit) bool {
+    /// Whether `unit` persists only after `needed` has: a barrier between
+    /// them, or a name published over data that goes first.
+    pub fn requires(it: *const CrashStateIterator, unit: Unit, needed: Unit) bool {
         const records = it.before.root.pending.items;
         const op = records[unit.record].op;
+        const earlier = records[needed.record];
+        if (earlier.op.serial >= op.serial) return false;
+        if (earlier.ordered and earlier.op.serial <= op.before) return true;
+        if (it.fs.options.durability != .ordered_metadata or op.effect != .entries) return false;
+        const inode = op.effect.entries.data_inode orelse return false;
+        return switch (earlier.op.effect) {
+            .write => |w| w.inode == inode,
+            .length => |l| l.inode == inode,
+            else => false,
+        };
+    }
+    fn allowed(it: *const CrashStateIterator, chosen: []const Unit, unit: Unit) bool {
         for (it.units) |needed| {
-            const earlier = records[needed.record];
-            if (earlier.op.serial >= op.serial) continue;
-            var require = earlier.ordered and earlier.op.serial <= op.before;
-            if (it.fs.options.durability == .ordered_metadata and op.effect == .entries) {
-                if (op.effect.entries.data_inode) |inode| require = require or switch (earlier.op.effect) {
-                    .write => |w| w.inode == inode,
-                    .length => |l| l.inode == inode,
-                    else => false,
-                };
-            }
-            if (!require) continue;
+            if (!it.requires(unit, needed)) continue;
             var found = false;
             for (chosen) |candidate| if (candidate.record == needed.record and candidate.sector == needed.sector) {
                 found = true;
@@ -1509,17 +1523,23 @@ pub fn crashStates(fs: *Model, limit: u32) error{OutOfMemory}!CrashStateIterator
             for (0..@intCast(count)) |s| try units.append(fs.gpa, .{ .record = i, .sector = s });
         } else try units.append(fs.gpa, .{ .record = i, .sector = null });
     };
-    const chosen_at = try fs.gpa.alloc(usize, units.items.len + 1);
+    const owned = try units.toOwnedSlice(fs.gpa);
+    return fs.crashStatesOf(owned, limit);
+}
+/// The states some of the pending units leave, the others lost. Takes `units`,
+/// allocated with the model's allocator. No unit left out may be one that a
+/// unit in it conflicts with or requires.
+pub fn crashStatesOf(fs: *Model, units: []Unit, limit: u32) error{OutOfMemory}!CrashStateIterator {
+    errdefer fs.gpa.free(units);
+    const chosen_at = try fs.gpa.alloc(usize, units.len + 1);
     errdefer fs.gpa.free(chosen_at);
     @memset(chosen_at, 0);
-    const in_sequence = try fs.gpa.alloc(bool, units.items.len);
+    const in_sequence = try fs.gpa.alloc(bool, units.len);
     errdefer fs.gpa.free(in_sequence);
     @memset(in_sequence, false);
-    const order = try fs.gpa.alloc(Unit, units.items.len);
+    const order = try fs.gpa.alloc(Unit, units.len);
     errdefer fs.gpa.free(order);
-    const owned = try units.toOwnedSlice(fs.gpa);
-    errdefer fs.gpa.free(owned);
-    return .{ .fs = fs, .before = try fs.snapshot(), .units = owned, .chosen_at = chosen_at, .used = in_sequence, .order = order, .limit = limit };
+    return .{ .fs = fs, .before = try fs.snapshot(), .units = units, .chosen_at = chosen_at, .used = in_sequence, .order = order, .limit = limit };
 }
 pub fn dump(fs: *const Model, w: *Io.Writer) Io.Writer.Error!void {
     for (fs.root.entries.items) |e| try w.print("{d}/{s} -> {d} {t} {d} bytes\n", .{ e.parent, e.name.bytes, e.inode, fs.root.nodes.items[e.inode].kind, fs.root.nodes.items[e.inode].live.size });

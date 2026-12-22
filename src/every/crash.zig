@@ -5,6 +5,7 @@ const Io = std.Io;
 const Sim = @import("../Sim.zig");
 const reports = @import("fault.zig");
 const Trace = @import("../trace.zig").Trace;
+const ClassedStates = @import("../sim/fs/classes.zig").ClassedStates;
 const Untraced = @import("../alloc/Untraced.zig");
 
 pub const EveryCrashOptions = struct {
@@ -41,7 +42,8 @@ pub const Report = reports.EveryFaultReport;
 pub const Error = Sim.InitError || error{ OutOfMemory, Nondeterministic, CheckFailed, TooManySteps, FileSystemDisabled };
 
 /// ctx: setUp(ctx, sim), run(ctx, io), recover(ctx, io, gpa),
-/// check(ctx, io, gpa), optionally tearDown(ctx) and promised(ctx). A crash abandons tasks
+/// check(ctx, io, gpa), optionally tearDown(ctx), promised(ctx) and
+/// class(ctx, path, bytes). A crash abandons tasks
 /// without executing defers; own application heap state in ctx and release
 /// it in tearDown. What `run` allocates comes from `sim.allocator()`, taken
 /// in setUp.
@@ -73,6 +75,25 @@ pub const Error = Sim.InitError || error{ OutOfMemory, Nondeterministic, CheckFa
 /// have counted them. A number that leaves out something `check` compares
 /// hides what depends on it. One for a check that looks at the storage alone
 /// is a constant.
+///
+/// A context that declares `class(ctx, path, bytes) !?u64` says which bytes of
+/// a file come to the same for `recover` and `check`: those one number is
+/// returned for, and bytes with null like no others. It is for a file that is
+/// checked before it is believed and made again when it is refused (an index, a
+/// cache with a checksum), which a crash can leave torn in more ways than a
+/// sweep can recover: all that is refused is one class. A point then recovers
+/// one state for each combination of classes with the rest of the disk, in
+/// place of one for each combination of bytes, so `max_states` bounds those. Which
+/// bytes a file may hold, a whole older version among them, is still what the
+/// disk could leave, and is found for each file in full before it is classed.
+/// A class is a claim: `recover` and `check` do the same whichever of its bytes
+/// they find. A file cut short and one with a hole are two classes where one is
+/// written over and the other replaced, and a file that is absent is none. The
+/// function is called outside the simulation, with a path relative to the
+/// working directory. An error from it fails the sweep. A file with two paths
+/// or an unreadable sector is not classed. `unmerged` counts the states before
+/// the classes and `classed` those after: a class that takes in too much shows
+/// as few states out of many.
 ///
 /// `rejudged` counts the states recovered again since an earlier point left
 /// them.
@@ -220,7 +241,7 @@ const Sweep = struct {
 
     /// A run's storage (`Model.stateDigest`), what it had promised, how many
     /// states it drew, and whether it reached `max_states`.
-    const Seen = struct { storage: u128, promised: u64, states: u32, bounded: bool };
+    const Seen = struct { storage: u128, promised: u64, states: u32, unmerged: u64, bounded: bool };
 
     /// Runs the operation to `point` and recovers each image its disk may
     /// crash to, its syncs from `lie_from` on lying, the point's run `slot`
@@ -240,6 +261,13 @@ const Sweep = struct {
         if (sweep.pointOn(ctx, at, lie_from, slot, loud.allocator(), true, &again)) |_| {} else |err| Untraced.rerunFailed(err);
         _ = loud.deinit();
         return leaked(sweep.gpa, sweep.options, sweep.report, sweep.injectedAt(at));
+    }
+
+    /// Counts a point's states before the classes and after, for a context with classes.
+    fn merged(sweep: *Sweep, comptime Ctx: type, unmerged: u64, states: u32) void {
+        if (comptime !classes(Ctx)) return;
+        sweep.report.unmerged +|= unmerged;
+        sweep.report.classed += states;
     }
 
     /// The crash before the call at step `at + 1`, or none after the root returned.
@@ -276,16 +304,21 @@ const Sweep = struct {
         // Where nothing says what was promised, no point repeats another.
         if (comptime promises(@TypeOf(ctx))) if (sweep.skip and !loud) if (sweep.prior[slot]) |seen| if (seen.storage == storage and seen.promised == promised) {
             sweep.report.repeated += seen.states;
+            sweep.merged(@TypeOf(ctx), seen.unmerged, seen.states);
             if (seen.bounded) sweep.report.bounded += 1;
             sweep.current[slot] = seen;
             sweep.skipped += 1;
             return syncs;
         };
-        var states = try stopped.fs().crashStates(sweep.options.max_states +| 1);
+        var states: States(@TypeOf(ctx)) = try .init(stopped.fs().model, ctx, &images, sweep.options.max_states +| 1);
         defer states.deinit();
         var count: u32 = 0;
         var bounded = false;
-        while (try states.next()) |snap| {
+        while (states.next() catch |err| return switch (@as(anyerror, err)) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => |e| fail(sweep.gpa, sweep.options, stopped, sweep.report, sweep.injectedAt(at), e),
+        }) |found| {
+            const snap = found.snap;
             defer snap.deinit();
             if (count == sweep.options.max_states) {
                 sweep.report.bounded += 1;
@@ -293,7 +326,7 @@ const Sweep = struct {
                 break;
             }
             count += 1;
-            const digest = try snap.digest(&images);
+            const digest = found.digest;
             if (!loud) {
                 if ((try sweep.recovered.getOrPut(sweep.gpa, .{ .storage = digest, .promised = promised })).found_existing) {
                     sweep.report.repeated += 1;
@@ -315,13 +348,45 @@ const Sweep = struct {
                 return fail(sweep.gpa, sweep.options, recovery, sweep.report, sweep.injectedAt(at), err);
             }
         }
-        sweep.current[slot] = .{ .storage = storage, .promised = promised, .states = count, .bounded = bounded };
+        if (states.bounded and !bounded) {
+            sweep.report.bounded += 1;
+            bounded = true;
+        }
+        sweep.merged(@TypeOf(ctx), states.unmerged, count);
+        sweep.current[slot] = .{ .storage = storage, .promised = promised, .states = count, .unmerged = states.unmerged, .bounded = bounded };
         return syncs;
     }
 };
 /// Whether the context says what its `check` compares a state with.
 fn promises(comptime Ctx: type) bool {
     return @hasDecl(@typeInfo(Ctx).pointer.child, "promised");
+}
+/// Whether the context says which bytes of a file come to the same.
+fn classes(comptime Ctx: type) bool {
+    return @hasDecl(@typeInfo(Ctx).pointer.child, "class");
+}
+/// A point's states and their identities: up to the context's classes, or
+/// every one the disk could come back in.
+fn States(comptime Ctx: type) type {
+    if (classes(Ctx)) return ClassedStates(Ctx);
+    return struct {
+        states: Sim.Fs.CrashStateIterator,
+        images: *Sim.Fs.ImageDigests,
+        unmerged: u64 = 0,
+        bounded: bool = false,
+
+        fn init(fs: @FieldType(Sim.Fs, "model"), _: Ctx, images: *Sim.Fs.ImageDigests, limit: u32) error{OutOfMemory}!@This() {
+            return .{ .states = try fs.crashStates(limit), .images = images };
+        }
+        fn deinit(s: *@This()) void {
+            s.states.deinit();
+        }
+        fn next(s: *@This()) error{OutOfMemory}!?struct { snap: Sim.Fs.Snapshot, digest: u128 } {
+            const snap = try s.states.next() orelse return null;
+            errdefer snap.deinit();
+            return .{ .snap = snap, .digest = try snap.digest(s.images) };
+        }
+    };
 }
 fn setup(ctx: anytype, sim: *Sim) Error!void {
     ctx.setUp(sim) catch |err| {

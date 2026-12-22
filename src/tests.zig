@@ -19,6 +19,8 @@ test {
     _ = @import("sim/programs/Model.zig");
     _ = @import("sim/fs/Model.zig");
     _ = @import("sim/fs/names.zig");
+    _ = @import("sim/fs/classes.zig");
+    _ = @import("classes_test.zig");
     _ = @import("shakedown.zig");
     _ = @import("layer.zig");
     _ = @import("tasks.zig");

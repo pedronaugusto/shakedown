@@ -102,6 +102,22 @@ faults draw over sectors whose writes have been handed to the device, which
 a lying sync and an honest one leave alike. So every run of a point makes
 the calls the clean run made, and the prefix check holds.
 
+`everyCrash` recovers every state a crash may leave, and their number is a
+product: a file with five pending effects on one sector has dozens of contents,
+beside each content of every other file. Where a context says that some of those
+contents come to the same (`class`), the product is taken over the classes. The
+pending effects are divided into groups that neither conflict with nor wait for
+each other: the names, with whatever a barrier or ordered metadata ties to them,
+and each file's bytes and metadata. The outcomes of a group are found as the
+states of the whole disk are, by every subset in every order that can differ, so
+what a file may hold is never guessed at. Then, in each tree the names may leave,
+a group's outcomes that are of one class at the path the file has there are
+merged, and the product is taken. Merging before the product is what makes the
+sweep possible; merging per file, never per disk, is what keeps a whole older
+index beside a log that was cut. A file with two paths is not classed, since
+each path could class it otherwise. The tests hold the product to the states
+the undivided enumeration finds, on random disks with barriers.
+
 What the model rests on, and where it is taken from: device read errors that
 persist until the sector is rewritten, and silent corruption, as field
 studies of disk fleets report them (Bairavasundaram et al., SIGMETRICS 2007

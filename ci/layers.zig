@@ -41,6 +41,7 @@ pub const layers: []const gantry.rules.Layer = &.{
     .{ .name = "disk pages", .patterns = &.{ "src/sim/fs/Image.zig", "src/sim/fs/names.zig" } },
     .{ .name = "disk state", .patterns = &.{"src/sim/fs/state.zig"} },
     .{ .name = "disk model", .patterns = &.{"src/sim/fs/Model.zig"} },
+    .{ .name = "disk crash states", .patterns = &.{"src/sim/fs/classes.zig"} },
     .{ .name = "disk", .patterns = &.{"src/sim/Fs.zig"} },
     .{ .name = "network model", .patterns = &.{"src/sim/net/Model.zig"} },
     .{ .name = "process parts", .patterns = &.{ "src/sim/programs/Pipes.zig", "src/sim/programs/Heap.zig" } },

@@ -6,6 +6,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- `everyCrash` takes which bytes of a file come to the same from a context that declares `class(ctx, path, bytes) !?u64`, and recovers one state for each combination of classes in place of one for each combination of bytes. It is for a file with a checksum that is made again when it is refused, which a crash can leave torn in more ways than a sweep can recover. `EveryFaultReport.unmerged` and `EveryFaultReport.classed` count the states before the classes and after. A context without `class` is swept as before.
+
 ## [0.8.2] - 2026-12-22
 
 ### Added

@@ -1,0 +1,421 @@
+//! The crash states up to a context's classes: the product of what a crash
+//! leaves of each file is what the disk could come back in, classes merge
+//! only what they name, and a sweep with them passes and fails where the one
+//! that recovers every state does.
+const std = @import("std");
+const t = std.testing;
+const Io = std.Io;
+const shakedown = @import("shakedown.zig");
+const expect = shakedown.expect;
+const Source = @import("Source.zig");
+const Model = @import("sim/fs/Model.zig");
+const ClassedStates = @import("sim/fs/classes.zig").ClassedStates;
+
+const Digests = std.AutoHashMapUnmanaged(u128, void);
+
+/// A disk after a few random calls, barriers among them.
+fn drawn(fs: *Model, random: std.Random) !void {
+    try fs.write("a", "old");
+    try fs.mkdir("d");
+    const files = [_][]const u8{ "a", "b", "d/c" };
+    var steps: u32 = 0;
+    while (steps < 8) : (steps += 1) {
+        var units: usize = 0;
+        for (fs.root.pending.items) |r| units += if (r.op.effect == .write) 2 else 1;
+        if (units >= 6) break;
+        const name = files[random.uintLessThan(usize, files.len)];
+        switch (random.uintLessThan(u8, 6)) {
+            0, 1 => {
+                const id = fs.openOrCreate(0, name, .default_file, false) catch continue;
+                _ = fs.put(id, random.uintLessThan(u64, 3), if (random.boolean()) "xy" else "zw") catch continue;
+            },
+            2 => fs.rename(0, name, 0, files[random.uintLessThan(usize, files.len)], false) catch continue,
+            3 => fs.remove(0, name, false) catch continue,
+            4 => {
+                const id = fs.resolve(0, name, true) catch continue;
+                fs.setLength(id, random.uintLessThan(u64, 4)) catch continue;
+            },
+            else => {
+                const id = fs.resolve(0, name, true) catch continue;
+                fs.flushInode(id, if (random.boolean()) .barrier else .writeout) catch continue;
+            },
+        }
+    }
+}
+
+/// The digests `states` gives, each once.
+fn digests(gpa: std.mem.Allocator, states: anytype) !Digests {
+    var found: Digests = .empty;
+    errdefer found.deinit(gpa);
+    while (try states.next()) |s| {
+        s.snap.deinit();
+        try t.expect(!(try found.getOrPut(gpa, s.digest)).found_existing);
+    }
+    try t.expect(!states.bounded);
+    return found;
+}
+
+fn expectSame(wanted: Digests, found: Digests) !void {
+    try expect.equal(wanted.count(), found.count());
+    var it = wanted.keyIterator();
+    while (it.next()) |digest| try t.expect(found.contains(digest.*));
+}
+
+const Alone = struct {
+    pub fn class(_: *const @This(), _: []const u8, _: []const u8) !?u64 {
+        return null;
+    }
+};
+
+/// Bytes at `a` are of two classes by their first, those at `d/c` of one, and
+/// those at `b` of none.
+const Sorted = struct {
+    pub fn class(_: *const @This(), path: []const u8, bytes: []const u8) !?u64 {
+        if (std.mem.eql(u8, path, "a")) return if (bytes.len > 0 and bytes[0] == 'x') 1 else null;
+        if (std.mem.eql(u8, path, "d/c")) return 0;
+        try t.expectEqualStrings("b", path);
+        return null;
+    }
+};
+
+/// What stands for each file's bytes in `snap`, found without the iterator.
+fn standing(gpa: std.mem.Allocator, snap: Model.Snapshot) !Model.Snapshot.Contents {
+    var contents: Model.Snapshot.Contents = .empty;
+    errdefer contents.deinit(gpa);
+    const sorted: Sorted = .{};
+    for (snap.root.entries.items) |e| {
+        const n = snap.root.nodes.items[e.inode];
+        if (n.kind != .file) continue;
+        // Half of one rename and half of the next leave a file at two paths.
+        var paths: usize = 0;
+        for (snap.root.entries.items) |other| paths += @intFromBool(other.inode == e.inode);
+        if (paths > 1) continue;
+        var buffer: [16]u8 = undefined;
+        const bytes = buffer[0..n.live.read(0, &buffer)];
+        const class = try sorted.class(if (e.parent == 0) e.name.bytes else "d/c", bytes) orelse continue;
+        var h: Model.Snapshot.Digest = .{};
+        h.update("class");
+        h.update(std.mem.asBytes(&class));
+        try contents.put(gpa, e.inode, h.final());
+    }
+    return contents;
+}
+
+test "the states of a context that classes no bytes are every state the disk could come back in" {
+    const gpa = t.allocator;
+    for (0..200) |seed| for ([_]Model.Durability{ .strict, .ordered_metadata }) |durability| {
+        var source: Source = try .init(gpa, .{ .prng = seed });
+        defer source.deinit();
+        var prng: std.Random.DefaultPrng = .init(seed);
+        const fs = try Model.init(gpa, &source, .{ .sector = 2, .durability = durability });
+        defer fs.deinit();
+        try drawn(fs, prng.random());
+
+        var images: Model.ImageDigests = .init(gpa);
+        defer images.deinit();
+        var wanted: Digests = .empty;
+        defer wanted.deinit(gpa);
+        var merged: Digests = .empty;
+        defer merged.deinit(gpa);
+        var every = try fs.crashStates(std.math.maxInt(u32));
+        defer every.deinit();
+        while (try every.next()) |snap| {
+            defer snap.deinit();
+            try wanted.put(gpa, try snap.digest(&images), {});
+            var contents = try standing(gpa, snap);
+            defer contents.deinit(gpa);
+            try merged.put(gpa, try snap.digestAs(&images, &contents), {});
+        }
+
+        const alone: Alone = .{};
+        var states: ClassedStates(*const Alone) = try .init(fs, &alone, &images, std.math.maxInt(u32));
+        defer states.deinit();
+        var found = try digests(gpa, &states);
+        defer found.deinit(gpa);
+        try expectSame(wanted, found);
+        // Two inodes with the same bytes at one path are counted apart.
+        try t.expect(states.unmerged >= wanted.count());
+
+        const sorted: Sorted = .{};
+        var classed: ClassedStates(*const Sorted) = try .init(fs, &sorted, &images, std.math.maxInt(u32));
+        defer classed.deinit();
+        var kept = try digests(gpa, &classed);
+        defer kept.deinit(gpa);
+        try expectSame(merged, kept);
+        try expect.equal(states.unmerged, classed.unmerged);
+    };
+}
+
+test "a file with two paths, or with a sector that cannot be read, is not classed" {
+    const gpa = t.allocator;
+    const One = struct {
+        pub fn class(_: *const @This(), _: []const u8, _: []const u8) !?u64 {
+            return 0;
+        }
+    };
+    const Damage = enum { none, linked, unreadable };
+    for ([_]Damage{ .none, .linked, .unreadable }) |damage| {
+        var source: Source = try .init(gpa, .{ .prng = 0 });
+        defer source.deinit();
+        const fs = try Model.init(gpa, &source, .{ .sector = 2 });
+        defer fs.deinit();
+        try fs.write("a", "oldold");
+        if (damage == .linked) try fs.link(try fs.resolve(0, "a", true), 0, "b");
+        try fs.flushInode(0, .full);
+        if (damage == .unreadable) try fs.failReads("a", 4, 2);
+        _ = try fs.put(try fs.resolve(0, "a", true), 0, "new!");
+        var images: Model.ImageDigests = .init(gpa);
+        defer images.deinit();
+        const one: One = .{};
+        var states: ClassedStates(*const One) = try .init(fs, &one, &images, 64);
+        defer states.deinit();
+        var found = try digests(gpa, &states);
+        defer found.deinit(gpa);
+        try expect.equal(@as(u32, if (damage == .none) 1 else 4), found.count());
+        try expect.equal(@as(u64, 4), states.unmerged);
+    }
+}
+
+/// A log of numbered lines beside an index of it that says how long the log
+/// was and whether that much was synced, with a check byte. An open believes
+/// an index that is whole and of the log's length, and one that says synced
+/// without reading the log; any other it makes again.
+const Indexed = struct {
+    mistake: Mistake = .none,
+    fs: *shakedown.Sim.Fs = undefined,
+    /// The lines `run` has been told are on the disk.
+    acknowledged: usize = 0,
+    /// Lines that may be gone though they were: a cut has begun.
+    cut: bool = false,
+    recovered: u64 = 0,
+
+    const Mistake = enum {
+        none,
+        /// The log is cut before its index is removed, and no sync covers the removal.
+        cut_first,
+        /// The index says its log was synced, and it was not.
+        unsynced,
+    };
+    const line_len = 4;
+    const seal_len = 6;
+
+    fn seal(length: u8, synced: bool, chain: u8) [seal_len]u8 {
+        const body = [_]u8{ 'i', length, @intFromBool(synced), chain, 'x' };
+        return body ++ [_]u8{sum(&body)};
+    }
+    fn sum(bytes: []const u8) u8 {
+        var total: u8 = 0x5a;
+        for (bytes) |b| total = std.math.rotl(u8, total, 1) ^ b;
+        return total;
+    }
+    fn believed(bytes: []const u8) bool {
+        return bytes.len == seal_len and bytes[0] == 'i' and sum(bytes[0 .. seal_len - 1]) == bytes[seal_len - 1];
+    }
+    fn line(n: usize, version: u8) [line_len]u8 {
+        return .{ 'l', '0' + @as(u8, @intCast(n)), version, '\n' }; // safe: a run writes fewer than ten lines.
+    }
+
+    pub fn setUp(s: *@This(), sim: *shakedown.Sim) !void {
+        s.fs = sim.fs();
+        s.acknowledged = 0;
+        s.cut = false;
+        try sim.fs().write("log", "");
+    }
+    pub fn run(s: *@This(), io: Io) !void {
+        const cwd = Io.Dir.cwd();
+        const log = try cwd.createFile(io, "log", .{ .read = true, .truncate = false });
+        defer log.close(io);
+        for (0..3) |n| try log.writePositionalAll(io, &line(n, 'a'), n * line_len);
+        if (s.mistake != .unsynced) try log.sync(io);
+        if (s.mistake != .unsynced) s.acknowledged = 3;
+        try writeIndex(io, 3 * line_len, true, 'a');
+        if (s.mistake == .unsynced) return;
+        // A cut to one line and two others in place of those it took: the
+        // index of the first three describes a log as long as this one.
+        s.cut = true;
+        if (s.mistake != .cut_first) try s.dropIndex(io, true);
+        try log.setLength(io, line_len);
+        try log.sync(io);
+        if (s.mistake == .cut_first) try s.dropIndex(io, false);
+        s.acknowledged = 1;
+        for (1..3) |n| try log.writePositionalAll(io, &line(n, 'b'), n * line_len);
+        try log.sync(io);
+        s.acknowledged = 3;
+        try writeIndex(io, 3 * line_len, true, 'b');
+    }
+    /// No sync: an index is made again when it is not believed.
+    fn writeIndex(io: Io, length: u8, synced: bool, chain: u8) !void {
+        const file = try Io.Dir.cwd().createFile(io, "log.index", .{ .truncate = true });
+        defer file.close(io);
+        const bytes = seal(length, synced, chain);
+        try file.writePositionalAll(io, bytes[0..3], 0);
+        try file.writePositionalAll(io, bytes[3..], 3);
+    }
+    fn dropIndex(s: *@This(), io: Io, synced: bool) !void {
+        const cwd = Io.Dir.cwd();
+        try cwd.deleteFile(io, "log.index");
+        if (!synced) return;
+        try s.fs.flushDir(cwd.handle, .full);
+    }
+
+    pub fn recover(s: *@This(), io: Io, gpa: std.mem.Allocator) !void {
+        s.recovered += 1;
+        const cwd = Io.Dir.cwd();
+        const log = try cwd.readFileAlloc(io, "log", gpa, .limited(64));
+        defer gpa.free(log);
+        const index: ?[]u8 = cwd.readFileAlloc(io, "log.index", gpa, .limited(64)) catch |err| switch (err) {
+            error.FileNotFound => null,
+            else => |e| return e,
+        };
+        defer if (index) |bytes| gpa.free(bytes);
+        if (index) |bytes| if (believed(bytes) and bytes[1] == log.len and bytes[2] == 1) return;
+        const whole = wholeLines(log);
+        const file = try cwd.createFile(io, "log", .{ .truncate = false });
+        defer file.close(io);
+        try file.setLength(io, whole * line_len);
+        try file.sync(io);
+        const chain: u8 = if (whole == 0) 0 else log[(whole - 1) * line_len + 2];
+        try writeIndex(io, @intCast(whole * line_len), true, chain); // safe: the log is at most three lines.
+    }
+    fn wholeLines(log: []const u8) usize {
+        var n: usize = 0;
+        while ((n + 1) * line_len <= log.len) : (n += 1) {
+            const at = log[n * line_len ..][0..line_len];
+            if (at[0] != 'l' or at[1] != '0' + n or at[3] != '\n') break;
+        }
+        return n;
+    }
+
+    pub fn check(s: *@This(), io: Io, gpa: std.mem.Allocator) !void {
+        const cwd = Io.Dir.cwd();
+        const log = try cwd.readFileAlloc(io, "log", gpa, .limited(64));
+        defer gpa.free(log);
+        const whole = wholeLines(log);
+        if (whole * line_len != log.len) return error.HoleInLog;
+        const kept = if (s.cut) @min(s.acknowledged, 1) else s.acknowledged;
+        if (whole < kept) return error.LineLost;
+        const index = try cwd.readFileAlloc(io, "log.index", gpa, .limited(64));
+        defer gpa.free(index);
+        if (!believed(index) or index[1] != log.len) return error.IndexNotMade;
+        // What a lookup by the index would answer the last line is.
+        if (whole > 0 and index[3] != log[log.len - 2]) return error.IndexOfOtherLines;
+    }
+};
+
+/// `Indexed`, all it refuses one class.
+const Classed = struct {
+    under: Indexed = .{},
+
+    pub fn setUp(s: *@This(), sim: *shakedown.Sim) !void {
+        try s.under.setUp(sim);
+    }
+    pub fn run(s: *@This(), io: Io) !void {
+        try s.under.run(io);
+    }
+    pub fn recover(s: *@This(), io: Io, gpa: std.mem.Allocator) !void {
+        try s.under.recover(io, gpa);
+    }
+    pub fn check(s: *@This(), io: Io, gpa: std.mem.Allocator) !void {
+        try s.under.check(io, gpa);
+    }
+    pub fn class(_: *const @This(), path: []const u8, bytes: []const u8) !?u64 {
+        if (!std.mem.eql(u8, path, "log.index")) return null;
+        return if (Indexed.believed(bytes)) null else 0;
+    }
+};
+
+const sweep: shakedown.EveryCrashOptions = .{ .sim = .{ .watchdog = null, .fs = .{ .sector = 4 } }, .max_states = 4096 };
+
+test "a sweep with classes passes and fails at the crash points the sweep of every state does" {
+    for ([_]Indexed.Mistake{ .none, .cut_first, .unsynced }) |mistake| {
+        var counted: Indexed = .{ .mistake = mistake };
+        // The first point is before the first call; the last is after the run returned.
+        const points = try stepsOf(&counted) + 1;
+        var failed: u32 = 0;
+        var every_recovered: u64 = 0;
+        var classed_recovered: u64 = 0;
+        for (0..points) |point| {
+            var one = sweep;
+            one.shard = .{ .index = @intCast(point), .count = points };
+            var every: Indexed = .{ .mistake = mistake };
+            var classed: Classed = .{ .under = .{ .mistake = mistake } };
+            const a = shakedown.everyCrash(t.allocator, &every, one);
+            const b = shakedown.everyCrash(t.allocator, &classed, one);
+            every_recovered += every.recovered;
+            classed_recovered += classed.under.recovered;
+            if (a) |report| {
+                const with = try b;
+                try expect.equal(@as(u64, 0), report.bounded);
+                try expect.equal(@as(u64, 0), with.bounded);
+                // What a point repeats differs only in files no path reaches.
+                try expect.equal(report.runs - 1, with.unmerged);
+                try expect.equal(with.runs - 1, with.classed);
+            } else |err| {
+                try expect.equal(error.CheckFailed, err);
+                try expect.failure(error.CheckFailed, b);
+                failed += 1;
+            }
+        }
+        if (mistake == .none) {
+            try expect.equal(@as(u32, 0), failed);
+            try t.expect(classed_recovered < every_recovered);
+        } else try t.expect(failed > 0 and failed < points);
+    }
+}
+
+/// The calls a clean run of `ctx` makes.
+fn stepsOf(ctx: *Indexed) !u32 {
+    const sim = try shakedown.Sim.init(t.allocator, sweep.sim);
+    defer sim.deinit();
+    try ctx.setUp(sim);
+    const Root = struct {
+        fn run(io: Io, s: *Indexed) !void {
+            try s.run(io);
+        }
+    };
+    try expect.equal(.finished, std.meta.activeTag(sim.run(Root.run, .{ sim.io(), ctx })));
+    return @intCast(sim.steps()); // safe: a run is a few dozen calls.
+}
+
+test "a sweep with classes finds an index of the lines a cut took, back beside those written since" {
+    var ctx: Classed = .{ .under = .{ .mistake = .cut_first } };
+    try expectFound(&ctx, error.HoleInLog);
+}
+
+test "a sweep with classes finds an index that says its log was synced when it was not" {
+    var ctx: Classed = .{ .under = .{ .mistake = .unsynced } };
+    try expectFound(&ctx, error.HoleInLog);
+}
+
+fn expectFound(ctx: anytype, wanted: anyerror) !void {
+    var report: shakedown.EveryFaultReport = .{};
+    defer report.deinit();
+    var options = sweep;
+    options.diagnostics = &report;
+    try expect.failure(error.CheckFailed, shakedown.everyCrash(t.allocator, ctx, options));
+    try expect.equal(wanted, report.failure.?.err);
+}
+
+test "an error from the class function fails the sweep at its crash point" {
+    const Erring = struct {
+        under: Indexed = .{},
+        pub fn setUp(s: *@This(), sim: *shakedown.Sim) !void {
+            try s.under.setUp(sim);
+        }
+        pub fn run(s: *@This(), io: Io) !void {
+            try s.under.run(io);
+        }
+        pub fn recover(s: *@This(), io: Io, gpa: std.mem.Allocator) !void {
+            try s.under.recover(io, gpa);
+        }
+        pub fn check(s: *@This(), io: Io, gpa: std.mem.Allocator) !void {
+            try s.under.check(io, gpa);
+        }
+        pub fn class(_: *const @This(), path: []const u8, bytes: []const u8) !?u64 {
+            if (!std.mem.eql(u8, path, "log.index")) return null;
+            return if (Indexed.believed(bytes)) error.CannotTell else 0;
+        }
+    };
+    var ctx: Erring = .{};
+    try expectFound(&ctx, error.CannotTell);
+}

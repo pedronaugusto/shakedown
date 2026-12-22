@@ -140,6 +140,12 @@ pub const EveryFaultReport = struct {
     /// them: with `promised`, those met again under a new promise, and
     /// without it, every one met again.
     rejudged: u64 = 0,
+    /// everyCrash, for a context with `class`: the crash states of every
+    /// point, each combination of bytes one, before the classes merged them.
+    /// A point past its bound adds those it had come to.
+    unmerged: u64 = 0,
+    /// everyCrash, for a context with `class`: what the classes made of them.
+    classed: u64 = 0,
     /// everyFault: calls a faulted run made as the clean run did, before its
     /// fault's step, that were still waiting when the fault fired, so their
     /// outcomes were not compared (an accept, a read another task waits on).
