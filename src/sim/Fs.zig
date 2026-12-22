@@ -90,6 +90,19 @@ pub fn failReads(fs: *Fs, path: []const u8, offset: u64, len: u32) StorageError!
 pub fn misdirectNextWrite(fs: *Fs, path: []const u8, to_offset: u64) StorageError!void {
     return fs.model.misdirectNextWrite(path, to_offset);
 }
+/// The rates storage faults are drawn at from here on, in place of
+/// `Options.faults`: every field, so `.{}` ends them all. Called from the code
+/// under test, at the same point of each run, it aims a fault at a part of
+/// it. It changes nothing on the disk, a fault already drawn stays, and no
+/// snapshot holds it. `Sim.settle` ends the rates set here too.
+///
+/// An operating system may drop the pages a sync failed to write and take
+/// them for written, so that the next sync comes back clean over data that is
+/// lost. That is `lost_write_per_million` at 1_000_000 around the writes, and
+/// a sync made to fail after them.
+pub fn setFaults(fs: *Fs, rates: Faults) void {
+    fs.model.options.faults = rates;
+}
 /// Raw durability for seams: a device flush covers earlier writeouts on this disk.
 /// Made by a simulated task, it is a step of the run like any `Io` call: a
 /// place the schedule may switch, a crash point, and a record in the trace.

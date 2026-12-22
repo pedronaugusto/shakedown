@@ -718,7 +718,10 @@ never stores: reads return it until a crash drops the cache, and no sync makes
 it durable. `sync_lie_per_million` makes a `data` or `full` sync return success
 and do only what a writeout does: an OS crash keeps what it covered, power loss
 need not, and the next honest sync on the disk persists it. Each is a choice on the tape, so `check` shrinks a failure to the faults
-it needs and `SHAKEDOWN_TAPE` replays them. All are off by default.
+it needs and `SHAKEDOWN_TAPE` replays them. All are off by default. `fs.setFaults(rates)`
+changes the rates during a run, to aim a fault at a part of it: every write lost
+between two calls, and the sync after them made to fail, is an operating system that
+drops the pages it could not write and answers the next sync clean.
 
 `corpus.entry` builds one length-prefixed entry for `std.testing.Smith`'s slice
 draws, `corpus.entries` a whole fuzz corpus of them, and `corpus.encode` a whole

@@ -42,7 +42,7 @@ crash may keep. Device faults are one model with two ways to drive it. A test
 names a file and a range (`corrupt`, `failReads`, `misdirectNextWrite`), or
 `Fs.Options.faults` sets a chance in a million for each kind, and the calls
 the code under test makes through the simulation's `Io` draw them from the
-run's source. Either way they go through the same three operations: invert a
+run's source. `Fs.setFaults` changes those chances during a run. Either way they go through the same three operations: invert a
 range in both images, mark a range unreadable, land a write elsewhere. A drawn
 fault is a choice on the tape. A failing case therefore shrinks to the faults it
 needs and replays them, and a choice of 0 is always no fault. Setup and the

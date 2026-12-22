@@ -1322,6 +1322,64 @@ test "Fs a lost write reads back until a crash, no sync makes it durable, and a 
     try bytesEqual(fs, "file", "nld\x00\x00\x00\x00");
 }
 
+test "Fs setFaults aims lost writes at a part of a run: a failed sync loses them, and one made again proves nothing" {
+    const Work = struct {
+        fn run(io: Io, fs: *Sim.Fs, written_again: bool) !void {
+            const file = try Io.Dir.cwd().createFile(io, "data", .{ .read = true });
+            defer file.close(io);
+            try file.writePositionalAll(io, "before ", 0);
+            fs.setFaults(.{ .lost_write_per_million = 1_000_000 });
+            try file.writePositionalAll(io, "during ", 7);
+            fs.setFaults(.{});
+            try expect.failure(error.InputOutput, file.sync(io));
+            // The cache still holds it, and the next sync has nothing to say.
+            var read: [7]u8 = undefined;
+            try expect.equal(@as(usize, 7), try file.readPositionalAll(io, &read, 7));
+            try t.expectEqualStrings("during ", &read);
+            if (written_again) try file.writePositionalAll(io, &read, 7);
+            try file.writePositionalAll(io, "after", 14);
+            try file.sync(io);
+            try fs.flushDir(Io.Dir.cwd().handle, .full);
+        }
+    };
+    for ([_]bool{ false, true }, [_][]const u8{ "before \x00\x00\x00\x00\x00\x00\x00after", "before during after" }) |written_again, left| {
+        const sim = try Sim.init(t.allocator, .{
+            .faults = &.{.{ .at = .{ .nth = .{ .call = .fileSync, .n = 1 } }, .fault = .{ .fail = error.InputOutput } }},
+            .watchdog = null,
+        });
+        defer sim.deinit();
+        try t.expect(sim.run(Work.run, .{ sim.io(), sim.fs(), written_again }) == .finished);
+        try bytesEqual(sim.fs(), "data", "before during after");
+        try sim.fs().crash(.lose_all);
+        try bytesEqual(sim.fs(), "data", left);
+    }
+}
+
+test "Fs settle ends the storage faults a run set for itself" {
+    const Writer = struct {
+        fn run(io: Io, fs: *Sim.Fs) !void {
+            fs.setFaults(.{ .misdirect_per_million = 1_000_000 });
+            const file = try Io.Dir.cwd().createFile(io, "records", .{ .read = true });
+            defer file.close(io);
+            while (true) {
+                try file.writePositionalAll(io, "first", 0);
+                try file.writePositionalAll(io, "again", 512);
+                var first: [5]u8 = undefined;
+                var again: [5]u8 = undefined;
+                _ = try file.readPositional(io, &.{&first}, 0);
+                _ = try file.readPositional(io, &.{&again}, 512);
+                if (std.mem.eql(u8, &first, "first") and std.mem.eql(u8, &again, "again")) return;
+                try io.sleep(.fromSeconds(1), .awake);
+            }
+        }
+    };
+    const sim = try Sim.init(t.allocator, .{ .watchdog = null });
+    defer sim.deinit();
+    try sim.start(Writer.run, .{ sim.io(), sim.fs() });
+    try expect.equal(null, sim.runFor(.fromSeconds(10)));
+    try t.expect(try sim.settle(.{ .within = .fromSeconds(10) }) == .live);
+}
+
 test "Fs a lying sync drawn from a seed loses a synced record at power loss, found, shrunk and replayed" {
     try foundShrunkReplayed(Durable(.{ .sync_lie_per_million = 100_000 }).property, Durable(.{}).property, error.AcknowledgedLost, 1);
 }
