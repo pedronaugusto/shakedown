@@ -283,12 +283,97 @@ pub const CrashContext = struct {
         _ = gpa;
         ctx.recovered += 1;
     }
+    /// Either file will do at any point.
+    pub fn promised(_: *const CrashContext) u64 {
+        return 0;
+    }
     pub fn check(_: *CrashContext, io: Io, gpa: std.mem.Allocator) !void {
         const bytes = try Io.Dir.cwd().readFileAlloc(io, "dest", gpa, .limited(32));
         defer gpa.free(bytes);
         try t.expect(std.mem.eql(u8, bytes, "old") or std.mem.eql(u8, bytes, "new"));
     }
 };
+/// A file replaced by a rename whose directory `synced` makes durable or not,
+/// as the run says once it has `returned`: after a call that changed the
+/// storage, or with `reads` after one that did not.
+fn Replaced(comptime synced: bool, comptime reads: bool) type {
+    return struct {
+        const Self = @This();
+        fs: *Sim.Fs = undefined,
+        returned: bool = false,
+
+        pub fn setUp(ctx: *Self, sim: *Sim) !void {
+            ctx.* = .{ .fs = sim.fs() };
+            try ctx.fs.write("dest", "old");
+        }
+        pub fn run(ctx: *Self, io: Io) !void {
+            const cwd = Io.Dir.cwd();
+            const file = try cwd.createFile(io, "temp", .{});
+            defer file.close(io);
+            try file.writePositionalAll(io, "new", 0);
+            try file.sync(io);
+            try cwd.rename("temp", cwd, "dest", io);
+            if (synced) try ctx.fs.flushDir(cwd.handle, .full);
+            if (reads) _ = Io.Clock.Timestamp.now(io, .awake);
+            ctx.returned = true;
+        }
+        pub fn recover(_: *Self, _: Io, _: std.mem.Allocator) !void {}
+        pub fn check(ctx: *Self, io: Io, gpa: std.mem.Allocator) !void {
+            const bytes = try Io.Dir.cwd().readFileAlloc(io, "dest", gpa, .limited(8));
+            defer gpa.free(bytes);
+            if (std.mem.eql(u8, bytes, "new")) return;
+            try t.expectEqualStrings("old", bytes);
+            if (ctx.returned) return error.PromiseBroken;
+        }
+    };
+}
+
+/// `Inner`, which says what it has promised.
+fn Declaring(comptime Inner: type) type {
+    return struct {
+        inner: Inner = .{},
+
+        pub fn setUp(ctx: *@This(), sim: *Sim) !void {
+            try ctx.inner.setUp(sim);
+        }
+        pub fn run(ctx: *@This(), io: Io) !void {
+            try ctx.inner.run(io);
+        }
+        pub fn recover(ctx: *@This(), io: Io, gpa: std.mem.Allocator) !void {
+            try ctx.inner.recover(io, gpa);
+        }
+        pub fn check(ctx: *@This(), io: Io, gpa: std.mem.Allocator) !void {
+            try ctx.inner.check(io, gpa);
+        }
+        pub fn promised(ctx: *const @This()) u64 {
+            return @intFromBool(ctx.inner.returned);
+        }
+    };
+}
+
+test "a state accepted before a call returned is judged again after it, and the loss of what was promised is found" {
+    // `reads`: the point after the return has the storage of the one before.
+    inline for (.{ false, true }) |reads| {
+        const Lost = Replaced(false, reads);
+        const Kept = Replaced(true, reads);
+        var runs: [2]u64 = undefined;
+        inline for (.{ Lost, Declaring(Lost) }, .{ Kept, Declaring(Kept) }, &runs) |Losing, Keeping, *made| {
+            var losing: Losing = .{};
+            var report: shakedown.EveryFaultReport = .{};
+            try expect.failure(error.CheckFailed, shakedown.everyCrash(t.allocator, &losing, .{ .sim = .{ .watchdog = null }, .diagnostics = &report }));
+            defer report.deinit();
+            try expect.equal(error.PromiseBroken, report.failure.?.err);
+
+            var keeping: Keeping = .{};
+            const kept = try shakedown.everyCrash(t.allocator, &keeping, .{ .sim = .{ .watchdog = null } });
+            try t.expect(kept.rejudged > 0);
+            made.* = kept.runs;
+        }
+        // Saying what was promised makes only the repeats go.
+        try t.expect(runs[1] < runs[0]);
+    }
+}
+
 test "Fs everyCrash sweeps call boundaries and recovery on fresh schedulers" {
     var ctx: CrashContext = .{};
     const report = try shakedown.everyCrash(t.allocator, &ctx, .{ .sim = .{ .watchdog = null }, .max_states = 64 });
@@ -299,6 +384,7 @@ test "Fs everyCrash sweeps call boundaries and recovery on fresh schedulers" {
     // Before the temporary file is made and after the rename is synced,
     // every point leaves a state another point left: each is recovered once.
     try t.expect(report.repeated > 0);
+    try expect.equal(0, report.rejudged);
 }
 test "Fs everyCrash shards: contiguous ranges that tile the points, together recovering every state the whole sweep does" {
     const Shard = shakedown.EveryCrashOptions.Shard;

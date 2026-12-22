@@ -132,9 +132,14 @@ pub const EveryFaultReport = struct {
     runs: u64 = 0,
     /// everyCrash: crash points at which the state bound stopped exploration.
     bounded: u64 = 0,
-    /// everyCrash: crash states an earlier point already recovered, whose
-    /// recovery is not made again: a state recovers as it did.
+    /// everyCrash: crash states whose recovery is not made again: this point
+    /// recovered them, or, for a context with `promised`, an earlier one
+    /// that had promised the same.
     repeated: u64 = 0,
+    /// everyCrash: crash states recovered again since an earlier point left
+    /// them: with `promised`, those met again under a new promise, and
+    /// without it, every one met again.
+    rejudged: u64 = 0,
     /// everyFault: calls a faulted run made as the clean run did, before its
     /// fault's step, that were still waiting when the fault fired, so their
     /// outcomes were not compared (an accept, a read another task waits on).

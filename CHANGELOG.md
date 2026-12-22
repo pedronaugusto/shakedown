@@ -8,6 +8,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `everyCrash` takes what a run has promised from a context that declares `promised(ctx) u64`, and recovers a state once for each number: the speed of recovering a state once, for a context that says what its `check` compares. `EveryFaultReport.rejudged` counts the states recovered again since an earlier crash point left them.
 - `Sim.Fs.setFaults(rates)`: changes the rates storage faults are drawn at during a run, so a test can aim one at a part of it, such as the writes a failed sync loses. They could be given for the whole simulation alone.
 - `EveryFaultOptions.silent_peer`: `everyFault` also tries, at every network read and accept, a peer that says nothing from there on, and at a read one that gives half of what it gave and then nothing, on that connection alone. `run` must end within the virtual time given. A run that waits for ever is a `CheckFailed` with `error.Deadlock` in the report, one past the bound with `error.TimeLimit`, and the test does not hang. It needs `EveryFaultOptions.sim` (`error.NoVirtualTime` without one). `Injected.silent` tells `check` of it. Null, the default, tries none.
 - `expectReader(gpa, ctx, expected, options)`: holds an implementation of `std.Io.Reader` to what std's functions over it count on. A fresh reader for each run gives `expected` through `stream`, `readSliceShort`, `peek`, `take`, `takeDelimiterInclusive`, `takeDelimiterExclusive`, `takeDelimiter`, `discard` and `discardShort`, over buffers of 0, 1 and more bytes (`ReaderOptions.buffers`), with delimiters past the buffer, from a source that gives one byte at a time, to the end and past it. `error.ContractBroken` comes with a `ReaderReport` naming the call, the buffer and the place in the stream; a reader that gives more than its limit or nothing for ever is reported, where std asserts or waits. `ReaderOptions.reserved` is what a reader keeps of its buffer, as a decompressor its window.
@@ -20,6 +21,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- `everyCrash` recovers at each crash point every state the point can leave. It recovered a state once, at the first point that left it, so a state that was right before a call returned was not judged again after it: a `check` that compares the disk with what has returned (`error.NotDurable` once a write is acknowledged) passed over a missing sync. Sweeps make more recoveries; a slow one declares `promised`.
 - `IoFault.short`, `EveryFaultOptions.short` and the README say what `short(0)` is on a network read: the peer's close, where std's `net.Stream.Reader` ends the stream. On a write and on a streaming read of a file it is no progress.
 - `gen.any` writes the sentinel of an array whose type names one. It was left `undefined`.
 

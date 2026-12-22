@@ -693,7 +693,12 @@ counted and without a stack trace per allocation (`alloc.Untraced`), and
 `recover` and `check` are handed an allocator of the recovery's own: what they
 allocate they free. A leak fails the sweep with `error.Leaked` at its crash
 point, after the point runs again on traced allocators whose report names each
-leaked block. `max_states` bounds images per point; the returned report's
+leaked block. Every point's states are recovered, those an earlier point left too,
+since `check` may judge them otherwise by then: the old file is right while a write
+is under way and a loss once it has returned. A context whose sweep is too slow for
+that declares `promised(ctx) u64`, a number that changes whenever what `check` would
+accept does, such as how many writes have returned; a state is then recovered once
+for each number. The report's `rejudged` counts the states recovered again. `max_states` bounds images per point; the returned report's
 `bounded` count says how many points exceeded it. `shard` explores one of `count`
 contiguous ranges of the points, so a long operation's sweep runs as several
 tests; a range keeps together the points that leave the same states, so shards

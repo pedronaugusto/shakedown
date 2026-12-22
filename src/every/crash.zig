@@ -41,7 +41,7 @@ pub const Report = reports.EveryFaultReport;
 pub const Error = Sim.InitError || error{ OutOfMemory, Nondeterministic, CheckFailed, TooManySteps, FileSystemDisabled };
 
 /// ctx: setUp(ctx, sim), run(ctx, io), recover(ctx, io, gpa),
-/// check(ctx, io, gpa), optionally tearDown(ctx). A crash abandons tasks
+/// check(ctx, io, gpa), optionally tearDown(ctx) and promised(ctx). A crash abandons tasks
 /// without executing defers; own application heap state in ctx and release
 /// it in tearDown. What `run` allocates comes from `sim.allocator()`, taken
 /// in setUp.
@@ -56,14 +56,26 @@ pub const Error = Sim.InitError || error{ OutOfMemory, Nondeterministic, CheckFa
 /// is made again on traced allocators, whose report names each leaked block.
 /// Recovery runs on a fresh scheduler with the crashed storage. The returned
 /// bounded count makes an incomplete exploration visible to the caller.
-/// A state is recovered once: one an earlier crash point left (the same
-/// tree, `Sim.Fs.Snapshot.digest`) is counted in `repeated` and not
-/// recovered again, since recovery sees nothing but that storage. `recover`
-/// and `check` are judged once per distinct state, so they must not count
-/// on being called once per crash point. A point whose storage is the
-/// previous point's (a call between them that changed nothing on disk or in
-/// the journal) leaves the same states, so they are not drawn again: they
-/// are counted in `repeated` as drawing them would have counted them.
+/// A point recovers each state it can leave once (the same tree,
+/// `Sim.Fs.Snapshot.digest`), and a later point that can leave it too
+/// recovers it again: what `check` compares it with may have changed. The
+/// old file is a state to accept while a write is under way, and a loss
+/// once the write has returned.
+///
+/// A context that declares `promised(ctx) u64` says what that is: a number
+/// that differs wherever `check` would judge one storage differently, such
+/// as how many writes have returned. It is asked where the run stopped. A
+/// state is then recovered once for each number, by the first point to leave
+/// it, and counted in `repeated` at every other. A point with the storage
+/// and the number of the one before it (a call between them that changed
+/// nothing on disk or in the journal) leaves the same states, so they are
+/// not drawn again: they are counted in `repeated` as drawing them would
+/// have counted them. A number that leaves out something `check` compares
+/// hides what depends on it. One for a check that looks at the storage alone
+/// is a constant.
+///
+/// `rejudged` counts the states recovered again since an earlier point left
+/// them.
 pub fn everyCrash(gpa: std.mem.Allocator, ctx: anytype, options: EveryCrashOptions) Error!Report {
     return (try sweepAll(gpa, ctx, options, true)).report;
 }
@@ -120,10 +132,12 @@ fn sweepFrom(gpa: std.mem.Allocator, clean_memory: std.mem.Allocator, ctx: anyty
     @memset(prior, null);
     var sweep: Sweep = .{ .gpa = gpa, .options = options, .config = config, .baseline = clean.trace().records(), .report = .{ .steps = clean.steps(), .runs = 1 }, .prior = prior, .current = current, .skip = skip };
     defer sweep.recovered.deinit(gpa);
+    defer sweep.met.deinit(gpa);
     // The first point is before call 1; the last is after the root returned.
     const points = options.shard.range(sweep.report.steps + 1);
     for (@intCast(points.first)..@intCast(points.end)) |point| {
         @memset(sweep.current, null);
+        if (comptime !promises(@TypeOf(ctx))) sweep.recovered.clearRetainingCapacity();
         const syncs = try sweep.point(ctx, point, null, 0);
         for (1..@as(usize, @min(syncs, options.lying_syncs)) + 1) |lies| _ = try sweep.point(ctx, point, @intCast(syncs - lies), lies);
         std.mem.swap([]?Sweep.Seen, &sweep.prior, &sweep.current);
@@ -188,7 +202,11 @@ const Sweep = struct {
     config: Sim.Options,
     baseline: []const Trace(Sim.Event).Record,
     report: Report,
-    recovered: std.AutoHashMapUnmanaged(u128, void) = .empty,
+    /// The states recovered so far: this point's, and with `promised` those
+    /// of every point.
+    recovered: std.AutoHashMapUnmanaged(State, void) = .empty,
+    /// Every storage recovered so far, whatever was promised.
+    met: std.AutoHashMapUnmanaged(u128, void) = .empty,
     /// What the previous point's run of each lie count left, and this point's.
     prior: []?Seen,
     current: []?Seen,
@@ -197,9 +215,12 @@ const Sweep = struct {
     /// Whether such a run draws no state.
     skip: bool,
 
-    /// A run's storage (`Model.stateDigest`), how many states it drew, and
-    /// whether it reached `max_states`.
-    const Seen = struct { storage: u128, states: u32, bounded: bool };
+    /// A disk image, and what the run that left it had promised.
+    const State = struct { storage: u128, promised: u64 };
+
+    /// A run's storage (`Model.stateDigest`), what it had promised, how many
+    /// states it drew, and whether it reached `max_states`.
+    const Seen = struct { storage: u128, promised: u64, states: u32, bounded: bool };
 
     /// Runs the operation to `point` and recovers each image its disk may
     /// crash to, its syncs from `lie_from` on lying, the point's run `slot`
@@ -249,9 +270,11 @@ const Sweep = struct {
         defer images.deinit();
         const storage = try stopped.fs().model.stateDigest(&images);
         const syncs = stopped.fs().model.syncs;
-        // The previous point's storage: the same crash states, each recovered
-        // or found repeated there, so each is a repeat here.
-        if (sweep.skip and !loud) if (sweep.prior[slot]) |seen| if (seen.storage == storage) {
+        const promised: u64 = if (comptime promises(@TypeOf(ctx))) ctx.promised() else 0;
+        // The previous point's storage and promise: the same crash states,
+        // each recovered or found repeated there, so each is a repeat here.
+        // Where nothing says what was promised, no point repeats another.
+        if (comptime promises(@TypeOf(ctx))) if (sweep.skip and !loud) if (sweep.prior[slot]) |seen| if (seen.storage == storage and seen.promised == promised) {
             sweep.report.repeated += seen.states;
             if (seen.bounded) sweep.report.bounded += 1;
             sweep.current[slot] = seen;
@@ -271,9 +294,12 @@ const Sweep = struct {
             }
             count += 1;
             const digest = try snap.digest(&images);
-            if (!loud and (try sweep.recovered.getOrPut(sweep.gpa, digest)).found_existing) {
-                sweep.report.repeated += 1;
-                continue;
+            if (!loud) {
+                if ((try sweep.recovered.getOrPut(sweep.gpa, .{ .storage = digest, .promised = promised })).found_existing) {
+                    sweep.report.repeated += 1;
+                    continue;
+                }
+                if ((try sweep.met.getOrPut(sweep.gpa, digest)).found_existing) sweep.report.rejudged += 1;
             }
             var recovery_options = sweep.options.sim;
             recovery_options.faults = &.{};
@@ -289,10 +315,14 @@ const Sweep = struct {
                 return fail(sweep.gpa, sweep.options, recovery, sweep.report, sweep.injectedAt(at), err);
             }
         }
-        sweep.current[slot] = .{ .storage = storage, .states = count, .bounded = bounded };
+        sweep.current[slot] = .{ .storage = storage, .promised = promised, .states = count, .bounded = bounded };
         return syncs;
     }
 };
+/// Whether the context says what its `check` compares a state with.
+fn promises(comptime Ctx: type) bool {
+    return @hasDecl(@typeInfo(Ctx).pointer.child, "promised");
+}
 fn setup(ctx: anytype, sim: *Sim) Error!void {
     ctx.setUp(sim) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
@@ -337,6 +367,9 @@ test "a crash point whose storage is the previous point's draws no state, and th
         }
         pub fn recover(ctx: *@This(), _: Io, _: std.mem.Allocator) !void {
             ctx.recovered += 1;
+        }
+        pub fn promised(_: *const @This()) u64 {
+            return 0;
         }
         /// Every state passes: what is compared is the sweep's report, and a lying sync may leave
         /// either file's bytes behind.
