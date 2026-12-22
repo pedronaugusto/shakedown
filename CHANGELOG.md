@@ -19,6 +19,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `expect.wellFormed(value)`: every array and slice in `value` is followed by the sentinel its type names, and every slice and single pointer is aligned as its type says. `expect.equalDeep` compares elements, as std's does, and sees neither.
 - `gen.any` draws single pointers, each pointing to a drawn value allocated from `gpa`, and slices whose type names an alignment, allocated with it. Both were compile errors. An optional pointer is null where values nest too deep for lists, so a type that recurs through one ends.
 
+### Changed
+
+- Development on airlock 0.8.3.
+
 ### Fixed
 
 - `everyCrash` recovers at each crash point every state the point can leave. It recovered a state once, at the first point that left it, so a state that was right before a call returned was not judged again after it: a `check` that compares the disk with what has returned (`error.NotDurable` once a write is acknowledged) passed over a missing sync. Sweeps make more recoveries; a slow one declares `promised`.
