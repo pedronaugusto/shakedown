@@ -963,6 +963,9 @@ const Asks = struct {
     const How = enum {
         /// Gives each read a second, and fails when one takes longer.
         gives_up,
+        /// Gives each read a second, and asks once more, on a new connection,
+        /// when one takes longer.
+        asks_anew,
         /// Waits for each read as long as it takes.
         waits,
         /// Gives each read an hour.
@@ -974,6 +977,13 @@ const Asks = struct {
     pub fn setUp(_: *Asks, _: *FaultIo) !void {}
 
     pub fn run(a: *Asks, io: Io) !void {
+        a.ask(io) catch |err| {
+            if (a.how != .asks_anew or err != error.Timeout) return err;
+            try a.ask(io);
+        };
+    }
+
+    fn ask(a: *Asks, io: Io) !void {
         const pair = try Io.net.Socket.createPair(io, .{});
         const near: Io.net.Stream = .{ .socket = pair[0] };
         defer near.close(io);
@@ -981,7 +991,7 @@ const Asks = struct {
         defer far.cancel(io) catch {}; // an answer cut off is the asker's to judge
         try write(io, near, "ping");
         const patience: Io.Timeout = switch (a.how) {
-            .gives_up, .never_gives_up => .{ .duration = .{ .raw = .fromSeconds(1), .clock = .awake } },
+            .gives_up, .asks_anew, .never_gives_up => .{ .duration = .{ .raw = .fromSeconds(1), .clock = .awake } },
             .waits => .none,
             .waits_long => .{ .duration = .{ .raw = .fromSeconds(3600), .clock = .awake } },
         };
@@ -1028,9 +1038,10 @@ const Asks = struct {
         return (try batch.next().?.result.net_read).data_len;
     }
 
-    pub fn check(_: *Asks, _: Io, result: anyerror!void, injected: ?shakedown.Injected) !void {
+    pub fn check(a: *Asks, _: Io, result: anyerror!void, injected: ?shakedown.Injected) !void {
         const fault = injected orelse return result;
         try testing.expect(fault.silent and fault.call == .net_read);
+        if (a.how == .asks_anew) return result;
         try expect.failure(error.Timeout, result);
     }
 
@@ -1056,6 +1067,15 @@ test "code that times out its reads ends within its bound, whichever read its pe
     var asks: Asks = .{ .how = .gives_up };
     const done = try asks.sweep(.fromSeconds(5), &report);
     // One read on each side: the peer silent there, and after half.
+    try expect.equal(@as(u64, 5), done.runs);
+    try expect.equal(@as(u32, 4), asks.timeouts);
+}
+
+test "a peer is silent on its own connection alone, so code that asks again on a new one is answered" {
+    var report: shakedown.EveryFaultReport = .{};
+    defer report.deinit();
+    var asks: Asks = .{ .how = .asks_anew };
+    const done = try asks.sweep(.fromSeconds(5), &report);
     try expect.equal(@as(u64, 5), done.runs);
     try expect.equal(@as(u32, 4), asks.timeouts);
 }
