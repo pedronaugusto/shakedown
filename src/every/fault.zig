@@ -9,6 +9,11 @@
 //! wrong call. Every run's `io.random` draws from the same seed, so a
 //! name drawn from it is the same in every run.
 //!
+//! A network peer can also say nothing at all, and code that waits on it
+//! needs a timeout of its own. Asked to (`EveryFaultOptions.silent_peer`),
+//! the sweep makes the peer silent at each read and accept, and the
+//! operation must still end.
+//!
 //! A context that can write its object's state down (`writeState`) has two
 //! promises more checked of every call its fault failed: it left the state
 //! as it was, and made again on the same object it succeeds.
@@ -85,6 +90,21 @@ pub const EveryFaultOptions = struct {
     /// machine's and a faulted run may part from the clean one for that
     /// alone; other seeds explore other orders. Null runs on `base`.
     sim: ?Sim.Options = null,
+    /// Also tries a silent peer, at every network read and accept of the clean
+    /// run, and `run` must then end within this much virtual time, counted
+    /// from its start: a result or an error, for `check` to judge. Two runs at
+    /// a read, `Injected.fault` naming the first call's: `stall`, a peer that
+    /// says nothing; and `short(half)`, one that gives half of what it gave
+    /// the clean run and nothing after (one byte where the trace does not say
+    /// how much that was, as for a read in a `Batch`). One at an accept: no
+    /// one connects. Every later read of that connection, or accept on that
+    /// listener, waits too, until a cancel or its own timeout ends the wait;
+    /// other connections go on, a new one to the same peer included. A run that
+    /// waits for ever fails as `error.Deadlock`, one past the bound as
+    /// `error.TimeLimit`; neither hangs the test. It needs `sim`, whose time
+    /// is virtual: without one the sweep fails as `error.NoVirtualTime`
+    /// before a run is made. Null tries none.
+    silent_peer: ?Io.Duration = null,
 };
 
 /// Why `everyFault` failed: a run failed its check (or its `setUp`, or what
@@ -94,7 +114,14 @@ pub const EveryFaultOptions = struct {
 pub const EveryFaultError = error{ OutOfMemory, Nondeterministic, CheckFailed, TooManySteps };
 
 /// The fault a run injected, and where.
-pub const Injected = struct { step: u64, call: IoCall, fault: IoFault };
+pub const Injected = struct {
+    step: u64,
+    call: IoCall,
+    fault: IoFault,
+    /// The peer was silent after it: every later call like it on the same
+    /// connection, or listener, stalled (`EveryFaultOptions.silent_peer`).
+    silent: bool = false,
+};
 
 /// What `everyFault` did: the clean run's steps, the runs made and, when
 /// one failed, how.
@@ -197,6 +224,10 @@ pub const EveryFaultReport = struct {
 /// waiting then is excused its outcome and counted in `excused`.
 pub fn everyFault(gpa: Allocator, base: Io, ctx: anytype, options: EveryFaultOptions) EveryFaultError!EveryFaultReport {
     if (!options.shard.valid()) return error.CheckFailed;
+    if (options.silent_peer != null and options.sim == null) {
+        if (options.diagnostics) |d| d.* = .{ .failure = .{ .injected = null, .err = error.NoVirtualTime, .trace = "" } };
+        return error.CheckFailed;
+    }
     var report: EveryFaultReport = .{};
     const clean_run = try Run.init(gpa, base, options, &report, .all, &.{});
     defer clean_run.deinit();
@@ -218,13 +249,25 @@ pub fn everyFault(gpa: Allocator, base: Io, ctx: anytype, options: EveryFaultOpt
         if (record.step < swept.first or record.step >= swept.end) continue;
         for (candidates(ctx, options, record, &faults)) |fault| {
             const injected: Injected = .{ .step = record.step, .call = record.event.call, .fault = fault };
-            const mode: IoTrace.Mode = if (options.trace == .off) .{ .last = 1 } else options.trace;
-            const run = try Run.init(gpa, base, options, &report, mode, &.{.{ .at = .{ .step = record.step }, .fault = fault }});
-            defer run.deinit();
-            try run.once(gpa, ctx, options, &report, .{ .faulted = .{ .injected = injected, .clean = by_step, .clean_run = clean } });
+            try inject(gpa, base, ctx, options, &report, .{ .injected = injected, .clean = by_step, .clean_run = clean });
+        }
+        for (silences(options, record, &faults)) |fault| {
+            const injected: Injected = .{ .step = record.step, .call = record.event.call, .fault = fault, .silent = true };
+            try inject(gpa, base, ctx, options, &report, .{ .injected = injected, .clean = by_step, .clean_run = clean });
         }
     }
     return report;
+}
+
+/// A fresh run with `faulted`'s fault at its step, and its peer silent from
+/// there on when it is to be.
+fn inject(gpa: Allocator, base: Io, ctx: anytype, options: EveryFaultOptions, report: *EveryFaultReport, faulted: Faulted) EveryFaultError!void {
+    const injected = faulted.injected;
+    const mode: IoTrace.Mode = if (options.trace == .off) .{ .last = 1 } else options.trace;
+    const run = try Run.init(gpa, base, options, report, mode, &.{.{ .at = .{ .step = injected.step }, .fault = injected.fault }});
+    defer run.deinit();
+    if (injected.silent) run.fio.silencePeer();
+    try run.once(gpa, ctx, options, report, .{ .faulted = faulted });
 }
 
 /// One run's `Io`: a `FaultIo` over the base, or the fault part of a fresh
@@ -244,7 +287,7 @@ const Run = struct {
         const sim = Sim.init(gpa, config) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             // A one-entry plan built from a call's own fault always applies.
-            error.FaultNotInErrorSet, error.FaultNotApplicable => unreachable, // unreachable: candidates checks every fault
+            error.FaultNotInErrorSet, error.FaultNotApplicable => unreachable, // unreachable: candidates and silences check every fault
             // The simulation's own options cannot be met: no run is made.
             error.ExecutorUnavailable, error.InvalidLink, error.InvalidSchedule => {
                 if (options.diagnostics) |d| d.* = .{ .runs = report.runs, .failure = .{ .injected = null, .err = err, .trace = "" } };
@@ -264,14 +307,14 @@ const Run = struct {
     /// simulation ends otherwise (a deadlock, a stuck task, a call it does
     /// not model) fails the whole as `CheckFailed`, named by its outcome.
     fn once(r: Run, gpa: Allocator, ctx: anytype, options: EveryFaultOptions, report: *EveryFaultReport, kind: Kind) EveryFaultError!void {
-        const sim = r.sim orelse return onceOn(gpa, ctx, r.fio, r.fio.io(), r.fio.io(), options, report, kind);
+        const sim = r.sim orelse return onceOn(gpa, ctx, r.fio, r.fio.io(), null, options, report, kind);
         var verdict: EveryFaultError!void = {};
         const Root = struct {
-            fn root(g: Allocator, c: @TypeOf(ctx), fio: *FaultIo, io: Io, judged: Io, o: EveryFaultOptions, into: *EveryFaultReport, k: Kind, out: *(EveryFaultError!void)) void {
-                out.* = onceOn(g, c, fio, io, judged, o, into, k);
+            fn root(g: Allocator, c: @TypeOf(ctx), fio: *FaultIo, on: *Sim, o: EveryFaultOptions, into: *EveryFaultReport, k: Kind, out: *(EveryFaultError!void)) void {
+                out.* = onceOn(g, c, fio, on.io(), on, o, into, k);
             }
         };
-        const err: anyerror = switch (sim.run(Root.root, .{ gpa, ctx, r.fio, sim.io(), sim.unfaultedIo(), options, report, kind, &verdict })) {
+        const err: anyerror = switch (sim.run(Root.root, .{ gpa, ctx, r.fio, sim, options, report, kind, &verdict })) {
             .finished => return verdict,
             .step_limit => return error.TooManySteps,
             .failed => |err| err,
@@ -325,10 +368,13 @@ fn writesState(comptime Ctx: type) bool {
 /// One run: set up, run, check, tear down. `check` judges the run before
 /// `tearDown` releases what it left, and `tearDown` follows every run whose
 /// `setUp` succeeded, the failing ones included. With `writeState`, a run its
-/// fault failed is held to the state before it, then made again.
-fn onceOn(gpa: Allocator, ctx: anytype, fio: *FaultIo, io: Io, judged: Io, options: EveryFaultOptions, report: *EveryFaultReport, kind: Kind) EveryFaultError!void {
+/// fault failed is held to the state before it, then made again. `sim` is the
+/// simulation it is made on, if it is.
+fn onceOn(gpa: Allocator, ctx: anytype, fio: *FaultIo, io: Io, sim: ?*Sim, options: EveryFaultOptions, report: *EveryFaultReport, kind: Kind) EveryFaultError!void {
     const stated = comptime writesState(@TypeOf(ctx));
+    const judged = if (sim) |s| s.unfaultedIo() else io;
     const faulted = kind.fault();
+    const silent = if (faulted) |f| f.injected.silent else false;
     report.runs += 1;
     ctx.setUp(fio) catch |err| {
         if (options.diagnostics) |d| d.* = .{ .runs = report.runs, .failure = .{ .injected = null, .err = err, .trace = "" } };
@@ -346,7 +392,9 @@ fn onceOn(gpa: Allocator, ctx: anytype, fio: *FaultIo, io: Io, judged: Io, optio
             .faulted => {},
         }
     }
+    if (silent) sim.?.boundTime(options.silent_peer); // `everyFault` refuses a silent peer without a simulation
     const result = ctx.run(io);
+    if (silent) sim.?.boundTime(null);
     if (stated) switch (kind) {
         .clean => |swept| swept.end = fio.steps().peek(),
         .faulted => {},
@@ -356,10 +404,12 @@ fn onceOn(gpa: Allocator, ctx: anytype, fio: *FaultIo, io: Io, judged: Io, optio
     if (fio.faultsNotMade() != 0) return error.OutOfMemory;
     var injected = if (faulted) |f| f.injected else null;
     if (faulted) |f| {
-        if (divergence(f.clean, fio, f.injected.step, &report.excused)) |at| {
+        if (divergence(f.clean, fio, f.injected, &report.excused)) |at| {
             return failWith(gpa, options, fio, f.clean_run, "", report.*, .{ .injected = injected, .err = error.Nondeterministic, .difference = at, .trace = "" });
         }
         if (!landed(f.clean, fio, f.injected.step)) injected = null;
+        // The peer is heard again: what follows the call has no fault.
+        if (silent) fio.setPlan(&.{}) catch |err| return outOfMemory(err);
     }
     // What the fault failed, and `writeState` lets be judged further.
     const failed = if (stated) injected != null and std.meta.isError(result) else false;
@@ -487,9 +537,26 @@ fn candidates(ctx: anytype, options: EveryFaultOptions, record: IoTrace.Record, 
     return buffer[0..len];
 }
 
+/// The ways a peer falls silent at `record`'s call, into `buffer`: saying
+/// nothing, and saying half of what it said. A read in a `Batch` is recorded
+/// before it is made, so its bytes are not known.
+fn silences(options: EveryFaultOptions, record: IoTrace.Record, buffer: *[max_faults]IoFault) []const IoFault {
+    if (options.silent_peer == null) return &.{};
+    const call = record.event.call;
+    switch (call) {
+        .net_read, .net_receive, .netAccept => {},
+        else => return &.{},
+    }
+    buffer[0] = .stall;
+    // A datagram comes whole or not at all, as a connection does.
+    if (call != .net_read or record.event.outcome == .err) return buffer[0..1];
+    buffer[1] = .{ .short = @intCast(std.math.clamp(record.event.outcome.ok / 2, 1, std.math.maxInt(u32))) }; // safe: clamped
+    return buffer[0..2];
+}
+
 /// Where a faulted run parted from the clean run before its fault, as the
 /// index of its first record that differs, or null when it did not. The
-/// fault must have fired at `step`. Up to it the faulted run makes exactly
+/// fault must have fired at its step. Up to it the faulted run makes exactly
 /// the clean run's calls: a call at every step the clean run made one, the
 /// same call with the same arguments. A call that returned before the fault
 /// fired returned as it did in the clean run. Only a call still waiting when
@@ -497,12 +564,14 @@ fn candidates(ctx: anytype, options: EveryFaultOptions, record: IoTrace.Record, 
 /// outcome, and counted in `excused`. Records are compared by step, not by
 /// position: a call returns when it returns, so a fault that ends a waiting
 /// call early moves its record, and nothing else.
-fn divergence(clean: []const Entry, faulted: *FaultIo, step: u64, excused: *u64) ?u64 {
+fn divergence(clean: []const Entry, faulted: *FaultIo, injected: Injected, excused: *u64) ?u64 {
+    const step = injected.step;
     const theirs = faulted.trace().entriesKept() orelse return 0;
     const fired = faulted.fired();
     if (fired.len == 0 or fired[0].step != step) return theirs.len;
-    // What returned before the fault's own record had returned when it fired.
-    const fault_at = for (theirs, 0..) |e, i| {
+    // What returned before the fault's own record had returned when it fired,
+    // unless the fault is a stall, whose record comes when the stall ends.
+    const fault_at: u64 = if (injected.fault == .stall) faulted.returnedBefore() else for (theirs, 0..) |e, i| {
         if (e.step == step) break i;
     } else theirs.len;
     var made: u64 = 0;
@@ -572,6 +641,6 @@ fn outOfMemory(err: FaultIo.InitError) EveryFaultError {
     return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         // A one-entry plan built from a call's own fault always applies.
-        error.FaultNotInErrorSet, error.FaultNotApplicable => unreachable, // unreachable: candidates checks every fault
+        error.FaultNotInErrorSet, error.FaultNotApplicable => unreachable, // unreachable: candidates and silences check every fault
     };
 }

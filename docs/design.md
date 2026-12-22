@@ -415,6 +415,30 @@ and `check` make through an `Io` that counts them. `writeState` is called before
 `run` in every run, the clean one too, so what it calls takes the same steps in
 each. A context without `writeState` is swept over every step of the clean run.
 
+## A silent peer
+
+An error, a short read and a cancel all come back to the code under test. A peer that
+says nothing does not, and code that never thought of it passes every other fault. So
+`everyFault` can make one, from the parts that were there: the `stall` fault, which
+waits until a cancel, and the simulation's time, in which an hour's patience is read
+at once and a wait nothing will end is a deadlock.
+
+The silence is one connection's: from the faulted call on, calls like it on the same
+handle stall. Stalling every read of the run would also silence the test's own server,
+which often runs beside the client under the same `FaultIo`, and would fail a client
+that rightly tries again on a new connection. Half an answer first is the case a
+timeout on the first byte alone misses. The bound covers `run` and nothing else: it is
+lifted, with the silence, before `writeState`, `check`, the call made again and
+`tearDown`.
+
+A stalled call's record is made when its stall ends, after calls that ended meanwhile
+because of it: the sleep of a timeout beside the read, say. So the sweep asks the
+`FaultIo` what had returned when the fault fired, and holds only that to the clean run.
+
+It is asked for and not a default: it needs a simulation, only the caller knows how
+long the call may take, and code that leaves its timeouts to its own caller is not
+wrong.
+
 ## Growth
 
 `expectGrowth` compares a function with itself on a larger input, never with a

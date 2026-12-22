@@ -193,6 +193,14 @@ pub fn unfaultedIo(s: *Sim) Io {
     return s.coreIo();
 }
 
+/// Internal: the run ends as `time_limit` where `.awake` would pass `within`
+/// from now, or `Options.max_time` when that is sooner; null lifts the bound.
+/// `everyFault` holds a run to it whose peer is silent.
+pub fn boundTime(s: *Sim, within: ?Io.Duration) void {
+    const awake = nanoseconds.Reading(Core).fromRaw(s.core.clocks[@backingInt(Core.Kept.awake)]);
+    s.core.bound = if (within) |d| awake.saturatingAdd(nanoseconds.span(d)).raw() else null;
+}
+
 fn coreIo(s: *Sim) Io {
     return .{ .userdata = &s.core.context, .vtable = &calls.vtable };
 }

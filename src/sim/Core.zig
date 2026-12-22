@@ -102,6 +102,9 @@ steps: u64 = 0,
 clocks: [3]i64,
 /// `.awake` when the simulation began, for `Options.max_time`.
 start: i64,
+/// `.awake` the run may not pass either, while a driver sets one
+/// (`Sim.boundTime`).
+bound: ?i64 = null,
 timers: [3]Timers = .{ .{}, .{}, .{} },
 timer_seq: u64 = 0,
 
@@ -873,7 +876,8 @@ fn next(c: *Core) ?*Task {
                 c.moveTo(c.until);
                 return null;
             }
-            if (nanoseconds.Span.fromRaw(at -| c.start).compare(nanoseconds.span(c.options.max_time)) == .gt) {
+            const past_bound = if (c.bound) |bound| at > bound else false;
+            if (past_bound or nanoseconds.Span.fromRaw(at -| c.start).compare(nanoseconds.span(c.options.max_time)) == .gt) {
                 c.outcome = .time_limit;
                 return null;
             }

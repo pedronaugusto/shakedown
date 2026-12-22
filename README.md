@@ -288,6 +288,25 @@ pub fn writeState(ctx: *Ctx, io: Io, w: *Io.Writer) !void {
 }
 ```
 
+`options.silent_peer` also tries a network peer that falls silent, which returns no
+error: only a timeout of the code's own ends a wait on it. At each read the clean run
+made, one run gives nothing and one gives half of what came (one byte for a read in a
+`Batch`), and every later read of that connection waits; at each accept no one
+connects. The value is how much virtual time `run` may take, so it needs
+`options.sim`. A run that waits for ever fails as `Deadlock` and one past the bound as
+`TimeLimit`, neither of them a test that hangs. `check` judges a run that ended, with
+`Injected.silent` set.
+
+```zig
+test "a request ends within ten seconds, whenever its server falls silent" {
+    var request: Request = .{};
+    _ = try shakedown.everyFault(testing.allocator, testing.io, &request, .{
+        .sim = .{},
+        .silent_peer = .fromSeconds(10),
+    });
+}
+```
+
 ### Properties
 
 Every random decision draws from a `Source`, as an integer below a bound, and a

@@ -952,3 +952,253 @@ test "a cancel the failed call puts back does not cancel the call made again" {
     try expect.equal(@as(u64, 1), report.retried);
     try expect.equal(@as(u32, 1), puts_back.canceled);
 }
+
+// A peer that falls silent.
+
+/// Asks the other end of a connection and reads the four bytes it answers.
+const Asks = struct {
+    how: How,
+    timeouts: u32 = 0,
+
+    const How = enum {
+        /// Gives each read a second, and fails when one takes longer.
+        gives_up,
+        /// Waits for each read as long as it takes.
+        waits,
+        /// Gives each read an hour.
+        waits_long,
+        /// Gives each read a second, and makes it again when it takes longer.
+        never_gives_up,
+    };
+
+    pub fn setUp(_: *Asks, _: *FaultIo) !void {}
+
+    pub fn run(a: *Asks, io: Io) !void {
+        const pair = try Io.net.Socket.createPair(io, .{});
+        const near: Io.net.Stream = .{ .socket = pair[0] };
+        defer near.close(io);
+        var far = try io.concurrent(answer, .{ io, Io.net.Stream{ .socket = pair[1] } });
+        defer far.cancel(io) catch {}; // an answer cut off is the asker's to judge
+        try write(io, near, "ping");
+        const patience: Io.Timeout = switch (a.how) {
+            .gives_up, .never_gives_up => .{ .duration = .{ .raw = .fromSeconds(1), .clock = .awake } },
+            .waits => .none,
+            .waits_long => .{ .duration = .{ .raw = .fromSeconds(3600), .clock = .awake } },
+        };
+        var reply: [4]u8 = undefined;
+        var len: usize = 0;
+        while (len < reply.len) {
+            const n = readWithin(io, near, reply[len..], patience) catch |err| {
+                if (err != error.Timeout) return err;
+                a.timeouts += 1;
+                if (a.how == .never_gives_up) continue;
+                return err;
+            };
+            if (n == 0) return error.Closed;
+            len += n;
+        }
+        try testing.expectEqualStrings("pong", &reply);
+    }
+
+    fn answer(io: Io, far: Io.net.Stream) !void {
+        defer far.close(io);
+        var request: [4]u8 = undefined;
+        var len: usize = 0;
+        while (len < request.len) {
+            var data = [_][]u8{request[len..]};
+            const n = try far.read(io, &data);
+            if (n == 0) return error.Closed;
+            len += n;
+        }
+        try write(io, far, "pong");
+    }
+
+    fn write(io: Io, stream: Io.net.Stream, bytes: []const u8) !void {
+        const n = try (try io.operate(.{ .net_write = .{ .socket_handle = stream.socket.handle, .header = bytes, .data = &.{} } })).net_write;
+        try expect.equal(bytes.len, n);
+    }
+
+    fn readWithin(io: Io, stream: Io.net.Stream, buffer: []u8, patience: Io.Timeout) !usize {
+        var data = [_][]u8{buffer};
+        var storage: [1]Io.Operation.Storage = undefined;
+        var batch: Io.Batch = .init(&storage);
+        defer batch.cancel(io);
+        batch.addAt(0, .{ .net_read = .{ .socket_handle = stream.socket.handle, .data = &data } });
+        try batch.awaitConcurrent(io, patience);
+        return (try batch.next().?.result.net_read).data_len;
+    }
+
+    pub fn check(_: *Asks, _: Io, result: anyerror!void, injected: ?shakedown.Injected) !void {
+        const fault = injected orelse return result;
+        try testing.expect(fault.silent and fault.call == .net_read);
+        try expect.failure(error.Timeout, result);
+    }
+
+    pub fn tearDown(_: *Asks) void {}
+
+    /// The sweep with silent peers alone, `run` given `within`.
+    fn sweep(a: *Asks, within: ?Io.Duration, report: *shakedown.EveryFaultReport) shakedown.EveryFaultError!shakedown.EveryFaultReport {
+        return shakedown.everyFault(testing.allocator, testing.io, a, .{
+            .errors = &.{},
+            .short = false,
+            .cancel = false,
+            .alloc = false,
+            .diagnostics = report,
+            .sim = .{ .schedule = .fifo, .watchdog = null },
+            .silent_peer = within,
+        });
+    }
+};
+
+test "code that times out its reads ends within its bound, whichever read its peer falls silent at" {
+    var report: shakedown.EveryFaultReport = .{};
+    defer report.deinit();
+    var asks: Asks = .{ .how = .gives_up };
+    const done = try asks.sweep(.fromSeconds(5), &report);
+    // One read on each side: the peer silent there, and after half.
+    try expect.equal(@as(u64, 5), done.runs);
+    try expect.equal(@as(u32, 4), asks.timeouts);
+}
+
+test "code that waits for its peer without end is found, and so is code that waits past its bound" {
+    for ([_]struct { how: Asks.How, err: anyerror }{
+        .{ .how = .waits, .err = error.Deadlock },
+        .{ .how = .waits_long, .err = error.TimeLimit },
+        .{ .how = .never_gives_up, .err = error.TimeLimit },
+    }) |case| {
+        var report: shakedown.EveryFaultReport = .{};
+        defer report.deinit();
+        var asks: Asks = .{ .how = case.how };
+        try expect.failure(error.CheckFailed, asks.sweep(.fromSeconds(5), &report));
+        const failure = report.failure.?;
+        try expect.equal(case.err, failure.err);
+        try testing.expect(failure.injected.?.silent);
+        try testing.expect(failure.injected.?.fault == .stall);
+        try expect.equal(shakedown.IoCall.net_read, failure.injected.?.call);
+    }
+}
+
+test "a silent peer is tried where asked for, and only on a simulation" {
+    var report: shakedown.EveryFaultReport = .{};
+    defer report.deinit();
+    var asks: Asks = .{ .how = .waits };
+    const done = try asks.sweep(null, &report);
+    try expect.equal(@as(u64, 1), done.runs);
+    var on_base: shakedown.EveryFaultReport = .{};
+    defer on_base.deinit();
+    try expect.failure(error.CheckFailed, shakedown.everyFault(testing.allocator, testing.io, &asks, .{ .silent_peer = .fromSeconds(5), .diagnostics = &on_base }));
+    try expect.equal(error.NoVirtualTime, on_base.failure.?.err);
+    try expect.equal(@as(u64, 0), on_base.runs);
+}
+
+/// Takes one connection, or gives up after a second: the accept runs beside
+/// a sleep, which ends before the silent accept is called off.
+const Takes = struct {
+    const Raced = union(enum) { gave_up: Io.Cancelable!void, taken: Io.net.Server.AcceptError!Io.net.Stream };
+
+    pub fn setUp(_: *Takes, _: *FaultIo) !void {}
+
+    pub fn run(_: *Takes, io: Io) !void {
+        const address = try Io.net.IpAddress.parseIp4("127.0.0.1", 80);
+        var server = try address.listen(io, .{});
+        defer server.deinit(io);
+        const client = try address.connect(io, .{ .mode = .stream });
+        defer client.close(io);
+        var buffer: [2]Raced = undefined;
+        var race: Io.Select(Raced) = .init(io, &buffer);
+        defer while (race.cancel()) |late| switch (late) {
+            .gave_up => {},
+            .taken => |taken| if (taken) |stream| stream.close(io) else |_| {}, // called off
+        };
+        try race.concurrent(.gave_up, Io.sleep, .{ io, .fromSeconds(1), .awake });
+        try race.concurrent(.taken, Io.net.Server.accept, .{ &server, io });
+        switch (try race.await()) {
+            .gave_up => |slept| {
+                try slept;
+                return error.Timeout;
+            },
+            .taken => |taken| {
+                const stream = try taken;
+                stream.close(io);
+            },
+        }
+    }
+
+    pub fn check(_: *Takes, _: Io, result: anyerror!void, injected: ?shakedown.Injected) !void {
+        const fault = injected orelse return result;
+        try testing.expect(fault.silent and fault.call == .netAccept and fault.fault == .stall);
+        try expect.failure(error.Timeout, result);
+    }
+
+    pub fn tearDown(_: *Takes) void {}
+};
+
+test "an accept no one connects to is called off by a sleep beside it, which is no nondeterminism" {
+    var report: shakedown.EveryFaultReport = .{};
+    defer report.deinit();
+    var takes: Takes = .{};
+    const done = shakedown.everyFault(testing.allocator, testing.io, &takes, .{
+        .errors = &.{},
+        .short = false,
+        .cancel = false,
+        .alloc = false,
+        .diagnostics = &report,
+        .sim = .{ .schedule = .fifo, .watchdog = null },
+        .silent_peer = .fromSeconds(5),
+    }) catch |err| {
+        if (report.failure) |f| std.debug.print("{t} at {any}, first difference {any}\n{s}\n", .{ f.err, f.injected, f.difference, f.trace });
+        return err;
+    };
+    try expect.equal(@as(u64, 2), done.runs);
+    // The sleep's end, where the clean run canceled it, was excused.
+    try testing.expect(done.excused > 0);
+}
+
+/// One call on a connection `setUp` made: takes the greeting, or fails and
+/// leaves it to be taken. It holds the call made again to a peer heard again.
+const Greeted = struct {
+    pair: ?[2]Io.net.Socket = null,
+    io: Io = undefined,
+    greeted: bool = false,
+
+    pub fn setUp(g: *Greeted, fio: *FaultIo) !void {
+        g.io = fio.io();
+        g.greeted = false;
+        g.pair = try Io.net.Socket.createPair(g.io, .{});
+        try Asks.write(g.io, .{ .socket = g.pair.?[1] }, "hi");
+    }
+
+    pub fn run(g: *Greeted, io: Io) !void {
+        var greeting: [2]u8 = undefined;
+        const patience: Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(1), .clock = .awake } };
+        const n = try Asks.readWithin(io, .{ .socket = g.pair.?[0] }, &greeting, patience);
+        if (n > 0) g.greeted = true;
+    }
+
+    pub fn writeState(g: *Greeted, _: Io, w: *Io.Writer) !void {
+        try w.print("greeted {}", .{g.greeted});
+    }
+
+    pub fn check(g: *Greeted, _: Io, result: anyerror!void, injected: ?shakedown.Injected) !void {
+        if (result) |_| try testing.expect(g.greeted) else |err| if (injected == null or err != error.Timeout) return err;
+    }
+
+    pub fn tearDown(g: *Greeted) void {
+        for (g.pair.?) |socket| socket.close(g.io);
+    }
+};
+
+test "a call that timed out on a silent peer is made again with the peer heard" {
+    var greeted: Greeted = .{};
+    const done = try shakedown.everyFault(testing.allocator, testing.io, &greeted, .{
+        .errors = &.{},
+        .short = false,
+        .cancel = false,
+        .alloc = false,
+        .sim = .{ .schedule = .fifo, .watchdog = null },
+        .silent_peer = .fromSeconds(1),
+    });
+    // Silent at once, the call fails and is made again; after half, it is greeted.
+    try expect.equal(@as(u64, 3), done.runs);
+    try expect.equal(@as(u64, 1), done.retried);
+}

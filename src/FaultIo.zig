@@ -83,6 +83,22 @@ const Rearmed = aegis.units.Count(Held, u32);
 const BatchCount = aegis.units.Count(Batched, usize);
 const Unmade = aegis.units.Count(enum { faults }, u32);
 
+/// A peer that says nothing more: every call like the one it fell silent at,
+/// on the same handle.
+const Silence = union(enum) {
+    off,
+    /// Begins with the next planned fault that lands.
+    awaited,
+    on: struct { call: IoCall, handle: i64 },
+
+    fn covers(s: Silence, call: IoCall, handle: i64) bool {
+        return switch (s) {
+            .off, .awaited => false,
+            .on => |peer| peer.call == call and peer.handle == handle,
+        };
+    }
+};
+
 /// What the lock guards.
 const Locked = struct {
     trace: IoTrace,
@@ -91,6 +107,11 @@ const Locked = struct {
     entries: []IoPlan.Entry = &.{},
     counters: []u32 = &.{},
     fired_storage: []IoPlan.Fired = &.{},
+    /// How many calls the trace held when the plan's first entry fired.
+    returned_before: u64 = 0,
+    /// Whose calls stall, unplanned: after `silencePeer`, the peer of the
+    /// next call a planned fault lands on.
+    silence: Silence = .off,
     /// What the plan, the trace, the paths and the seed need watched.
     watched: Calls = .empty,
     /// The calls the plan may fire on.
@@ -278,6 +299,7 @@ pub fn setPlan(f: *FaultIo, entries: []const IoPlan.Entry) InitError!void {
         .counters = counters,
         .fired = fired_list,
     });
+    s.silence = .off;
     s.planned = planned;
     s.watched = planned;
     if (f.options.trace != .off) s.watched = .full;
@@ -404,6 +426,24 @@ pub fn fired(f: *FaultIo) []const IoPlan.Fired {
     var held = f.acquire();
     defer held.deinit(f.base);
     return held.value().plan.fired();
+}
+
+/// Internal: from the next planned fault on, its peer is silent: every later
+/// call like the one it lands on, on the same handle, stalls. For a
+/// `FaultIo` that traces, which sees every call; `setPlan` ends it.
+pub fn silencePeer(f: *FaultIo) void {
+    var held = f.acquire();
+    defer held.deinit(f.base);
+    held.value().silence = .awaited;
+}
+
+/// Internal: how many calls had returned, and were in the trace, when the
+/// plan's first entry fired. A stalled call's own record comes when a cancel
+/// ends it, after whatever returned meanwhile.
+pub fn returnedBefore(f: *FaultIo) u64 {
+    var held = f.acquire();
+    defer held.deinit(f.base);
+    return held.value().returned_before;
 }
 
 /// Forgets counts, steps, the trace and the plan's matches; keeps the plan
@@ -611,9 +651,12 @@ fn decide(f: *FaultIo, call: IoCall, subject: IoEvent.Subject) Decision {
 
 fn decideLocked(f: *FaultIo, s: *Locked, call: IoCall, subject: IoEvent.Subject) Decision {
     const step = f.steps_.take();
+    if (s.silence.covers(call, subject.handle)) return .{ .step = step, .fault = .stall };
     if (!s.planned.contains(call)) return .{ .step = step, .fault = null };
     const fault = s.plan.decideAt(step, call, subject.path) orelse return .{ .step = step, .fault = null };
+    if (s.plan.firedCount() == 1) s.returned_before = s.trace.len();
     fault.check(call) catch return .{ .step = step, .fault = null };
+    if (s.silence == .awaited) s.silence = .{ .on = .{ .call = call, .handle = subject.handle } };
     return .{ .step = step, .fault = fault };
 }
 
