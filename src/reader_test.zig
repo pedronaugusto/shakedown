@@ -160,7 +160,7 @@ const Planted = struct {
 
     fn stream(r: *Io.Reader, w: *Io.Writer, limit: Io.Limit) Io.Reader.StreamError!usize {
         const p = of(r);
-        const rest = text[p.at .. if (p.mistake == .ends_early) text.len - 1 else text.len];
+        const rest = text[p.at..if (p.mistake == .ends_early) text.len - 1 else text.len];
         if (rest.len == 0) switch (p.mistake) {
             .never_ends => return 0,
             .begins_again => {
