@@ -142,6 +142,8 @@ pub const EveryFaultReport = struct {
     rejudged: u64 = 0,
     /// everyCrash, for a context with `class`: the crash states of every
     /// point, each combination of bytes one, before the classes merged them.
+    /// Two files of the same bytes that a path may lead to count apart, which
+    /// `runs` counts once.
     /// A point past its bound adds those it had come to.
     unmerged: u64 = 0,
     /// everyCrash, for a context with `class`: what the classes made of them.

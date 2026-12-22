@@ -18,11 +18,14 @@ fn drawn(fs: *Model, random: std.Random) !void {
     try fs.write("a", "old");
     try fs.mkdir("d");
     const files = [_][]const u8{ "a", "b", "d/c" };
+    // Where time moves a call leaves the times of a file or a directory pending too.
+    const moves = random.uintLessThan(u8, 3) == 0;
     var steps: u32 = 0;
     while (steps < 8) : (steps += 1) {
         var units: usize = 0;
         for (fs.root.pending.items) |r| units += if (r.op.effect == .write) 2 else 1;
-        if (units >= 6) break;
+        if (units >= @as(usize, if (moves) 4 else 6)) break;
+        if (moves) fs.at = .fromNanoseconds(steps + 1);
         const name = files[random.uintLessThan(usize, files.len)];
         switch (random.uintLessThan(u8, 6)) {
             0, 1 => {
@@ -36,7 +39,7 @@ fn drawn(fs: *Model, random: std.Random) !void {
                 fs.setLength(id, random.uintLessThan(u64, 4)) catch continue;
             },
             else => {
-                const id = fs.resolve(0, name, true) catch continue;
+                const id = if (random.uintLessThan(u8, 3) == 0) 0 else fs.resolve(0, name, true) catch continue;
                 fs.flushInode(id, if (random.boolean()) .barrier else .writeout) catch continue;
             },
         }
@@ -101,8 +104,41 @@ fn standing(gpa: std.mem.Allocator, snap: Model.Snapshot) !Model.Snapshot.Conten
     return contents;
 }
 
+/// `digest`, and which inode each path of `snap` leads to.
+fn byInode(snap: Model.Snapshot, digest: u128) u128 {
+    const entries = snap.root.entries.items;
+    var sum: u128 = 0;
+    for (entries) |e| {
+        // `d` is as deep as the paths of these disks go.
+        const reached = e.parent == 0 or for (entries) |above| {
+            if (above.parent == 0 and above.inode == e.parent) break true;
+        } else false;
+        if (!reached) continue;
+        var h: Model.Snapshot.Digest = .{};
+        h.update(std.mem.asBytes(&e.parent));
+        h.update(std.mem.asBytes(&e.inode));
+        h.update(e.name.bytes);
+        sum +%= h.final(); // The entries come in any order.
+    }
+    var h: Model.Snapshot.Digest = .{};
+    h.update(std.mem.asBytes(&digest));
+    h.update(std.mem.asBytes(&sum));
+    return h.final();
+}
+
+/// Whether a file of `snap` has two paths.
+fn hasLinked(snap: Model.Snapshot) bool {
+    const entries = snap.root.entries.items;
+    for (entries, 0..) |e, i| for (entries[0..i]) |other| if (e.inode == other.inode) return true;
+    return false;
+}
+
 test "the states of a context that classes no bytes are every state the disk could come back in" {
     const gpa = t.allocator;
+    // What the disks were to have among them, counted so that none is tried in name alone.
+    var linked: u32 = 0;
+    var timed: u32 = 0;
+    var fewer: u32 = 0;
     for (0..200) |seed| for ([_]Model.Durability{ .strict, .ordered_metadata }) |durability| {
         var source: Source = try .init(gpa, .{ .prng = seed });
         defer source.deinit();
@@ -110,18 +146,27 @@ test "the states of a context that classes no bytes are every state the disk cou
         const fs = try Model.init(gpa, &source, .{ .sector = 2, .durability = durability });
         defer fs.deinit();
         try drawn(fs, prng.random());
+        for (fs.root.pending.items) |r| if (r.op.effect == .metadata) {
+            timed += 1;
+            break;
+        };
 
         var images: Model.ImageDigests = .init(gpa);
         defer images.deinit();
         var wanted: Digests = .empty;
         defer wanted.deinit(gpa);
+        var apart: Digests = .empty;
+        defer apart.deinit(gpa);
         var merged: Digests = .empty;
         defer merged.deinit(gpa);
         var every = try fs.crashStates(std.math.maxInt(u32));
         defer every.deinit();
         while (try every.next()) |snap| {
             defer snap.deinit();
-            try wanted.put(gpa, try snap.digest(&images), {});
+            const digest = try snap.digest(&images);
+            try wanted.put(gpa, digest, {});
+            try apart.put(gpa, byInode(snap, digest), {});
+            linked += @intFromBool(hasLinked(snap));
             var contents = try standing(gpa, snap);
             defer contents.deinit(gpa);
             try merged.put(gpa, try snap.digestAs(&images, &contents), {});
@@ -134,7 +179,7 @@ test "the states of a context that classes no bytes are every state the disk cou
         defer found.deinit(gpa);
         try expectSame(wanted, found);
         // Two inodes with the same bytes at one path are counted apart.
-        try t.expect(states.unmerged >= wanted.count());
+        try expect.equal(@as(u64, apart.count()), states.unmerged);
 
         const sorted: Sorted = .{};
         var classed: ClassedStates(*const Sorted) = try .init(fs, &sorted, &images, std.math.maxInt(u32));
@@ -143,7 +188,32 @@ test "the states of a context that classes no bytes are every state the disk cou
         defer kept.deinit(gpa);
         try expectSame(merged, kept);
         try expect.equal(states.unmerged, classed.unmerged);
+        fewer += @intFromBool(kept.count() < found.count());
     };
+    try t.expect(linked > 0 and timed > 0 and fewer > 0);
+}
+
+test "the root's own times are told apart where a barrier ties them to its names" {
+    const gpa = t.allocator;
+    var source: Source = try .init(gpa, .{ .prng = 0 });
+    defer source.deinit();
+    const fs = try Model.init(gpa, &source, .{ .sector = 2 });
+    defer fs.deinit();
+    fs.at = .fromNanoseconds(1);
+    _ = try fs.openOrCreate(0, "b", .default_file, false);
+    try fs.flushInode(0, .barrier);
+    _ = try fs.openOrCreate(0, "c", .default_file, false);
+    var images: Model.ImageDigests = .init(gpa);
+    defer images.deinit();
+    const alone: Alone = .{};
+    var states: ClassedStates(*const Alone) = try .init(fs, &alone, &images, 64);
+    defer states.deinit();
+    var found = try digests(gpa, &states);
+    defer found.deinit(gpa);
+    // The first name and the root's times, either, both or neither, and the
+    // second name once both are there.
+    try expect.equal(@as(u32, 5), found.count());
+    try expect.equal(@as(u64, 5), states.unmerged);
 }
 
 test "a file with two paths, or with a sector that cannot be read, is not classed" {
@@ -187,7 +257,6 @@ const Indexed = struct {
     acknowledged: usize = 0,
     /// Lines that may be gone though they were: a cut has begun.
     cut: bool = false,
-    recovered: u64 = 0,
 
     const Mistake = enum {
         none,
@@ -240,6 +309,7 @@ const Indexed = struct {
         s.acknowledged = 1;
         for (1..3) |n| try log.writePositionalAll(io, &line(n, 'b'), n * line_len);
         try log.sync(io);
+        s.cut = false;
         s.acknowledged = 3;
         try writeIndex(io, 3 * line_len, true, 'b');
     }
@@ -258,8 +328,7 @@ const Indexed = struct {
         try s.fs.flushDir(cwd.handle, .full);
     }
 
-    pub fn recover(s: *@This(), io: Io, gpa: std.mem.Allocator) !void {
-        s.recovered += 1;
+    pub fn recover(_: *@This(), io: Io, gpa: std.mem.Allocator) !void {
         const cwd = Io.Dir.cwd();
         const log = try cwd.readFileAlloc(io, "log", gpa, .limited(64));
         defer gpa.free(log);
@@ -326,41 +395,122 @@ const Classed = struct {
 
 const sweep: shakedown.EveryCrashOptions = .{ .sim = .{ .watchdog = null, .fs = .{ .sector = 4 } }, .max_states = 4096 };
 
+/// What a crash before call `point + 1` comes to, worked out from the calls. A
+/// close is two of them: it wakes who waits for the file's lock.
+fn verdict(mistake: Indexed.Mistake, point: u64) ?anyerror {
+    return switch (mistake) {
+        .none => null,
+        // Calls 14 and 15 write the two lines and 16 syncs them; the index of
+        // the lines before is back wherever its removal, call 13, is lost.
+        .cut_first => switch (point) {
+            0...14 => null,
+            // It is believed over the second line alone, before both.
+            15 => error.HoleInLog,
+            else => error.IndexOfOtherLines,
+        },
+        // The index is whole once call 7 has written its end.
+        .unsynced => if (point < 7) null else error.HoleInLog,
+    };
+}
+
 test "a sweep with classes passes and fails at the crash points the sweep of every state does" {
     for ([_]Indexed.Mistake{ .none, .cut_first, .unsynced }) |mistake| {
         var counted: Indexed = .{ .mistake = mistake };
         // The first point is before the first call; the last is after the run returned.
         const points = try stepsOf(&counted) + 1;
-        var failed: u32 = 0;
-        var every_recovered: u64 = 0;
-        var classed_recovered: u64 = 0;
+        try expect.equal(@as(u32, switch (mistake) {
+            .none => 25,
+            .cut_first => 24,
+            .unsynced => 12,
+        }), points);
+        var unmerged: u64 = 0;
+        var merged: u64 = 0;
         for (0..points) |point| {
+            var every_report: shakedown.EveryFaultReport = .{};
+            defer every_report.deinit();
+            var classed_report: shakedown.EveryFaultReport = .{};
+            defer classed_report.deinit();
             var one = sweep;
             one.shard = .{ .index = @intCast(point), .count = points };
             var every: Indexed = .{ .mistake = mistake };
             var classed: Classed = .{ .under = .{ .mistake = mistake } };
+            one.diagnostics = &every_report;
             const a = shakedown.everyCrash(t.allocator, &every, one);
+            one.diagnostics = &classed_report;
             const b = shakedown.everyCrash(t.allocator, &classed, one);
-            every_recovered += every.recovered;
-            classed_recovered += classed.under.recovered;
-            if (a) |report| {
-                const with = try b;
-                try expect.equal(@as(u64, 0), report.bounded);
-                try expect.equal(@as(u64, 0), with.bounded);
-                // What a point repeats differs only in files no path reaches.
-                try expect.equal(report.runs - 1, with.unmerged);
-                try expect.equal(with.runs - 1, with.classed);
-            } else |err| {
-                try expect.equal(error.CheckFailed, err);
+            if (verdict(mistake, point)) |wanted| {
+                try expect.failure(error.CheckFailed, a);
                 try expect.failure(error.CheckFailed, b);
-                failed += 1;
+                for ([_]*const shakedown.EveryFaultReport{ &every_report, &classed_report }) |report| {
+                    try expect.equal(wanted, report.failure.?.err);
+                    const at: ?u64 = if (report.failure.?.injected) |injected| injected.step else null;
+                    try expect.equal(@as(?u64, if (point + 1 < points) point + 1 else null), at);
+                }
+                continue;
             }
+            const report = try a;
+            const with = try b;
+            try expect.equal(@as(u64, points), report.steps + 1);
+            try expect.equal(@as(u64, 0), report.bounded);
+            try expect.equal(@as(u64, 0), with.bounded);
+            // The clean run is one of `runs`. No point that passes leaves two
+            // files of the same bytes for one path, which `unmerged` tells apart.
+            try expect.equal(report.runs - 1, with.unmerged);
+            try expect.equal(with.runs - 1, with.classed);
+            unmerged += with.unmerged;
+            merged += with.classed;
         }
+        // By hand, each point's: the first lines and their sync, their index,
+        // its removal and the cut and the other lines, and the index of those.
+        // An index is not there, refused or whole.
         if (mistake == .none) {
-            try expect.equal(@as(u32, 0), failed);
-            try t.expect(classed_recovered < every_recovered);
-        } else try t.expect(failed > 0 and failed < points);
+            const lines = 1 + 1 + 2 + 4 + 8 + 1;
+            const cut = 1 + 2 + 1 + 2 + 4 + 1;
+            try expect.equal(@as(u64, lines + (2 + 3 + 4 * 9) + cut + (2 + 3 + 5 * 9)), unmerged);
+            try expect.equal(@as(u64, lines + (2 + 2 + 4 * 3) + cut + (2 + 2 + 5 * 3)), merged);
+        }
     }
+}
+
+test "a sweep with classes and promises counts every point's states, and those past the bound" {
+    const Promised = struct {
+        under: Classed = .{},
+        pub fn setUp(s: *@This(), sim: *shakedown.Sim) !void {
+            try s.under.setUp(sim);
+        }
+        pub fn run(s: *@This(), io: Io) !void {
+            try s.under.run(io);
+        }
+        pub fn recover(s: *@This(), io: Io, gpa: std.mem.Allocator) !void {
+            try s.under.recover(io, gpa);
+        }
+        pub fn check(s: *@This(), io: Io, gpa: std.mem.Allocator) !void {
+            try s.under.check(io, gpa);
+        }
+        pub fn class(s: *const @This(), path: []const u8, bytes: []const u8) !?u64 {
+            return s.under.class(path, bytes);
+        }
+        pub fn promised(s: *const @This()) u64 {
+            return s.under.under.acknowledged * 2 + @intFromBool(s.under.under.cut);
+        }
+    };
+    var ctx: Promised = .{};
+    const report = try shakedown.everyCrash(t.allocator, &ctx, sweep);
+    // As the sweep of each point by itself counts them.
+    try expect.equal(@as(u64, 119), report.unmerged);
+    try expect.equal(@as(u64, 63), report.classed);
+    try expect.equal(report.classed, report.runs - 1 + report.repeated);
+    try t.expect(report.repeated > 0);
+    try expect.equal(@as(u64, 0), report.bounded);
+
+    var faulty: Promised = .{ .under = .{ .under = .{ .mistake = .cut_first } } };
+    try expectFound(&faulty, sweep, error.HoleInLog, 16);
+
+    // Twelve points have more than two states.
+    var two = sweep;
+    two.max_states = 2;
+    var short: Classed = .{};
+    try expect.equal(@as(u64, 12), (try shakedown.everyCrash(t.allocator, &short, two)).bounded);
 }
 
 /// The calls a clean run of `ctx` makes.
@@ -379,21 +529,29 @@ fn stepsOf(ctx: *Indexed) !u32 {
 
 test "a sweep with classes finds an index of the lines a cut took, back beside those written since" {
     var ctx: Classed = .{ .under = .{ .mistake = .cut_first } };
-    try expectFound(&ctx, error.HoleInLog);
+    // Before the new lines' sync one of them alone may be there, under an
+    // index that is believed; that is found first.
+    try expectFound(&ctx, sweep, error.HoleInLog, 16);
+    // After it they all are, and what is wrong is the index alone.
+    var synced = sweep;
+    synced.shard = .{ .index = 16, .count = 24 };
+    try expectFound(&ctx, synced, error.IndexOfOtherLines, 17);
 }
 
 test "a sweep with classes finds an index that says its log was synced when it was not" {
     var ctx: Classed = .{ .under = .{ .mistake = .unsynced } };
-    try expectFound(&ctx, error.HoleInLog);
+    try expectFound(&ctx, sweep, error.HoleInLog, 8);
 }
 
-fn expectFound(ctx: anytype, wanted: anyerror) !void {
+/// Sweeps `ctx`, which must fail as `wanted` first at the crash before call `step`.
+fn expectFound(ctx: anytype, options: shakedown.EveryCrashOptions, wanted: anyerror, step: u64) !void {
     var report: shakedown.EveryFaultReport = .{};
     defer report.deinit();
-    var options = sweep;
-    options.diagnostics = &report;
-    try expect.failure(error.CheckFailed, shakedown.everyCrash(t.allocator, ctx, options));
+    var told = options;
+    told.diagnostics = &report;
+    try expect.failure(error.CheckFailed, shakedown.everyCrash(t.allocator, ctx, told));
     try expect.equal(wanted, report.failure.?.err);
+    try expect.equal(step, report.failure.?.injected.?.step);
 }
 
 test "an error from the class function fails the sweep at its crash point" {
@@ -417,5 +575,6 @@ test "an error from the class function fails the sweep at its crash point" {
         }
     };
     var ctx: Erring = .{};
-    try expectFound(&ctx, error.CannotTell);
+    // The index is whole on some disk once its second write, call 8, is made.
+    try expectFound(&ctx, sweep, error.CannotTell, 9);
 }

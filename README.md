@@ -716,10 +716,11 @@ pub fn class(_: *const Sweep, path: []const u8, bytes: []const u8) !?u64 {
 A point then recovers one state for each combination of classes with the rest of the
 disk. A whole older version of the file is still a state of its own beside every state of
 the others, wherever the disk could bring it back. The class is a claim that `recover` and
-`check` do the same whichever of its bytes they find, so test that by itself; a file that
-is written over in place, and not replaced, may need one class for each length. An error
-from `class` fails the sweep. The report's `unmerged` and `classed` count the states
-before the classes and after.
+`check` do the same whichever of its bytes they find, so test that by itself. The number
+may depend on the path, the bytes and what `promised` returns, and on nothing else in the
+context. A file that is written over in place, and not replaced, may need one class for
+each length. An error from `class` fails the sweep. The report's `unmerged` and `classed`
+count the states before the classes and after.
 
 `max_states` bounds images per point; the returned report's
 `bounded` count says how many points exceeded it. `shard` explores one of `count`

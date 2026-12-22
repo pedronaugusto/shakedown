@@ -87,7 +87,9 @@ pub const Error = Sim.InitError || error{ OutOfMemory, Nondeterministic, CheckFa
 /// bytes a file may hold, a whole older version among them, is still what the
 /// disk could leave, and is found for each file in full before it is classed.
 /// A class is a claim: `recover` and `check` do the same whichever of its bytes
-/// they find. A file cut short and one with a hole are two classes where one is
+/// they find. The number depends on the path, the bytes and what `promised`
+/// returns, and on nothing else of the context's: a state is not recovered
+/// again at a later point where all three are the same. A file cut short and one with a hole are two classes where one is
 /// written over and the other replaced, and a file that is absent is none. The
 /// function is called outside the simulation, with a path relative to the
 /// working directory. An error from it fails the sweep. A file with two paths

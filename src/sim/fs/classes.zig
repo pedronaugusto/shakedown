@@ -208,6 +208,9 @@ pub fn ClassedStates(comptime Ctx: type) type {
             var tree: Tree = .{ .snap = snap, .kept = undefined, .choice = try a.alloc(usize, self.groups.items.len), .contents = .empty, .files = .empty };
             @memset(tree.choice, 0);
             var h: Snapshot.Digest = .{};
+            // No entry leads to the root, whose own times a barrier may tie to the names.
+            std.hash.autoHash(&h.a, snap.root.nodes.items[0].meta);
+            std.hash.autoHash(&h.b, snap.root.nodes.items[0].meta);
             try self.reach(&tree, a, 0, "", &h);
             if ((try self.taken.getOrPut(self.fs.gpa, h.final())).found_existing) return null;
             var files = tree.files.iterator();
