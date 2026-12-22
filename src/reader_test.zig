@@ -121,6 +121,8 @@ const Planted = struct {
         ignores_limit,
         /// Counts what it offered its writer, not what the writer took.
         loses_refused,
+        /// Says its writer took what it refused.
+        counts_refused,
         /// Another byte past the fortieth.
         garbles,
         /// Empties its buffer when its source ends.
@@ -170,7 +172,8 @@ const Planted = struct {
         const asked: Io.Limit = if (p.mistake == .ignores_limit) .unlimited else limit;
         const chunk = asked.min(p.pace).sliceConst(rest);
         if (p.mistake == .loses_refused) p.at += chunk.len;
-        const n = if (p.mistake == .garbles and p.at >= 40) try w.write("?") else try w.write(chunk);
+        const given: []const u8 = if (p.mistake == .garbles and p.at >= 40) "?" else chunk;
+        const n = w.write(given) catch |err| if (p.mistake == .counts_refused) given.len else return err;
         if (p.mistake != .loses_refused) p.at += n;
         return n;
     }
@@ -205,6 +208,7 @@ test "a reader with no mistake is passed, and each mistake is found by the call 
         .{ .mistake = .ignores_limit, .operation = .stream, .wrong = .over_limit },
         .{ .mistake = .garbles, .operation = .stream, .wrong = .byte },
         .{ .mistake = .loses_refused, .operation = .takeDelimiterInclusive, .wrong = .moved },
+        .{ .mistake = .counts_refused, .operation = .takeDelimiterInclusive, .wrong = .counted_refused },
         .{ .mistake = .drops_buffered, .operation = .peek, .wrong = .moved },
         .{ .mistake = .overcounts_discard, .operation = .discard, .wrong = .past_end },
         .{ .mistake = .discards_nothing, .operation = .discard, .wrong = .moved },
