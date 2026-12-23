@@ -812,12 +812,26 @@ fn flip(fs: *Model, id: u32, offset: u64, len: u64) Error!void {
     @memset(ops, null);
     errdefer for (ops) |op| if (op) |o| o.release(fs.gpa);
     for (ops, fs.root.pending.items) |*op, r| {
-        if (r.op.effect != .write) continue;
-        const w = r.op.effect.write;
-        if (w.inode != id or w.offset >= offset +| reach or w.offset + w.len <= offset) continue;
+        // Whatever of the file ends past the bytes: one that begins past
+        // them too grows the file over them.
+        const end = switch (r.op.effect) {
+            .write => |w| if (w.inode == id) w.offset + w.len else 0,
+            .length => |l| if (l.inode == id) l.image.size else 0,
+            .metadata, .entries => 0,
+        };
+        if (reach == 0 or end <= offset) continue;
         const own = try fs.gpa.create(state.Op);
         errdefer fs.gpa.destroy(own);
-        own.* = .{ .serial = r.op.serial, .before = r.op.before, .effect = .{ .write = .{ .inode = id, .offset = w.offset, .len = w.len, .image = try fs.inverted(w.image, offset, reach) } } };
+        const rot = try fs.gpa.alloc(state.Range, r.op.rot.len + 1);
+        errdefer fs.gpa.free(rot);
+        @memcpy(rot[0..r.op.rot.len], r.op.rot);
+        rot[r.op.rot.len] = .{ .start = offset, .len = reach };
+        const effect: Effect = switch (r.op.effect) {
+            .write => |w| .{ .write = .{ .inode = id, .offset = w.offset, .len = w.len, .image = try fs.inverted(w.image, offset, reach) } },
+            .length => |l| .{ .length = .{ .inode = id, .image = try fs.inverted(l.image, offset, reach) } },
+            .metadata, .entries => continue,
+        };
+        own.* = .{ .serial = r.op.serial, .before = r.op.before, .effect = effect, .rot = rot };
         op.* = own;
     }
     try fs.unique();
@@ -835,7 +849,7 @@ fn flip(fs: *Model, id: u32, offset: u64, len: u64) Error!void {
 }
 /// `image` with every bit of `[offset, offset + len)` inverted, as far as
 /// it reaches.
-fn inverted(fs: *Model, image: *Image, offset: u64, len: u64) Error!*Image {
+fn inverted(fs: *Model, image: *Image, offset: u64, len: u64) error{OutOfMemory}!*Image {
     const count: usize = @intCast(@min(len, image.size -| offset));
     const bytes = try fs.gpa.alloc(u8, count);
     defer fs.gpa.free(bytes);
@@ -1081,6 +1095,19 @@ fn heal(fs: *Model, op: *const state.Op, start: u64, end: u64) error{OutOfMemory
     try fs.root.damaged.ensureUnusedCapacity(fs.gpa, 1);
     readable(&fs.root.damaged, inode, @max(start, from), @min(end, to), op.serial);
 }
+/// `op` grew a file in storage by the zeros of `[from, to)`: those that went
+/// bad since it was issued are bad there.
+fn spoil(fs: *Model, op: *const state.Op, inode: u32, from: u64, to: u64) error{OutOfMemory}!void {
+    for (op.rot) |bad| {
+        const start = @max(bad.start, from);
+        const end = @min(bad.start + bad.len, to);
+        if (start >= end) continue;
+        const n = &fs.root.nodes.items[inode];
+        const next = try fs.inverted(n.disk, start, end - start);
+        n.disk.release(fs.gpa);
+        n.disk = next;
+    }
+}
 fn apply(fs: *Model, op: *const state.Op, sector_index: ?u64) !void {
     switch (op.effect) {
         .write => |w| {
@@ -1092,6 +1119,7 @@ fn apply(fs: *Model, op: *const state.Op, sector_index: ?u64) !void {
                 len = @min(w.offset + w.len, start + fs.options.sector) - offset;
             }
             const n = &fs.root.nodes.items[w.inode];
+            const size = n.disk.size;
             var buffer: [4096]u8 = undefined;
             var pos: u64 = 0;
             while (pos < len) {
@@ -1102,13 +1130,16 @@ fn apply(fs: *Model, op: *const state.Op, sector_index: ?u64) !void {
                 n.disk = next;
                 pos += count;
             }
+            try fs.spoil(op, w.inode, size, offset);
             try fs.heal(op, offset, offset + len);
         },
         .length => |l| {
             const n = &fs.root.nodes.items[l.inode];
+            const size = n.disk.size;
             const next = try n.disk.edit(fs.gpa, l.image.size, 0, &.{});
             n.disk.release(fs.gpa);
             n.disk = next;
+            try fs.spoil(op, l.inode, size, l.image.size);
             try fs.heal(op, 0, std.math.maxInt(u64));
         },
         .metadata => |m| fs.root.nodes.items[m.inode].disk_meta = m.meta,
@@ -1768,6 +1799,38 @@ test "a damaged byte stays damaged when the write under it is made durable" {
     try fs.crash(.os_crash);
     _ = try fs.get(x, 0, &bytes);
     try std.testing.expectEqualStrings("abcd", &bytes);
+}
+
+test "a damaged byte stays damaged where only a length change or a write past it made it" {
+    var source: Source = try .init(std.testing.allocator, .{ .prng = 0 });
+    defer source.deinit();
+    for (0..2) |by| {
+        const fs = try Model.init(std.testing.allocator, &source, .{});
+        defer fs.deinit();
+        try fs.write("x", "0123");
+        try fs.write("y", "0");
+        const x = try fs.resolve(0, "x", true);
+        if (by == 0) try fs.setLength(x, 8) else _ = try fs.put(x, 7, "z");
+        try fs.flushInode(x, .writeout);
+        const before = try fs.snapshot();
+        defer before.deinit();
+        try fs.corrupt("x", 5, 1);
+        const last: u8 = if (by == 0) 0 else 'z';
+        var bytes: [8]u8 = undefined;
+        for ([_]bool{ true, false }) |synced| {
+            const marked = try fs.snapshot();
+            defer marked.deinit();
+            defer fs.restoreStorage(marked);
+            if (synced) try fs.flushInode(try fs.resolve(0, "y", true), .full);
+            try fs.crash(if (synced) .lose_all else .os_crash);
+            _ = try fs.get(x, 0, &bytes);
+            try std.testing.expectEqualStrings(&.{ '0', '1', '2', '3', 0, 0xff, 0, last }, &bytes);
+        }
+        fs.restoreStorage(before);
+        try fs.crash(.os_crash);
+        _ = try fs.get(x, 0, &bytes);
+        try std.testing.expectEqualStrings(&.{ '0', '1', '2', '3', 0, 0, 0, last }, &bytes);
+    }
 }
 
 test "a bad sector is good again once a write over it is durable, not before" {

@@ -55,7 +55,8 @@ read draws at most one new fault of each kind. Its chance is the rate times
 the sectors at rest it reaches, and a second choice picks the sector. So a
 megabyte read costs two choices, not two thousand, and a tape stays within
 `max_choices`. Bit rot inverts every bit of the sector in both images, which
-is what `corrupt` does to a range. A latent sector error adds the sector to
+is what `corrupt` does to a range, and in the writes and length changes that
+still wait for a sync, so none of them brings the sector back whole. A latent sector error adds the sector to
 the file's bad ranges, as `failReads` does. Bad ranges are part of storage:
 they survive a crash, a snapshot holds them, and a digest tells two trees
 apart by them. A write that covers bad bytes makes them readable again, as

@@ -96,11 +96,16 @@ pub const Effect = union(enum) {
     metadata: struct { inode: u32, meta: Meta },
     entries: struct { changes: [2]Change, len: u2, data_inode: ?u32 },
 };
+/// Bytes of a file that went bad.
+pub const Range = struct { start: u64, len: u64 };
 pub const Op = struct {
     refs: usize = 1,
     serial: u64,
     before: u64,
     effect: Effect,
+    /// What went bad, in order, in a file this write or length change had
+    /// grown: the zeros it grows the file by in storage are bad there too.
+    rot: []const Range = &.{},
     pub fn retain(op: *Op) *Op {
         op.refs += 1;
         return op;
@@ -114,6 +119,7 @@ pub const Op = struct {
             .entries => |e| for (e.changes[0..e.len]) |c| c.name.release(gpa),
             .metadata => {},
         }
+        gpa.free(op.rot);
         gpa.destroy(op);
     }
 };
