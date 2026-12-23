@@ -38,6 +38,36 @@ const Wide = struct {
     }
 };
 
+test "a search that discards every run has checked nothing" {
+    const Never = struct {
+        fn unsatisfiable(_: void, c: *Case) !void {
+            _ = c.source.below(1);
+            return error.Unsatisfiable;
+        }
+        fn long(_: void, c: *Case) !void {
+            for (0..10) |_| _ = c.source.below(1);
+            return error.Broken;
+        }
+    };
+    try expect.failure(error.Unsatisfiable, explored(Never.unsatisfiable, {}, .{}));
+    try expect.failure(error.Unsatisfiable, explored(Never.long, {}, .{ .max_choices = 8 }));
+}
+
+test "a search that cut a run at max_choices is not complete, and one whose body turned a run down is" {
+    const Some = struct {
+        fn long(_: void, c: *Case) !void {
+            if (c.source.below(1) == 1) for (0..10) |_| {
+                _ = c.source.below(1);
+            };
+        }
+        fn filtered(_: void, c: *Case) !void {
+            if (c.source.below(1) == 1) return error.Unsatisfiable;
+        }
+    };
+    try t.expect(!(try explored(Some.long, {}, .{ .max_choices = 8 })).complete);
+    try t.expect((try explored(Some.filtered, {}, .{})).complete);
+}
+
 test "a choice of more alternatives than max_branch keeps its simplest value" {
     const result = try explored(Wide.body, {}, .{ .max_branch = 16 });
     try expect.equal(@as(u64, 2), result.runs);
@@ -204,7 +234,92 @@ test "nodes that share no memory: steps on different nodes are searched in one o
     // Either worker's message can arrive first, in both searches.
     try t.expect(shared[0] > 0 and shared[1] > 0);
     try t.expect(isolated[0] > 0 and isolated[1] > 0);
-    try t.expect(reduced.runs * 4 < full.runs);
+    // 2032 runs and 7882. No option sleeps with separate memories, so a run
+    // is made again rather than an order the bound allows left out.
+    try t.expect(reduced.runs * 3 < full.runs);
+}
+
+/// Nodes that share no memory, each sending the collector its number in one
+/// datagram: which comes first is up to the schedule alone.
+const Senders = struct {
+    /// Who came first, over the search.
+    firsts: [2]u32 = @splat(0),
+    /// 0 sends in a task that a node's own task starts and awaits.
+    nested: bool,
+    /// Fails a run in which this one came first and a choice was 1.
+    failing: ?u8 = null,
+
+    const Address = Io.net.IpAddress;
+
+    fn at(node: u8, port: u16) Address {
+        return .{ .ip4 = .{ .bytes = .{ 10, 0, 1, node }, .port = port } };
+    }
+
+    fn send(io: Io, id: u8) !void {
+        const socket = try at(id, 1).bind(io, .{ .mode = .dgram });
+        defer socket.close(io);
+        try socket.send(io, &at(9, 1), &.{id});
+    }
+
+    fn nest(io: Io, id: u8) !void {
+        var task = try io.concurrent(send, .{ io, id });
+        try task.await(io);
+    }
+
+    fn collect(io: Io, socket: Io.net.Socket, first: *?u8) !void {
+        var buffer: [1]u8 = undefined;
+        for (0..2) |_| {
+            const message = try socket.receive(io, &buffer);
+            if (first.* == null) first.* = message.data[0];
+        }
+    }
+
+    fn body(s: *Senders, c: *Case) !void {
+        const sim = try c.sim(.{});
+        const collector = try sim.node("collector", .{ .addresses = &.{at(9, 0)} });
+        const one = try sim.node("one", .{ .addresses = &.{at(1, 0)} });
+        const zero = try sim.node("zero", .{ .addresses = &.{at(0, 0)} });
+        const socket = try at(9, 1).bind(collector.io(), .{ .mode = .dgram });
+        var first: ?u8 = null;
+        try collector.restart(collect, .{ collector.io(), socket, &first });
+        try one.restart(send, .{ one.io(), 1 });
+        if (s.nested) try zero.restart(nest, .{ zero.io(), 0 }) else try zero.restart(send, .{ zero.io(), 0 });
+        const Root = struct {
+            fn run(io: Io) !void {
+                try io.sleep(.fromSeconds(1), .awake);
+            }
+        };
+        switch (sim.run(Root.run, .{sim.io()})) {
+            .finished => {},
+            .failed => |err| return err,
+            else => return error.Unexpected,
+        }
+        s.firsts[first.?] += 1;
+        if (s.failing) |id| if (first.? == id and c.source.below(1) == 1) return error.Found;
+    }
+};
+
+test "with separate memories, a choice made after either order is tried in both" {
+    for ([_]u8{ 0, 1 }) |failing| {
+        for ([_]@FieldType(shakedown.ExploreOptions, "memory"){ .shared, .per_process }) |memory| {
+            var senders: Senders = .{ .nested = false, .failing = failing };
+            var report: shakedown.CheckReport = undefined;
+            try expect.failure(error.PropertyFailed, explored(Senders.body, &senders, .{ .preemptions = 0, .memory = memory, .diagnostics = &report }));
+            defer report.deinit();
+            try expect.equal(error.Found, report.err);
+        }
+    }
+}
+
+test "with separate memories, a task that is yet to start when another is chosen is still tried first" {
+    var full: Senders = .{ .nested = true };
+    try t.expect((try explored(Senders.body, &full, .{ .preemptions = 0, .reduction = .none })).complete);
+    var reduced: Senders = .{ .nested = true };
+    try t.expect((try explored(Senders.body, &reduced, .{ .preemptions = 0, .memory = .per_process })).complete);
+    for (full.firsts, reduced.firsts) |by_all, by_some| {
+        try t.expect(by_all > 0);
+        try t.expect(by_some > 0);
+    }
 }
 
 var drift: u64 = 0;

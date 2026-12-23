@@ -558,7 +558,9 @@ bounded schedule (`Sim.Schedule.bounded`): before every call a task makes while
 another can run, the search chooses whether it goes on, at most `preemptions`
 times a run (2 by default, CHESS's bound), and whenever a task waits, which runs
 next; spurious wakes are choices too, at most `spurious_wakes`. `explore` returns
-the runs it made and whether the search was complete within `max_runs`; a
+the runs it made and whether the search was complete: within `max_runs`, and
+with no run cut short at `max_choices`. A search whose every run was discarded
+fails with `Unsatisfiable`, as `check` does. A
 failing run is shrunk and reported as `check` reports it, and
 `SHAKEDOWN_TAPE` replays it under the same schedule. A body whose choices
 change between runs of one tape fails with `Nondeterministic`. A body whose
@@ -567,16 +569,16 @@ back at every poll) is made finite by `max_deviations`, a delay bound: at most
 that many choices other than schedules take a value other than 0.
 
 Orders that differ only in steps that cannot affect each other are run once
-(dynamic partial-order reduction with sleep sets, kept sound under the
-preemption bound). Two steps affect each other when they touch one simulated
+(dynamic partial-order reduction, kept sound under the preemption bound).
+Two steps affect each other when they touch one simulated
 object (a futex, a task, a group, a disk, the network, the pipes, a process)
 or one memory. Memory is invisible to the simulation, so `memory = .shared`, the
 default, takes every step of every task to touch the same memory: every order
 of steps of different tasks is searched. With `.per_process`, a simulated
 process and each node's own tasks are separate memories, as separate address
 spaces are, and their steps are ordered only by what passes through `Io`: in the
-package's own test, two workers on two nodes reporting to a third take 41 runs
-instead of 8048. A test whose tasks on different nodes write memory of its own
+package's own test, two workers on two nodes reporting to a third take 2032 runs
+at one preemption instead of 7882. A test whose tasks on different nodes write memory of its own
 (a history for `linearizable`, a fake program's recorder) shares that memory
 and keeps `.shared`. Under `Case.sim` a simulation allocates from the case's
 arena, so a search pays no allocator per run: 53k runs a second of four tasks

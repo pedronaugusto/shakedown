@@ -34,6 +34,7 @@ const Tape = Source.Tape;
 const checking = @import("check.zig");
 const Case = checking.Case;
 const Sim = @import("Sim.zig");
+const expect = @import("expect.zig");
 
 pub const ExploreOptions = struct {
     /// Preemptions a run may have.
@@ -73,7 +74,8 @@ pub const Exploration = struct {
     /// cut short of choices.
     redundant: u64,
     /// Whether every run within the bounds was made: false when `max_runs`
-    /// ran out first.
+    /// ran out first, or a run drew more than `max_choices` choices and was
+    /// discarded for it.
     complete: bool,
     /// Choices of more than `max_branch` alternatives, held at their
     /// simplest value, in the last run.
@@ -81,7 +83,8 @@ pub const Exploration = struct {
 };
 
 /// `PropertyFailed`: a run failed, or no passing run reached a point the
-/// options' `reach` names (reported). `Nondeterministic`: a run
+/// options' `reach` names (reported). `Unsatisfiable`: every run was
+/// discarded, so nothing was checked. `Nondeterministic`: a run
 /// made the same choices as an earlier one and was offered others, so the
 /// search cannot trust a tape: the body depends on something besides its
 /// source. `InvalidTape`: `SHAKEDOWN_TAPE` is not a tape.
@@ -113,6 +116,8 @@ pub fn explore(
     if (options.reach.len > 0) runner.reach = try .init(gpa, options.reach);
     var search: Search = .init(gpa, options);
     defer search.deinit();
+    var passed = false;
+    var overran = false;
     while (true) {
         search.begin();
         const outcome = try runner.once(.{ .chooser = search.chooser() });
@@ -120,11 +125,14 @@ pub fn explore(
         if (search.diverged) return error.Nondeterministic;
         switch (outcome) {
             .fail => |err| return runner.failed(err, .{ .explored = search.runs }),
-            .pass, .discard => {},
+            .pass => passed = true,
+            .discard => overran = overran or runner.source.overrun(),
         }
         try search.end();
-        const complete = !try search.advance();
-        if (complete or search.runs >= options.max_runs) {
+        const exhausted = !try search.advance();
+        if (exhausted or search.runs >= options.max_runs) {
+            if (!passed) return error.Unsatisfiable;
+            const complete = exhausted and !overran;
             try runner.unreached(.{ .explore = .{ .complete = complete } });
             return search.summary(complete);
         }
@@ -234,6 +242,8 @@ const Search = struct {
     held: u64 = 0,
     runs: u64 = 0,
     redundant: u64 = 0,
+    /// Options `compact` has looked at, for the test of what it costs.
+    recounted: u64 = 0,
 
     /// An object's last write, and the reads since, newest first.
     const Accessed = struct { write: ?u32 = null, reads: ?u32 = null };
@@ -358,12 +368,21 @@ const Search = struct {
         s.asleep.clearRetainingCapacity();
         s.asleep_prints.clearRetainingCapacity();
         for (Range.of(Sleeper, s.sleepers.items, p.asleep)) |a| try s.sleep(a.actor, Range.of(Access, s.prints.items, a.footprint));
-        if (s.options.reduction == .none) return;
+        if (!s.sleeps()) return;
         const actors = s.actorsOf(p);
         for (s.optionsOf(p), 0..) |o, i| {
             if (!o.done or i == p.chosen) continue;
             if (o.footprint) |f| try s.sleep(actors[i], Range.of(Access, s.footprints.items, f));
         }
+    }
+
+    /// Whether an option tried at a pick sleeps in the runs that try the
+    /// others there. It may only where a step of any of them wakes it, as
+    /// with shared memory: past that, the runs that began with it had a
+    /// preemption less for what followed than one that comes to it later, so
+    /// they do not stand for that one under the bound.
+    fn sleeps(s: *const Search) bool {
+        return s.options.reduction != .none and s.options.memory == .shared;
     }
 
     fn sleep(s: *Search, actor: u32, footprint: []const Access) Allocator.Error!void {
@@ -583,15 +602,15 @@ const Search = struct {
     fn backtrackFor(s: *Search, racing: Step, actor: u32) Allocator.Error!void {
         if (racing.pre) |at| {
             const p = &s.path.items[at];
-            const i = std.mem.findScalar(u32, s.actorsOf(p), actor) orelse {
-                for (s.optionsOf(p)) |*o| o.backtrack = true;
-                return;
-            };
+            const i = std.mem.findScalar(u32, s.actorsOf(p), actor) orelse return s.backtrackAll(at, actor);
             s.optionsOf(p)[i].backtrack = true;
             if (p.preemptive and i != 0) s.backtrackFree(at, actor);
             return;
         }
         const latest = racing.after orelse return;
+        // Not there to choose at the latest pick: it is waiting, or yet to
+        // be started, for another that was.
+        if (std.mem.findScalar(u32, s.actorsOf(&s.path.items[latest]), actor) == null) s.backtrackAll(latest, actor);
         var k: usize = latest + 1;
         while (k > 0) {
             k -= 1;
@@ -602,6 +621,17 @@ const Search = struct {
             if (q.preemptive and i != 0) s.backtrackFree(k, actor);
             return;
         }
+    }
+
+    /// Tries everything that could run at pick `at`, where `actor` could
+    /// not, and what would spend a preemption there also at the last choice
+    /// before it that spends none.
+    fn backtrackAll(s: *Search, at: usize, actor: u32) void {
+        const p = &s.path.items[at];
+        for (s.optionsOf(p)) |*o| o.backtrack = true;
+        if (!p.preemptive) return;
+        for (s.actorsOf(p)[1..]) |other| s.backtrackFree(at, other);
+        s.backtrackFree(at, actor);
     }
 
     /// Tries `actor` at the last choice before `at` that runs it without a
@@ -622,6 +652,12 @@ const Search = struct {
     /// The next run's path: the deepest choice with an option left, changed
     /// to it; false when there is none.
     fn advance(s: *Search) Allocator.Error!bool {
+        if (!s.nextPath()) return false;
+        try s.compact();
+        return true;
+    }
+
+    fn nextPath(s: *Search) bool {
         while (s.path.items.len > 0) {
             const at = s.path.items.len - 1;
             const p = &s.path.items[at];
@@ -649,7 +685,6 @@ const Search = struct {
             s.picks.shrinkRetainingCapacity(m.options);
             s.sleepers.shrinkRetainingCapacity(m.sleepers);
             s.prints.shrinkRetainingCapacity(m.prints);
-            try s.compact();
         }
         return false;
     }
@@ -657,11 +692,13 @@ const Search = struct {
     /// Copies the footprints the path still holds to the front of their
     /// pool, once they are a quarter of it or less.
     fn compact(s: *Search) Allocator.Error!void {
+        if (s.footprints.items.len < 4096) return;
         var live: usize = 0;
+        s.recounted += s.picks.items.len;
         for (s.picks.items) |o| if (o.footprint) |f| {
             live += f.len;
         };
-        if (s.footprints.items.len < 4096 or live * 4 > s.footprints.items.len) return;
+        if (live * 4 > s.footprints.items.len) return;
         var kept: std.ArrayList(Access) = try .initCapacity(s.gpa, live);
         for (s.picks.items) |*o| if (o.footprint) |*f| {
             const start: u32 = @intCast(kept.items.len);
@@ -691,4 +728,26 @@ const Search = struct {
 
 fn join(into: []u32, from: []const u32) void {
     for (into, from) |*a, b| a.* = @max(a.*, b);
+}
+
+test "leaving a path of many tried picks looks at each of its options once" {
+    const gpa = std.testing.allocator;
+    const picks = 1000;
+    var s: Search = .init(gpa, .{});
+    defer s.deinit();
+    // One choice left, then picks whose three options were all tried, over a
+    // pool of footprints large enough to be worth compacting.
+    try s.path.append(gpa, .{ .kind = .data, .bound = 1, .chosen = 0 });
+    for (0..picks) |_| {
+        const start: u32 = @intCast(s.picks.items.len);
+        try s.picks.appendNTimes(gpa, .{ .backtrack = true, .done = true }, 3);
+        try s.ids.appendSlice(gpa, &.{ 0, 1, 2 });
+        const range: Range = .{ .start = start, .len = 3 };
+        try s.path.append(gpa, .{ .kind = .pick, .bound = 2, .chosen = 2, .actors = range, .options = range, .marks = s.marks() });
+    }
+    try s.footprints.appendNTimes(gpa, .{ .object = 1, .write = true }, 8192);
+    try std.testing.expect(try s.advance());
+    try expect.equal(@as(usize, 1), s.path.items.len);
+    try expect.equal(@as(usize, 0), s.footprints.items.len);
+    try std.testing.expect(s.recounted <= 3 * picks);
 }
