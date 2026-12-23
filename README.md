@@ -698,7 +698,11 @@ since `check` may judge them otherwise by then: the old file is right while a wr
 is under way and a loss once it has returned. A context whose sweep is too slow for
 that declares `promised(ctx) u64`, a number that changes whenever what `check` would
 accept does, such as how many writes have returned; a state is then recovered once
-for each number. The report's `rejudged` counts the states recovered again.
+for each number. A `check` that looks at the disk alone, and at nothing the run did,
+returns a constant. The report's `rejudged` counts the states recovered again: without
+`promised` that is every state a later point leaves too, which can be most of a sweep
+whose files stay unsynced for long. Look at it where a sweep is slow, and with a
+constant hold it at 0 in the test, so that the work cannot come back unseen.
 
 A file that is checked before it is believed, and made again when it is refused (an
 index or a cache with a checksum), can be left torn in more ways than a sweep can

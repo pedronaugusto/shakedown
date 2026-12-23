@@ -6,6 +6,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- The documentation of `everyCrash` says what a large `EveryFaultReport.rejudged` means: a context without `promised` has each state recovered again at every later crash point that leaves it.
+
 ### Fixed
 
 - `Sim.fsOf`, `Sim.programsOf` and `Sim.socketsOf` find the simulation beneath any `Layer`, a `Clock` among them, where they gave null: a seam over such a layer made its raw calls on the real system, in the test's own directory. A layer that overrides `futexWake` and does not pass a wake on still hides the simulation. A package's tests that wrap a simulation this way reach the simulated disk once the package takes this version; until then they still reach the real one.
