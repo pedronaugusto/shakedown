@@ -54,7 +54,7 @@ pub fn leave(outer: ?*const Source) void {
 /// installed before this one, if it was a function; the abort goes on as it
 /// would have. Only async-signal-safe work: raw writes from a static buffer.
 fn onAbort(sig: std.posix.SIG) callconv(.c) void {
-    if (running.swap(null, .acq_rel)) |source| writeTape(source.choices.items);
+    if (running.swap(null, .acq_rel)) |source| writeTape(source.choices.items, rawWrite);
     const before = previous;
     if (before.flags & std.posix.SA.SIGINFO != 0) return;
     const handler = before.handler.handler orelse return;
@@ -64,13 +64,14 @@ fn onAbort(sig: std.posix.SIG) callconv(.c) void {
 
 var line: [4096]u8 = undefined;
 
-fn writeTape(choices: []const u64) void {
+fn writeTape(choices: []const u64, comptime write: fn ([]const u8) void) void {
     var n: usize = 0;
-    rawWrite(lead);
+    write(lead);
     for (choices, 0..) |choice, i| {
-        // A choice is at most 16 hex digits and its separator.
-        if (n + 17 > line.len) {
-            rawWrite(line[0..n]);
+        // A choice is at most 16 hex digits and its separator, and the last
+        // one leaves room for the line's end.
+        if (n + 17 >= line.len) {
+            write(line[0..n]);
             n = 0;
         }
         if (i > 0) {
@@ -80,7 +81,7 @@ fn writeTape(choices: []const u64) void {
         n += hex(choice, line[n..]);
     }
     line[n] = '\n';
-    rawWrite(line[0 .. n + 1]);
+    write(line[0 .. n + 1]);
 }
 
 /// `value` in lowercase hex, no leading zeros, as `Tape.format` writes it.
@@ -103,6 +104,29 @@ fn rawWrite(bytes: []const u8) void {
     switch (builtin.target.os.tag) {
         .linux => _ = std.os.linux.write(2, bytes.ptr, bytes.len),
         else => _ = std.c.write(2, bytes.ptr, bytes.len),
+    }
+}
+
+test "a tape of any length is written whole, its line ended" {
+    const Out = struct {
+        var bytes: [lead.len + 17 * 482]u8 = undefined;
+        var len: usize = 0;
+        fn write(part: []const u8) void {
+            @memcpy(bytes[len..][0..part.len], part);
+            len += part.len;
+        }
+    };
+    const widest: [482]u64 = @splat(std.math.maxInt(u64));
+    // Around where the line is full, once and twice over.
+    for ([_]usize{ 0, 1, 239, 240, 241, 242, 480, 481, 482 }) |count| {
+        Out.len = 0;
+        writeTape(widest[0..count], Out.write);
+        var expected: std.Io.Writer.Allocating = .init(std.testing.allocator);
+        defer expected.deinit();
+        try expected.writer.writeAll(lead);
+        for (widest[0..count], 0..) |choice, i| try expected.writer.print("{s}{x}", .{ if (i == 0) "" else ":", choice });
+        try expected.writer.writeByte('\n');
+        try std.testing.expectEqualStrings(expected.written(), Out.bytes[0..Out.len]);
     }
 }
 
