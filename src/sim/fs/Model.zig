@@ -1226,11 +1226,11 @@ pub fn crash(fs: *Model, policy: CrashPolicy) !void {
         defer iter.deinit();
         // Each unit is kept or lost, a draw apiece; what a lost one had to
         // come before is lost with it.
-        var kept: std.bit_set.Dynamic = try .initEmpty(fs.gpa, iter.units.len);
+        var kept: std.bit_set.Dynamic = try .initEmpty(fs.gpa, iter.search.units.len);
         defer kept.deinit(fs.gpa);
-        for (iter.units, 0..) |u, i| {
-            if (fs.source.below(1) == 0 or !iter.ready(kept, i)) continue;
-            try fs.apply(iter.before.root.pending.items[u.record].op, u.sector);
+        for (iter.search.units, 0..) |u, i| {
+            if (fs.source.below(1) == 0 or !iter.search.ready(kept, i)) continue;
+            try fs.apply(iter.search.before.root.pending.items[u.record].op, u.sector);
             kept.set(i);
         }
     }
@@ -1470,11 +1470,29 @@ pub const Unit = struct { record: usize, sector: ?u64 };
 /// bytes, its metadata or the same name, the later stands. No disk leaves the
 /// earlier: a cache holds one version of a sector, a page is not written back
 /// twice at once, and a journal replays in order.
+pub const CrashStateIterator = struct {
+    /// Whether the search ended at a bound of its own before the limit it was
+    /// given, with states it did not look for.
+    bounded: bool = false,
+    /// Private: the search's own.
+    search: CrashSearch,
+
+    pub fn deinit(it: *CrashStateIterator) void {
+        it.search.deinit();
+        it.* = undefined;
+    }
+    /// The next state, the caller's to release; null after the last.
+    pub fn next(it: *CrashStateIterator) error{OutOfMemory}!?Snapshot {
+        defer it.bounded = it.search.bounded;
+        return it.search.next();
+    }
+};
+/// The search behind `CrashStateIterator`.
 ///
 /// What some units leave is gone on from only if no earlier subset leaves the
 /// same and can go on as far: whatever could still be made of it is made of
 /// that. The cost is that of the trees that differ, not of the subsets.
-pub const CrashStateIterator = struct {
+const CrashSearch = struct {
     fs: *Model,
     before: Snapshot,
     units: []Unit,
@@ -1504,7 +1522,7 @@ pub const CrashStateIterator = struct {
         /// Another subset that leaves the same.
         other: ?usize,
     };
-    pub fn deinit(it: *CrashStateIterator) void {
+    pub fn deinit(it: *CrashSearch) void {
         for (it.seen.items) |snap| snap.deinit();
         it.seen.deinit(it.fs.gpa);
         it.newest.deinit(it.fs.gpa);
@@ -1515,14 +1533,14 @@ pub const CrashStateIterator = struct {
         it.* = undefined;
     }
     /// Whether all that unit `c` waits for is in `has`.
-    fn ready(it: *const CrashStateIterator, has: std.bit_set.Dynamic, c: usize) bool {
+    fn ready(it: *const CrashSearch, has: std.bit_set.Dynamic, c: usize) bool {
         for (it.units[0..c], 0..) |needed, i| if (!has.isSet(i) and it.requires(it.units[c], needed)) return false;
         return true;
     }
     /// Whether a subset kept before leaves tree `tree` too and can be added
     /// every unit that `has` can, from unit `from` on: none waits for one that
     /// it lacks and `has` has.
-    fn covered(it: *const CrashStateIterator, tree: usize, has: std.bit_set.Dynamic, from: usize) bool {
+    fn covered(it: *const CrashSearch, tree: usize, has: std.bit_set.Dynamic, from: usize) bool {
         var next_: ?usize = it.newest.items[tree];
         search: while (next_) |i| {
             const s = it.subsets.items[i];
@@ -1538,7 +1556,7 @@ pub const CrashStateIterator = struct {
     }
     /// The disk after a crash that kept `unit` over what `tree` holds; with
     /// null, after one that kept nothing.
-    fn crashedWith(it: *CrashStateIterator, tree: usize, unit: ?Unit) error{OutOfMemory}!Snapshot {
+    fn crashedWith(it: *CrashSearch, tree: usize, unit: ?Unit) error{OutOfMemory}!Snapshot {
         const saved = try it.fs.snapshot();
         defer saved.deinit();
         it.fs.restoreStorage(if (unit == null) it.before else it.seen.items[tree]);
@@ -1550,7 +1568,7 @@ pub const CrashStateIterator = struct {
     }
     /// Keeps the subset of `from` and `unit`, or the empty one, if it is to be
     /// gone on from. The state it leaves, where that is new.
-    fn take(it: *CrashStateIterator, from: ?usize, unit: usize) error{OutOfMemory}!?Snapshot {
+    fn take(it: *CrashSearch, from: ?usize, unit: usize) error{OutOfMemory}!?Snapshot {
         const gpa = it.fs.gpa;
         var has = if (from) |f| try it.subsets.items[f].has.clone(gpa) else try std.bit_set.Dynamic.initEmpty(gpa, it.units.len);
         errdefer has.deinit(gpa);
@@ -1585,7 +1603,7 @@ pub const CrashStateIterator = struct {
     /// Whether `a` and `b` change one place, where the later of the two
     /// stands: the same sector, the same file's length or metadata, or the
     /// same name. Names are compared without case, which only adds pairs.
-    pub fn conflicts(it: *const CrashStateIterator, a: Unit, b: Unit) bool {
+    pub fn conflicts(it: *const CrashSearch, a: Unit, b: Unit) bool {
         const records = it.before.root.pending.items;
         const x = records[a.record].op.effect;
         const y = records[b.record].op.effect;
@@ -1615,7 +1633,7 @@ pub const CrashStateIterator = struct {
     }
     /// Whether `unit` persists only after `needed` has: a barrier between
     /// them, or a name published over data that goes first.
-    pub fn requires(it: *const CrashStateIterator, unit: Unit, needed: Unit) bool {
+    pub fn requires(it: *const CrashSearch, unit: Unit, needed: Unit) bool {
         const records = it.before.root.pending.items;
         const op = records[unit.record].op;
         const earlier = records[needed.record];
@@ -1629,7 +1647,7 @@ pub const CrashStateIterator = struct {
             else => false,
         };
     }
-    pub fn next(it: *CrashStateIterator) error{OutOfMemory}!?Snapshot {
+    pub fn next(it: *CrashSearch) error{OutOfMemory}!?Snapshot {
         if (it.emitted >= it.limit or it.bounded) return null;
         if (it.subsets.items.len == 0) {
             const snap = try it.take(null, 0);
@@ -1696,7 +1714,7 @@ pub fn crashStates(fs: *Model, limit: u32) error{OutOfMemory}!CrashStateIterator
 /// requires.
 pub fn crashStatesOf(fs: *Model, units: []Unit, limit: u32) error{OutOfMemory}!CrashStateIterator {
     errdefer fs.gpa.free(units);
-    return .{ .fs = fs, .before = try fs.snapshot(), .units = units, .limit = limit, .most = @max(1 << 16, 16 * @as(u64, limit)) };
+    return .{ .search = .{ .fs = fs, .before = try fs.snapshot(), .units = units, .limit = limit, .most = @max(1 << 16, 16 * @as(u64, limit)) } };
 }
 pub fn dump(fs: *const Model, w: *Io.Writer) Io.Writer.Error!void {
     for (fs.root.entries.items) |e| try w.print("{d}/{s} -> {d} {t} {d} bytes\n", .{ e.parent, e.name.bytes, e.inode, fs.root.nodes.items[e.inode].kind, fs.root.nodes.items[e.inode].live.size });
@@ -1972,7 +1990,7 @@ test "the crash states of saves through one name are found by their trees, not b
     }
     var it = try fs.crashStates(257);
     defer it.deinit();
-    try expect.equal(@as(usize, 12), it.units.len);
+    try expect.equal(@as(usize, 12), it.search.units.len);
     var count: u32 = 0;
     while (try it.next()) |snap| : (count += 1) snap.deinit();
     // `dest` is absent or any of the six files, and `temp` is absent or one
@@ -1980,7 +1998,7 @@ test "the crash states of saves through one name are found by their trees, not b
     try expect.equal(@as(u32, 28), count);
     try std.testing.expect(!it.bounded);
     // Of 4096 subsets.
-    try std.testing.expect(it.tried < 400);
+    try std.testing.expect(it.search.tried < 400);
 }
 
 test "a search for crash states that does not end says so" {
@@ -1992,7 +2010,7 @@ test "a search for crash states that does not end says so" {
     _ = try fs.put(try fs.resolve(0, "f", true), 0, "1111");
     var it = try fs.crashStates(100);
     defer it.deinit();
-    it.most = 5;
+    it.search.most = 5;
     var count: u32 = 0;
     while (try it.next()) |snap| : (count += 1) snap.deinit();
     try expect.equal(@as(u32, 6), count);
@@ -2007,14 +2025,14 @@ fn everySubset(fs: *Model, seen: *std.ArrayList(Snapshot)) !void {
     const saved = try fs.snapshot();
     defer saved.deinit();
     defer fs.restoreStorage(saved);
-    subsets: for (0..@as(usize, 1) << @intCast(it.units.len)) |mask| {
+    subsets: for (0..@as(usize, 1) << @intCast(it.search.units.len)) |mask| {
         const has: std.bit_set.Integer(16) = .{ .mask = @intCast(mask) };
-        for (it.units, 0..) |u, i| if (has.isSet(i)) {
-            for (it.units, 0..) |needed, j| if (!has.isSet(j) and it.requires(u, needed)) continue :subsets;
+        for (it.search.units, 0..) |u, i| if (has.isSet(i)) {
+            for (it.search.units, 0..) |needed, j| if (!has.isSet(j) and it.search.requires(u, needed)) continue :subsets;
         };
-        fs.restoreStorage(it.before);
+        fs.restoreStorage(it.search.before);
         try fs.unique();
-        for (it.units, 0..) |u, i| if (has.isSet(i)) try fs.apply(it.before.root.pending.items[u.record].op, u.sector);
+        for (it.search.units, 0..) |u, i| if (has.isSet(i)) try fs.apply(it.search.before.root.pending.items[u.record].op, u.sector);
         try fs.crashed();
         for (seen.items) |snap| {
             if (fs.sameStorage(fs.root, snap.root)) break;

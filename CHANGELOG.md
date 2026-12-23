@@ -8,7 +8,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Breaking
 
-- `Sim.Fs.CrashStateIterator` keeps its search in other fields: `Sim.Fs.CrashStateIterator.chosen_at`, `Sim.Fs.CrashStateIterator.used`, `Sim.Fs.CrashStateIterator.order`, `Sim.Fs.CrashStateIterator.kept`, `Sim.Fs.CrashStateIterator.depth`, `Sim.Fs.CrashStateIterator.started` and `Sim.Fs.CrashStateIterator.done` are gone. Code that takes one from `crashStates` and calls `next` and `deinit` is unchanged.
+- `Sim.Fs.CrashStateIterator` keeps its search to itself, behind one field whose type is private: `Sim.Fs.CrashStateIterator.fs`, `Sim.Fs.CrashStateIterator.before`, `Sim.Fs.CrashStateIterator.units`, `Sim.Fs.CrashStateIterator.chosen_at`, `Sim.Fs.CrashStateIterator.used`, `Sim.Fs.CrashStateIterator.order`, `Sim.Fs.CrashStateIterator.kept`, `Sim.Fs.CrashStateIterator.depth`, `Sim.Fs.CrashStateIterator.started`, `Sim.Fs.CrashStateIterator.done`, `Sim.Fs.CrashStateIterator.emitted`, `Sim.Fs.CrashStateIterator.seen` and `Sim.Fs.CrashStateIterator.limit` are gone. A caller has `next`, `bounded` and `deinit`; code that takes the iterator from `crashStates` and uses no other field is unchanged.
 
 ### Added
 

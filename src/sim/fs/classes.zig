@@ -96,13 +96,13 @@ pub fn ClassedStates(comptime Ctx: type) type {
             const a = self.arena.allocator();
             var all = try self.fs.crashStates(0);
             defer all.deinit();
-            const units = all.units;
+            const units = all.search.units;
             const records = self.before.root.pending.items;
             // Each unit's group, by the first unit in it.
             const group = try a.alloc(usize, units.len);
             for (group, 0..) |*g, i| g.* = i;
             for (units, 0..) |x, i| for (units[0..i], 0..) |y, j| {
-                const tied = all.conflicts(x, y) or all.requires(x, y) or all.requires(y, x) or together(records[x.record].op.effect, records[y.record].op.effect);
+                const tied = all.search.conflicts(x, y) or all.search.requires(x, y) or all.search.requires(y, x) or together(records[x.record].op.effect, records[y.record].op.effect);
                 if (!tied or group[i] == group[j]) continue;
                 const from = @max(group[i], group[j]);
                 const to = @min(group[i], group[j]);

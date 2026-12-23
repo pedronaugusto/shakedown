@@ -686,7 +686,8 @@ or the same name, the later stands. `.ordered_metadata` requires a publication's
 earlier data first. A rename is indivisible except a Windows rename across
 directories, whose two name changes can persist separately. `crashStates(limit)`
 returns distinct persisted snapshots, in increasing retained-effect count, with
-all allowed subsets and sectors. Release each snapshot and the iterator with
+all allowed subsets and sectors; the iterator's `bounded` says that the search
+ended before it found them all. Release each snapshot and the iterator with
 `deinit`. Crash materialization and iteration can return `OutOfMemory`.
 
 `everyCrash(gpa, ctx, options)` calls `ctx.setUp(sim)` and `ctx.run(io)`, stops at
