@@ -311,10 +311,13 @@ fn Replaced(comptime synced: bool, comptime reads: bool) type {
         }
         pub fn run(ctx: *Self, io: Io) !void {
             const cwd = Io.Dir.cwd();
-            const file = try cwd.createFile(io, "temp", .{});
-            defer file.close(io);
-            try file.writePositionalAll(io, "new", 0);
-            try file.sync(io);
+            {
+                // Closed before the end: no call comes after `returned`.
+                const file = try cwd.createFile(io, "temp", .{});
+                defer file.close(io);
+                try file.writePositionalAll(io, "new", 0);
+                try file.sync(io);
+            }
             try cwd.rename("temp", cwd, "dest", io);
             if (synced) try ctx.fs.flushDir(cwd.handle, .full);
             if (reads) _ = Io.Clock.Timestamp.now(io, .awake);
@@ -331,8 +334,9 @@ fn Replaced(comptime synced: bool, comptime reads: bool) type {
     };
 }
 
-/// `Inner`, which says what it has promised.
-fn Declaring(comptime Inner: type) type {
+/// `Inner`, which says what it has promised, or with `constant` that it
+/// promises nothing.
+fn Declaring(comptime Inner: type, comptime constant: bool) type {
     return struct {
         inner: Inner = .{},
 
@@ -349,7 +353,7 @@ fn Declaring(comptime Inner: type) type {
             try ctx.inner.check(io, gpa);
         }
         pub fn promised(ctx: *const @This()) u64 {
-            return @intFromBool(ctx.inner.returned);
+            return if (constant) 0 else @intFromBool(ctx.inner.returned);
         }
     };
 }
@@ -360,7 +364,7 @@ test "a state accepted before a call returned is judged again after it, and the 
         const Lost = Replaced(false, reads);
         const Kept = Replaced(true, reads);
         var runs: [2]u64 = undefined;
-        inline for (.{ Lost, Declaring(Lost) }, .{ Kept, Declaring(Kept) }, &runs) |Losing, Keeping, *made| {
+        inline for (.{ Lost, Declaring(Lost, false) }, .{ Kept, Declaring(Kept, false) }, &runs) |Losing, Keeping, *made| {
             var losing: Losing = .{};
             var report: shakedown.EveryFaultReport = .{};
             try expect.failure(error.CheckFailed, shakedown.everyCrash(t.allocator, &losing, .{ .sim = .{ .watchdog = null }, .diagnostics = &report }));
@@ -370,10 +374,35 @@ test "a state accepted before a call returned is judged again after it, and the 
             var keeping: Keeping = .{};
             const kept = try shakedown.everyCrash(t.allocator, &keeping, .{ .sim = .{ .watchdog = null } });
             try t.expect(kept.rejudged > 0);
+            try expect.equal(0, kept.last);
             made.* = kept.runs;
         }
         // Saying what was promised makes only the repeats go.
         try t.expect(runs[1] < runs[0]);
+    }
+}
+
+test "a constant promise of a check that compares the disk with what returned fails at the last crash point" {
+    // `reads`: the last point has the storage and the promise of the one before.
+    inline for (.{ false, true }) |reads| {
+        const options: shakedown.EveryCrashOptions = .{ .sim = .{ .watchdog = null } };
+        var kept: Declaring(Replaced(true, reads), true) = .{};
+        const whole = try shakedown.everyCrash(t.allocator, &kept, options);
+        try t.expect(whole.last > 0);
+        try expect.equal(0, whole.rejudged);
+
+        for ([_]u32{ 1, 3 }) |shards| {
+            var lost: Declaring(Replaced(false, reads), true) = .{};
+            var report: shakedown.EveryFaultReport = .{};
+            defer report.deinit();
+            var with = options;
+            with.diagnostics = &report;
+            with.shard = .{ .index = shards - 1, .count = shards };
+            try expect.failure(error.CheckFailed, shakedown.everyCrash(t.allocator, &lost, with));
+            try expect.equal(error.PromiseBroken, report.failure.?.err);
+            // After the return, not before a call.
+            try t.expect(report.failure.?.injected == null);
+        }
     }
 }
 

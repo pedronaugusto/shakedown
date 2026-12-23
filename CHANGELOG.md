@@ -6,8 +6,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- `EveryFaultReport.last` counts the crash states of the last point that `everyCrash` recovers again though an earlier point recovered them under the same promise.
+
 ### Changed
 
+- `everyCrash` recovers every state of the last crash point, after the operation returned, whatever a context's `promised` says. A `promised` that leaves out a call that returned, such as a constant for a `check` that compares the disk with what the run did, fails there when the loss is still possible at the end; before, such a sweep passed.
 - The documentation of `everyCrash` says what a large `EveryFaultReport.rejudged` means: a context without `promised` has each state recovered again at every later crash point that leaves it.
 
 ### Fixed

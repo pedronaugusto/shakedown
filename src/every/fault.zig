@@ -140,6 +140,11 @@ pub const EveryFaultReport = struct {
     /// them: with `promised`, those met again under a new promise, and
     /// without it, every one met again.
     rejudged: u64 = 0,
+    /// everyCrash, for a context with `promised`: crash states of the last
+    /// point, after the operation returned, recovered again though an earlier
+    /// point recovered them under the same promise. In neither `repeated` nor
+    /// `rejudged`.
+    last: u64 = 0,
     /// everyCrash, for a context with `class`: the crash states of every
     /// point, each combination of bytes one, before the classes merged them.
     /// Two files of the same bytes that a path may lead to count apart, which

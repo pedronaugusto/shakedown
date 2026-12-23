@@ -702,7 +702,11 @@ for each number. A `check` that looks at the disk alone, and at nothing the run 
 returns a constant. The report's `rejudged` counts the states recovered again: without
 `promised` that is every state a later point leaves too, which can be most of a sweep
 whose files stay unsynced for long. Look at it where a sweep is slow, and with a
-constant hold it at 0 in the test, so that the work cannot come back unseen.
+constant hold it at 0 in the test, so that the work cannot come back unseen. A constant
+where `check` compares the disk with what the run did hides a missing sync, so the last
+point, after `run` returned, recovers all its states whatever `promised` says, and counts
+in `last` those an earlier point had recovered. That finds a loss still possible at the
+end, and not one that only a point in the middle could leave.
 
 A file that is checked before it is believed, and made again when it is refused (an
 index or a cache with a checksum), can be left torn in more ways than a sweep can

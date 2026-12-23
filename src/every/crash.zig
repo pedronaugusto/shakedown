@@ -76,6 +76,13 @@ pub const Error = Sim.InitError || error{ OutOfMemory, Nondeterministic, CheckFa
 /// hides what depends on it. One for a check that looks at the storage alone
 /// is a constant.
 ///
+/// The last point, after `run` returned, recovers every state it can leave
+/// whatever the number says: all the run had to promise is promised there, so
+/// a number that leaves out a returned call fails there when its loss is still
+/// possible at the end. What only a point in the middle could lose is not
+/// found so. `last` counts the recoveries this adds. Of a sweep in shards, the
+/// last shard makes them.
+///
 /// A context that declares `class(ctx, path, bytes) !?u64` says which bytes of
 /// a file come to the same for `recover` and `check`: those one number is
 /// returned for, and bytes with null like no others. It is for a file that is
@@ -155,12 +162,17 @@ fn sweepFrom(gpa: std.mem.Allocator, clean_memory: std.mem.Allocator, ctx: anyty
     @memset(prior, null);
     var sweep: Sweep = .{ .gpa = gpa, .options = options, .config = config, .baseline = clean.trace().records(), .report = .{ .steps = clean.steps(), .runs = 1 }, .prior = prior, .current = current, .skip = skip };
     defer sweep.recovered.deinit(gpa);
+    defer sweep.earlier.deinit(gpa);
     defer sweep.met.deinit(gpa);
     // The first point is before call 1; the last is after the root returned.
     const points = options.shard.range(sweep.report.steps + 1);
     for (@intCast(points.first)..@intCast(points.end)) |point| {
         @memset(sweep.current, null);
-        if (comptime !promises(@TypeOf(ctx))) sweep.recovered.clearRetainingCapacity();
+        if (comptime !promises(@TypeOf(ctx))) {
+            sweep.recovered.clearRetainingCapacity();
+        } else if (sweep.isLast(point)) {
+            std.mem.swap(std.AutoHashMapUnmanaged(Sweep.State, void), &sweep.earlier, &sweep.recovered);
+        }
         const syncs = try sweep.point(ctx, point, null, 0);
         for (1..@as(usize, @min(syncs, options.lying_syncs)) + 1) |lies| _ = try sweep.point(ctx, point, @intCast(syncs - lies), lies);
         std.mem.swap([]?Sweep.Seen, &sweep.prior, &sweep.current);
@@ -228,6 +240,8 @@ const Sweep = struct {
     /// The states recovered so far: this point's, and with `promised` those
     /// of every point.
     recovered: std.AutoHashMapUnmanaged(State, void) = .empty,
+    /// At the last point, with `promised`: what the points before it recovered.
+    earlier: std.AutoHashMapUnmanaged(State, void) = .empty,
     /// Every storage recovered so far, whatever was promised.
     met: std.AutoHashMapUnmanaged(u128, void) = .empty,
     /// What the previous point's run of each lie count left, and this point's.
@@ -272,6 +286,11 @@ const Sweep = struct {
         sweep.report.classed += states;
     }
 
+    /// Whether the point `at` is the one after the root returned.
+    fn isLast(sweep: *const Sweep, at: usize) bool {
+        return at == sweep.baseline.len;
+    }
+
     /// The crash before the call at step `at + 1`, or none after the root returned.
     fn injectedAt(sweep: *const Sweep, at: usize) ?reports.Injected {
         return if (at < sweep.baseline.len) .{ .step = at + 1, .call = sweep.baseline[at].event.call, .fault = .crash } else null;
@@ -303,8 +322,9 @@ const Sweep = struct {
         const promised: u64 = if (comptime promises(@TypeOf(ctx))) ctx.promised() else 0;
         // The previous point's storage and promise: the same crash states,
         // each recovered or found repeated there, so each is a repeat here.
-        // Where nothing says what was promised, no point repeats another.
-        if (comptime promises(@TypeOf(ctx))) if (sweep.skip and !loud) if (sweep.prior[slot]) |seen| if (seen.storage == storage and seen.promised == promised) {
+        // Where nothing says what was promised, no point repeats another, and
+        // the last one recovers its states whatever was said.
+        if (comptime promises(@TypeOf(ctx))) if (sweep.skip and !loud and !sweep.isLast(at)) if (sweep.prior[slot]) |seen| if (seen.storage == storage and seen.promised == promised) {
             sweep.report.repeated += seen.states;
             sweep.merged(@TypeOf(ctx), seen.unmerged, seen.states);
             if (seen.bounded) sweep.report.bounded += 1;
@@ -330,11 +350,15 @@ const Sweep = struct {
             count += 1;
             const digest = found.digest;
             if (!loud) {
-                if ((try sweep.recovered.getOrPut(sweep.gpa, .{ .storage = digest, .promised = promised })).found_existing) {
+                const state: State = .{ .storage = digest, .promised = promised };
+                if ((try sweep.recovered.getOrPut(sweep.gpa, state)).found_existing) {
                     sweep.report.repeated += 1;
                     continue;
                 }
-                if ((try sweep.met.getOrPut(sweep.gpa, digest)).found_existing) sweep.report.rejudged += 1;
+                const met = (try sweep.met.getOrPut(sweep.gpa, digest)).found_existing;
+                if (sweep.earlier.contains(state)) {
+                    sweep.report.last += 1;
+                } else if (met) sweep.report.rejudged += 1;
             }
             var recovery_options = sweep.options.sim;
             recovery_options.faults = &.{};
