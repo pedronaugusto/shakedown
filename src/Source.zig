@@ -386,13 +386,14 @@ pub fn more(s: *Source, average: u32) bool {
     if (average == 0) return false;
     // Continue with probability average / (average + 1): a geometric
     // length whose mean is `average`.
-    const stop = 1_000_000 / (@as(u64, average) + 1);
+    // At least 1, so that a choice of 0 ends a list of any average.
+    const stop = @max(1, 1_000_000 / (@as(u64, average) + 1));
     switch (s.from) {
         .prng => |*prng| if (s.growth < 1000) {
             // Smaller lists while the run is young: the decision leans,
             // and the choice recorded is one that reads as that decision.
             if (s.full()) return false;
-            const young = 1_000_000_000 / (@as(u64, average) * s.growth + 1000);
+            const young = @max(1, 1_000_000_000 / (@as(u64, average) * s.growth + 1000));
             const going = lemire(prng, 999_999) >= young;
             const choice = if (going) stop + lemire(prng, 999_999 - stop) else lemire(prng, stop - 1);
             return s.keep(choice, 999_999) >= stop;
@@ -411,22 +412,26 @@ pub fn setGrowth(s: *Source, per_mille: u16) void {
 }
 
 /// Where a span begins, from `begin` to its `end`.
-pub const Mark = enum(u32) { none = std.math.maxInt(u32), _ };
+pub const Mark = enum(u32) {
+    /// Of a span that is not recorded: only its nesting counts.
+    none = std.math.maxInt(u32),
+    _,
+};
 
 /// Starts a span: the draws until its `end` are one generator call's, which
 /// the shrinker may delete, zero or reorder as a whole.
 pub fn begin(s: *Source) Mark {
+    defer s.depth +|= 1;
     if (!s.recording or s.spans.items.len == s.spans.capacity) return .none;
     const index = s.spans.items.len;
     s.spans.appendAssumeCapacity(.{ .start = @intCast(s.choices.items.len), .end = 0, .depth = s.depth });
-    s.depth += 1;
     return @fromBackingInt(@intCast(index));
 }
 
 pub fn end(s: *Source, mark: Mark) void {
+    s.depth -|= 1;
     if (mark == .none) return;
     s.spans.items[@backingInt(mark)].end = @intCast(s.choices.items.len);
-    s.depth -= 1;
 }
 
 /// The draws recorded so far, and their spans. Empty when not recording.
@@ -438,6 +443,18 @@ pub fn tape(s: *const Source) Tape {
 /// Whether a recording ran past `RecordOptions.max_choices`.
 pub fn overrun(s: *const Source) bool {
     return s.overran;
+}
+
+test "a choice of 0 ends a list of any average, and a young run's list ends too" {
+    for ([_]u32{ 1, 999_999, 1_000_000, std.math.maxInt(u32) }) |average| {
+        var held: Source = try .init(std.testing.allocator, .{ .replay = &.{} });
+        defer held.deinit();
+        try std.testing.expect(!held.more(average));
+        var young: Source = try .init(std.testing.allocator, .{ .prng = 7 });
+        defer young.deinit();
+        young.setGrowth(1);
+        for (0..1000) |_| _ = young.more(average);
+    }
 }
 
 test "the same seed gives the same draws, and another seed others" {

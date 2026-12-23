@@ -528,6 +528,17 @@ test "any draws arrays and slices with their sentinels written, slices as aligne
     }
     try std.testing.expect(longest > 0);
     try std.testing.expect(linked > 1);
+    // A type that recurs through a slice ends too, from a source that keeps
+    // no tape as from one that does.
+    const Tree = struct { children: []const @This() };
+    for (0..4) |seed| {
+        var s: Source = try .init(std.testing.allocator, .{ .prng = seed });
+        defer s.deinit();
+        var trees: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer trees.deinit();
+        _ = try any(&s, Tree, trees.allocator());
+        try expect.equal(@as(u16, 0), s.depth);
+    }
 }
 
 test "an optional pointer ends a recursive type however the choices fall" {
