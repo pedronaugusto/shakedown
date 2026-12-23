@@ -17,6 +17,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- `alloc.Quarantine` stops at a second free of a block in every build. In ReleaseFast, or through `rawFree`, it took the block back twice, and with `reuse_after` unmapped it twice, the second time perhaps another's memory.
+- `alloc.Quarantine` and `Sim.allocator` answer a length near the largest `usize` with `OutOfMemory`, where they panicked.
+- A tape printed as a case ends its process is written whole whatever its length: one that filled the handler's buffer to the byte was cut.
+- `Source.more` ends a list on a choice of 0 for an average of 1,000,000 or more too, and draws one early in a `check` without a panic.
+- `gen.any` ends for a type that recurs through a slice from a source that does not record, as it does from one that does.
 - `Plan`: an entry with `after` counts its calls from the one after the call its entry fired for, whichever of the two is listed first. Listed second, it counted that very call, and its own fault was lost. An entry whose match went to an entry before it no longer counts as fired.
 - `explore` with `.per_process` memory tries every order the preemption bound allows, those of a task that was yet to start when another was chosen too. It left some out and said `complete`. It makes more runs than before for it: orders it took for covered were not, so no option sleeps there any more. In the package's own test, at one preemption, it makes 2032 runs, where `.shared` makes 7882.
 - `explore` fails with `Unsatisfiable` when every run was discarded, and is not `complete` when a run drew more than `max_choices`. What it does after a run grows with the run and no longer with its square.

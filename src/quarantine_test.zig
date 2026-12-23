@@ -64,6 +64,14 @@ test "freed memory is closed, and live memory is not" {
     try testing.expect(try readable(@intFromPtr(kept.ptr) + kept.len - 1));
 }
 
+test "a length no address space has is out of memory" {
+    for ([_]Quarantine.Options.Guard{ .none, .after }) |guard| {
+        var q: Quarantine = .init(.{ .guard = guard });
+        defer q.deinit();
+        try expect.failure(error.OutOfMemory, q.allocator().alloc(u8, std.math.maxInt(usize) - 8));
+    }
+}
+
 test "no address is handed out twice" {
     if (!Quarantine.supported) return error.SkipZigTest;
     var q: Quarantine = .init(.{});

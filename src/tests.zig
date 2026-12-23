@@ -62,6 +62,7 @@ test {
     _ = @import("swarm_test.zig");
     _ = @import("points_test.zig");
     _ = @import("clock_test.zig");
+    _ = @import("alloc/Quarantine.zig");
     _ = @import("quarantine_test.zig");
     _ = @import("no_resize_test.zig");
     _ = @import("unwiped_test.zig");

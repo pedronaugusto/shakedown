@@ -102,6 +102,7 @@ fn alloc(ptr: *anyopaque, len: usize, alignment: Alignment, _: usize) ?[*]u8 {
         return r.bump(size, .fromByteUnits(size));
     }
     const page = std.heap.pageSize();
+    if (len > r.len) return null;
     const size = std.mem.alignForward(usize, len, page);
     return r.bump(size, alignment.max(.fromByteUnits(page)));
 }
@@ -126,6 +127,7 @@ fn resize(_: *anyopaque, memory: []u8, alignment: Alignment, new_len: usize, _: 
     if (new != null) return false;
     // A large block shrinks in place; it cannot grow.
     const page = std.heap.pageSize();
+    if (new_len > std.mem.alignForward(usize, memory.len, page)) return false;
     return std.mem.alignForward(usize, new_len, page) <= std.mem.alignForward(usize, memory.len, page);
 }
 
@@ -245,4 +247,8 @@ test "classes, alignment, resizes and large blocks" {
     const next = try gpa.alloc(u8, 1 << 20);
     defer gpa.free(next);
     try std.testing.expect(next.ptr != large.ptr);
+    // A length no address space has.
+    const huge = std.math.maxInt(usize) - 8;
+    try expect.failure(error.OutOfMemory, gpa.alloc(u8, huge));
+    try std.testing.expect(!gpa.resize(next, huge));
 }

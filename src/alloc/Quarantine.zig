@@ -54,8 +54,9 @@ pub const Options = struct {
     pub const Guard = enum { none, after };
 };
 
-/// A whole mapping this allocator made: its page-aligned base and its length.
-const Range = struct { base: [*]align(std.heap.page_size_min) u8, len: usize };
+/// A whole mapping this allocator made: its page-aligned base and its
+/// length, and whether its block was freed.
+const Range = struct { base: [*]align(std.heap.page_size_min) u8, len: usize, freed: bool = false };
 
 /// Whether this target quarantines; elsewhere blocks are plain pages.
 pub const supported = builtin.target.os.tag == .windows or have_mprotect;
@@ -105,6 +106,7 @@ fn alloc(ptr: *anyopaque, len: usize, alignment: Alignment, ret_addr: usize) ?[*
     const q = of(ptr);
     if (!supported) return std.heap.page_allocator.rawAlloc(len, alignment, ret_addr);
     const page = std.heap.pageSize();
+    if (len > std.math.maxInt(usize) - page) return null;
     const data = std.mem.alignForward(usize, @max(len, 1), page);
     const guard: usize = if (q.options.guard == .after) page else 0;
     const span = std.math.add(usize, data, guard) catch return null;
@@ -160,7 +162,7 @@ fn free(ptr: *anyopaque, memory: []u8, alignment: Alignment, ret_addr: usize) vo
     // A free of memory this allocator never gave out, or gave out and took
     // back already, is the caller's bug: stop at it in every build, not
     // with whatever an `unreachable` lets happen.
-    const found = state.mappings.get(base);
+    const found = takeBack(state, base);
     assert.invariant(found != null, "Quarantine freed a block it does not hold");
     const range = found.?;
     const span = range.len;
@@ -187,6 +189,15 @@ fn free(ptr: *anyopaque, memory: []u8, alignment: Alignment, ret_addr: usize) vo
         state.freed.clearRetainingCapacity();
         state.freed_head = 0;
     }
+}
+
+/// Marks the block of the mapping at `base` freed and returns the mapping;
+/// null where there is none, or its block was freed before.
+fn takeBack(state: anytype, base: usize) ?Range {
+    const range = state.mappings.getPtr(base) orelse return null;
+    if (range.freed) return null;
+    range.freed = true;
+    return range.*;
 }
 
 fn exceeds(limit: aegis.bounded.Limit(usize), amount: usize) bool {
@@ -223,4 +234,20 @@ fn decommit(at: [*]align(std.heap.page_size_min) u8, len: usize) bool {
 
 fn release(range: Range) void {
     std.heap.PageAllocator.unmap(range.base[0..range.len]);
+}
+
+test "a block is taken back once" {
+    if (!supported) return error.SkipZigTest;
+    for ([_]?aegis.units.Bytes(usize){ null, .fromRaw(1 << 30) }) |reuse_after| {
+        var q: Quarantine = .init(.{ .reuse_after = reuse_after });
+        defer q.deinit();
+        const gpa = q.allocator();
+        const block = try gpa.alloc(u8, 10);
+        const base = std.mem.alignBackward(usize, @intFromPtr(block.ptr), std.heap.pageSize()); // safe: an address, kept as a number for page arithmetic
+        gpa.free(block);
+        var held = q.state.acquire();
+        defer held.deinit();
+        try std.testing.expect(takeBack(held.value(), base) == null);
+        try std.testing.expect(takeBack(held.value(), base + std.heap.pageSize() * 1000) == null);
+    }
 }
