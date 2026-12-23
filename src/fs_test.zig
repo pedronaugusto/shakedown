@@ -2,6 +2,9 @@ const std = @import("std");
 const expect = @import("expect.zig");
 const builtin = @import("builtin");
 const Sim = @import("Sim.zig");
+const Clock = @import("Clock.zig");
+const FaultIo = @import("FaultIo.zig");
+const Layer = @import("layer.zig").Layer;
 const Io = std.Io;
 const t = std.testing;
 test "Fs basic tree and files" {
@@ -1069,6 +1072,48 @@ test "Fs a simulation's Io names its node's disk, and no other Io names one" {
     const diskless = try Sim.init(t.allocator, .{ .watchdog = null, .fs = null });
     defer diskless.deinit();
     try expect.equal(@as(?*Sim.Fs, null), Sim.fsOf(diskless.io()));
+}
+
+test "Fs a simulation is found beneath whatever wraps its Io, by a question that is no step of it" {
+    const Under = Layer(struct { unused: u8 = 0 }, .{});
+    const late: @FieldType(Sim.Options, "faults") = &.{.{ .at = .{ .nth = .{ .call = .dirOpenDir, .n = 9 } }, .fault = .{ .fail = error.AccessDenied } }};
+    // With faults planned a node's Io is routed to one fault layer all share.
+    for ([_]@FieldType(Sim.Options, "faults"){ &.{}, late }) |faults| {
+        const sim = try Sim.init(t.allocator, .{ .watchdog = null, .faults = faults });
+        defer sim.deinit();
+        const node = try sim.node("b", .{});
+        for ([_]Io{ sim.io(), node.io() }, [_]*Sim.Fs{ sim.fs(), node.fs() }) |io, fs| {
+            var layer: Under = .init(io, .{});
+            var clock: Clock = .init(layer.io(), .{});
+            const fio = try FaultIo.init(t.allocator, clock.io(), .{ .trace = .all });
+            defer fio.deinit();
+            var outer: Under = .init(fio.io(), .{});
+            // A vtable copied by hand, with one slot replaced.
+            var copied = outer.io().vtable.*;
+            copied.fileSync = t.io.vtable.fileSync;
+            const by_hand: Io = .{ .userdata = outer.io().userdata, .vtable = &copied };
+
+            const steps = sim.steps();
+            const records = sim.trace().records().len;
+            const faulty_steps = fio.steps().peek();
+            for ([_]Io{ layer.io(), clock.io(), fio.io(), outer.io(), by_hand }) |wrapped| {
+                try expect.equal(fs, Sim.fsOf(wrapped).?);
+                try t.expect(Sim.programsOf(wrapped) != null and Sim.socketsOf(wrapped) != null);
+            }
+            try expect.equal(steps, sim.steps());
+            try expect.equal(records, sim.trace().records().len);
+            try expect.equal(faulty_steps, fio.steps().peek());
+            try expect.equal(@as(usize, 0), fio.trace().records().len);
+        }
+    }
+    const diskless = try Sim.init(t.allocator, .{ .watchdog = null, .fs = null });
+    defer diskless.deinit();
+    var over_diskless: Under = .init(diskless.io(), .{});
+    try expect.equal(@as(?*Sim.Fs, null), Sim.fsOf(over_diskless.io()));
+    try t.expect(Sim.programsOf(over_diskless.io()) != null);
+    var real: Under = .init(t.io, .{});
+    try expect.equal(@as(?*Sim.Fs, null), Sim.fsOf(real.io()));
+    try expect.equal(@as(?*Sim.Fs, null), Sim.fsOf(.failing));
 }
 
 test "Fs a listing that removes what it lists sees every entry once" {

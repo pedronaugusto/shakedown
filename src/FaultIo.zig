@@ -28,6 +28,7 @@
 //! `FaultIo` must not move, which `init` guarantees by allocating it.
 const std = @import("std");
 const expect = @import("expect.zig");
+const asking = @import("asking.zig");
 const aegis = @import("aegis");
 const wide = @import("wide.zig");
 const Io = std.Io;
@@ -823,6 +824,8 @@ fn passOn(f: *FaultIo, comptime name: []const u8, args: anytype) Return(name) {
     if (comptime std.mem.eql(u8, name, "batchAwaitAsync")) return f.batchAwait(false, args[0], .none);
     if (comptime std.mem.eql(u8, name, "batchAwaitConcurrent")) return f.batchAwait(true, args[0], args[1]);
     if (comptime std.mem.eql(u8, name, "batchCancel")) return f.batchCancel(args[0]);
+    // Not a call of the code under test: no step, no count.
+    if (comptime std.mem.eql(u8, name, "futexWake")) if (asking.asked(args[0])) return f.forward(name, args);
     const call = comptime @field(IoCall, name);
     _ = f.counts[@backingInt(call)].fetchAddWrapping(.fromRaw(1), .monotonic);
     if (!f.watching.contains(call)) {

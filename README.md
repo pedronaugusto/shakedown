@@ -662,7 +662,7 @@ configurable. Simulated handles cannot address real OS files.
 An inode's live contents and metadata differ from its persisted state. `fileSync`
 syncs that inode; on a directory handle it syncs its entry operations.
 `fs.flush(handle, kind)` and `fs.flushDir(handle, kind)` let raw-call seams
-express durability (`Sim.fsOf(io)` finds a simulation's disk from its `Io`, and
+express durability (`Sim.fsOf(io)` finds a simulation's disk from its `Io` or any `Layer` over it, and
 a flush a task makes is a step of the run, a crash point and a record): `writeout` hands changes to the device, `barrier` orders
 previous writeouts before subsequent effects, `data` persists contents and
 length, and `full` persists metadata too. A device flush also persists earlier

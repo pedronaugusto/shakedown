@@ -10,6 +10,7 @@ pub const layers: []const gantry.rules.Layer = &.{
         "src/alloc/Quarantine.zig",
         "src/alloc/Unwiped.zig",
         "src/alloc/Untraced.zig",
+        "src/asking.zig",
         "src/corpus.zig",
         "src/CountingWriter.zig",
         "src/expect.zig",

@@ -29,6 +29,7 @@ const Core = @import("sim/Core.zig");
 const nanoseconds = @import("nanoseconds.zig");
 const ids = @import("ids.zig");
 const calls = @import("sim/calls.zig");
+const asking = @import("asking.zig");
 const Region = @import("sim/Region.zig");
 const Disk = @import("sim/fs/Model.zig");
 const options_mod = @import("sim/options.zig");
@@ -462,23 +463,19 @@ pub fn socketsOf(any: Io) ?Sockets {
     return .{ .context = ctx };
 }
 
-/// The context of a simulation's `Io`, or null for any other `Io`.
+/// The context of the simulation `any` is an `Io` of, itself or beneath
+/// whatever wraps it, or null where there is none.
 fn contextOf(any: Io) ?*Core.Context {
-    if (any.vtable == &calls.vtable) return @ptrCast(@alignCast(any.userdata.?)); // a simulation's own vtable is handed out with a Context as userdata
-    if (any.vtable == &Routing.vtable) return Routing.of(any.userdata).state.context;
-    // A `FaultIo` over a simulation (its fault part, or one a test layers
-    // over `Sim.io`) works on that simulation.
-    if (any.vtable == &FaultIo.vtable) {
-        const fio: *FaultIo = @ptrCast(@alignCast(any.userdata.?)); // FaultIo.io hands out its FaultIo as userdata
-        return contextOf(fio.base);
-    }
-    return null;
+    return @ptrCast(@alignCast(asking.ask(any) orelse return null)); // safe: `calls` and `Routing` answer with a Context, and nothing else answers
 }
 
 /// The simulated disk `io` works on, when `io` is a simulation's
-/// (`Sim.io`, `Node.io`, a simulated process's, a `FaultIo` over one): its node's disk, or null
-/// when that node has none. Null for any other `Io`. A seam whose raw calls
-/// go past the `Io` asks it, to make them on the simulation instead.
+/// (`Sim.io`, `Node.io`, a simulated process's, or a `FaultIo`, a `Clock` or
+/// any `Layer` over one): its node's disk, or null when that node has none,
+/// where `programsOf` is not null. Null for any other `Io`. A seam whose raw
+/// calls go past the `Io` asks it, to make them on the simulation instead. A
+/// `Layer` that overrides `futexWake` and does not pass a wake on hides the
+/// simulation from it.
 pub fn fsOf(any: Io) ?*Fs {
     const ctx = contextOf(any) orelse return null;
     return ctx.core.diskOf(ctx.node);

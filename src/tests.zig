@@ -23,6 +23,7 @@ test {
     _ = @import("classes_test.zig");
     _ = @import("shakedown.zig");
     _ = @import("layer.zig");
+    _ = @import("asking.zig");
     _ = @import("tasks.zig");
     _ = @import("Clock.zig");
     _ = @import("nanoseconds.zig");

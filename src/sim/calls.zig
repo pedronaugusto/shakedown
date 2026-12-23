@@ -11,6 +11,7 @@ const builtin = @import("builtin");
 const std = @import("std");
 const Io = std.Io;
 const Core = @import("Core.zig");
+const asking = @import("../asking.zig");
 const nanoseconds = @import("../nanoseconds.zig");
 const Task = Core.Task;
 const fs_calls = @import("fs/calls.zig");
@@ -284,6 +285,7 @@ const slots = struct {
     }
 
     pub fn futexWake(userdata: ?*anyopaque, ptr: *const u32, max_waiters: u32) void {
+        if (asking.answer(ptr, userdata.?)) return;
         const c = Core.of(userdata);
         const e = c.enter(@returnAddress(), true);
         c.touch(Core.Object.futex(@intFromPtr(ptr)), true); // safe: the address only identifies the futex
