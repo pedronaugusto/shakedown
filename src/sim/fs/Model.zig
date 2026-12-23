@@ -283,6 +283,10 @@ fn findHashed(fs: *const Model, entries: []const Entry, parent_id: u32, hash: u6
     for (entries, 0..) |e, i| if (e.parent == parent_id and e.name.hash == hash and fs.sameName(e.name.bytes, name)) return i;
     return null;
 }
+fn named(fs: *const Model, inode: u32) bool {
+    for (fs.root.entries.items) |e| if (e.inode == inode) return true;
+    return false;
+}
 fn parentOf(fs: *const Model, inode: u32) u32 {
     for (fs.root.entries.items) |e| if (e.inode == inode) return e.parent;
     return 0;
@@ -339,6 +343,8 @@ pub fn parent(fs: *Model, base: u32, path: []const u8) Error!Parent {
     if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return error.BadPathName;
     const id = if (start == 0) base else try fs.resolve(base, path[0..start], true);
     if (fs.root.nodes.items[id].kind != .directory) return error.NotDir;
+    // A handle outlives its directory's removal, and nothing is made there.
+    if (id != 0 and !fs.named(id)) return error.FileNotFound;
     return .{ .inode = id, .name = name };
 }
 fn record(fs: *Model, effect: Effect) !void {
@@ -466,13 +472,18 @@ pub fn rename(fs: *Model, old_base: u32, old_path: []const u8, new_base: u32, ne
     const inode = fs.root.entries.items[i].inode;
     if (fs.find(fs.root.entries.items, to.inode, to.name)) |j| {
         if (preserve) return error.PathAlreadyExists;
-        if (inode == fs.root.entries.items[j].inode and !fs.sameName(from.name, to.name)) return;
-        const src_kind = fs.root.nodes.items[inode].kind;
         const dst = fs.root.entries.items[j].inode;
-        const dst_kind = fs.root.nodes.items[dst].kind;
-        if (src_kind == .directory and dst_kind != .directory) return error.NotDir;
-        if (src_kind != .directory and dst_kind == .directory) return error.IsDir;
-        if (dst_kind == .directory) for (fs.root.entries.items) |e| if (e.parent == dst) return error.DirNotEmpty;
+        if (inode == dst) {
+            // Another link of the file, or the entry under the name it has:
+            // both stay. What is left is an entry whose case changes.
+            if (i != j or std.mem.eql(u8, fs.root.entries.items[i].name.bytes, to.name)) return;
+        } else {
+            const src_kind = fs.root.nodes.items[inode].kind;
+            const dst_kind = fs.root.nodes.items[dst].kind;
+            if (src_kind == .directory and dst_kind != .directory) return error.NotDir;
+            if (src_kind != .directory and dst_kind == .directory) return error.IsDir;
+            if (dst_kind == .directory) for (fs.root.entries.items) |e| if (e.parent == dst) return error.DirNotEmpty;
+        }
     }
     if (fs.root.nodes.items[inode].kind == .directory) {
         var ancestor = to.inode;
@@ -1594,6 +1605,57 @@ pub fn realPath(fs: *const Model, inode: u32, out: []u8) Error!usize {
         };
     }
     return used_len;
+}
+
+test "nothing is made in a directory that was deleted" {
+    var source: Source = try .init(std.testing.allocator, .{ .prng = 0 });
+    defer source.deinit();
+    const fs = try Model.init(std.testing.allocator, &source, .{});
+    defer fs.deinit();
+    try fs.write("f", "x");
+    try fs.mkdir("d");
+    const d = try fs.resolve(0, "d", true);
+    const dir = try fs.openHandle(d, true, false, false, true);
+    defer fs.close(dir.handle);
+    const f = try fs.resolve(0, "f", true);
+    try fs.remove(0, "d", true);
+    try std.testing.expectError(error.FileNotFound, fs.openOrCreate(d, "x", .default_file, false));
+    try std.testing.expectError(error.FileNotFound, fs.openOrCreate(d, "x", .default_file, true));
+    try std.testing.expectError(error.FileNotFound, fs.create(d, "x", .directory, .default_dir, null));
+    try std.testing.expectError(error.FileNotFound, fs.link(f, d, "x"));
+    try std.testing.expectError(error.FileNotFound, fs.rename(0, "f", d, "x", false));
+    try expect.equal(f, try fs.resolve(0, "f", true));
+}
+
+test "a rename onto the file's other link, or onto its own name, changes nothing" {
+    var source: Source = try .init(std.testing.allocator, .{ .prng = 0 });
+    defer source.deinit();
+    const fs = try Model.init(std.testing.allocator, &source, .{});
+    defer fs.deinit();
+    try fs.write("d1/a", "x");
+    try fs.mkdir("d2");
+    const a = try fs.resolve(0, "d1/a", true);
+    try fs.link(a, 0, "d2/a");
+    try fs.rename(0, "d1/a", 0, "d2/a", false);
+    try fs.rename(0, "d1", 0, "d1", false);
+    try expect.equal(a, try fs.resolve(0, "d1/a", true));
+    try expect.equal(a, try fs.resolve(0, "d2/a", true));
+}
+
+test "a directory with files in it takes its own name in another case" {
+    inline for (.{ .darwin, .windows }) |kind| {
+        var source: Source = try .init(std.testing.allocator, .{ .prng = 0 });
+        defer source.deinit();
+        const fs = try Model.init(std.testing.allocator, &source, .{ .names = kind });
+        defer fs.deinit();
+        try fs.write("Docs/f", "x");
+        const docs = try fs.resolve(0, "Docs", true);
+        try fs.rename(0, "Docs", 0, "docs", false);
+        const at = fs.find(fs.root.entries.items, 0, "DOCS").?;
+        try std.testing.expectEqualStrings("docs", fs.root.entries.items[at].name.bytes);
+        try expect.equal(docs, fs.root.entries.items[at].inode);
+        _ = try fs.resolve(0, "docs/f", true);
+    }
 }
 
 /// Every subset in every order, the states `CrashStateIterator` must reach.

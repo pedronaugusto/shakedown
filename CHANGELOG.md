@@ -17,6 +17,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- On the simulated disk, creating, linking or renaming into a directory that was deleted while a handle to it is open is `FileNotFound`, as on Linux and macOS.
+- On the simulated disk, renaming a file onto another link of it in another directory leaves both, and renaming an entry to its own name does nothing. A directory with files in it can change the case of its name where names have none.
 - The shrinker goes on when a swap of two sibling spans leaves a shorter tape, where it panicked and the failing tape was lost.
 - A `.window` trace lets go of the names of records it no longer keeps, so it does not grow with the run.
 - `linearizable` with more rejected states than `max_cache_entries` keeps a quarter of the cache free, so a lookup no longer walks all of it.
