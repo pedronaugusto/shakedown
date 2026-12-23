@@ -17,6 +17,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- The shrinker goes on when a swap of two sibling spans leaves a shorter tape, where it panicked and the failing tape was lost.
+- A `.window` trace lets go of the names of records it no longer keeps, so it does not grow with the run.
+- `linearizable` with more rejected states than `max_cache_entries` keeps a quarter of the cache free, so a lookup no longer walks all of it.
+- `shakedown-fuzz --store` takes a relative path: the store was made in the package's own directory and the session reported as having run no input.
 - `alloc.Quarantine` stops at a second free of a block in every build. In ReleaseFast, or through `rawFree`, it took the block back twice, and with `reuse_after` unmapped it twice, the second time perhaps another's memory.
 - `alloc.Quarantine` and `Sim.allocator` answer a length near the largest `usize` with `OutOfMemory`, where they panicked.
 - A tape printed as a case ends its process is written whole whatever its length: one that filled the handler's buffer to the byte was cut.

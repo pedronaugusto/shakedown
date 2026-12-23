@@ -308,6 +308,8 @@ const Shrinker = struct {
         if (try s.attempt()) return;
         var a: usize = 0;
         while (a + 1 < count) : (a += 1) {
+            // A swap that was kept may have drawn a shorter tape.
+            if (start + width * count > s.best.items.len) return;
             if (first + a + 1 >= s.spans.items.len or s.spans.items[first + a + 1].end > s.best.items.len) return;
             try s.startCandidate();
             const blocks = s.candidate.items[start..][0 .. width * count];
@@ -430,6 +432,47 @@ const SumAtLeast = struct {
         return if (sum >= self.threshold) .{ .fails = self.source.tape() } else .other;
     }
 };
+
+/// A length, then that many values, each a span of one choice as the length
+/// is: they sort as one run, and a sort changes how many are drawn.
+const Counted = struct {
+    source: Source,
+
+    fn run(ctx: *anyopaque, choices: []const u64) Allocator.Error!Verdict {
+        const self: *Counted = @ptrCast(@alignCast(ctx)); // the test hands its own context to `shrink`
+        self.source.restart(.{ .replay = choices });
+        const n = self.draw();
+        var fails = n >= 1;
+        for (0..@intCast(n)) |i| {
+            const value = self.draw();
+            fails = fails and (if (i == 0) n + value == 9 else value == @as(u64, if (i % 2 == 1) 9 else 8));
+        }
+        return if (fails) .{ .fails = self.source.tape() } else .other;
+    }
+
+    fn draw(self: *Counted) u64 {
+        const span = self.source.begin();
+        defer self.source.end(span);
+        return self.source.below(20);
+    }
+};
+
+test "a swap that leaves a shorter tape ends the sort of its run" {
+    const gpa = std.testing.allocator;
+    var ctx: Counted = .{ .source = try .initRecording(gpa, .{ .prng = 0 }, .{}) };
+    defer ctx.source.deinit();
+    const first = try Counted.run(&ctx, &.{ 5, 4, 9, 8, 9, 8 });
+    const choices = try gpa.dupe(u64, first.fails.choices);
+    defer gpa.free(choices);
+    const bounds = try gpa.dupe(u64, first.fails.bounds);
+    defer gpa.free(bounds);
+    const spans = try gpa.dupe(Tape.Span, first.fails.spans);
+    defer gpa.free(spans);
+    const result = try shrink(gpa, .{ .choices = choices, .bounds = bounds, .spans = spans }, .{ .ctx = &ctx, .run = Counted.run }, 5000);
+    defer gpa.free(result.choices);
+    try std.testing.expect(result.choices.len < choices.len);
+    try std.testing.expect(try Counted.run(&ctx, result.choices) == .fails);
+}
 
 test "a failing list shrinks to the fewest, smallest elements that still fail" {
     var ctx: SumAtLeast = .{ .threshold = 300, .source = try .initRecording(std.testing.allocator, .{ .prng = 0 }, .{}) };

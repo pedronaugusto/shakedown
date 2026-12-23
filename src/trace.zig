@@ -33,6 +33,9 @@ pub fn Trace(comptime Event: type) type {
         /// Each interned string by its bytes, to the copy that ends in a zero.
         strings: std.StringHashMapUnmanaged([:0]const u8) = .empty,
         arena: std.heap.ArenaAllocator,
+        /// Private: in `.window`, how many strings are interned before those
+        /// of records gone are let go.
+        strings_most: u32 = 256,
         count: u64 = 0,
         /// Records `keep` could not store, out of memory: hashed, and
         /// counted here, never in `records` or `len`.
@@ -119,6 +122,7 @@ pub fn Trace(comptime Event: type) type {
             errdefer if (hashed) {
                 _ = t.prefixes.pop();
             };
+            if (t.mode == .window and t.strings.count() >= t.strings_most) try t.dropStrings();
             var kept = record;
             kept.event = try t.intern(Event, record.event);
             switch (t.mode) {
@@ -135,6 +139,32 @@ pub fn Trace(comptime Event: type) type {
             }
             if (hashed) t.entries.appendAssumeCapacity(.{ .step = record.step, .call = callHash(record), .whole = h });
             t.count += 1;
+        }
+
+        /// Interns the strings of the kept records anew, and lets go of every
+        /// other. The next time is once there are four times as many.
+        fn dropStrings(t: *Self) AppendError!void {
+            // As `records` has them, each at its place in the ring's first
+            // half; the second half repeats it.
+            const filled: usize = @min(t.count, t.kept.items.len / 2);
+            const events = try t.gpa.alloc(Event, filled);
+            defer t.gpa.free(events);
+            var old = .{ t.strings, t.arena };
+            t.strings = .empty;
+            t.arena = .init(t.gpa);
+            errdefer {
+                t.strings.deinit(t.gpa);
+                t.arena.deinit();
+                t.strings, t.arena = old;
+            }
+            for (events, t.kept.items[0..filled]) |*event, record| event.* = try t.intern(Event, record.event);
+            for (events, 0..) |event, i| {
+                t.kept.items[i].event = event;
+                t.kept.items[i + t.kept.items.len / 2].event = event;
+            }
+            t.strings_most = @max(256, t.strings.count() *| 4);
+            old[0].deinit(t.gpa);
+            old[1].deinit();
         }
 
         /// `append` for a caller whose own work goes on whatever the trace
@@ -384,6 +414,23 @@ test "keep counts what it cannot store, hashes it, and says so" {
     defer out.deinit();
     try t.format(&out.writer);
     try std.testing.expectEqualStrings("(1 records dropped: out of memory)\n", out.written());
+}
+
+test "a window lets go of the names of records it no longer keeps" {
+    const gpa = std.testing.allocator;
+    for ([_]u32{ 4, 300 }) |n| {
+        var window: TestTrace = .init(gpa, .{ .window = n });
+        defer window.deinit();
+        var buffer: [16]u8 = undefined;
+        for (0..5000) |i| {
+            try window.append(.{ .step = i, .event = .{ .name = try std.mem.print(&buffer, "name {d}", .{i}), .value = 0 } });
+            try std.testing.expect(window.strings.count() <= 4 * @max(n, 64));
+            for (window.records(), 0..) |record, back| {
+                if (i % 97 != 0) break;
+                try std.testing.expectEqualStrings(try std.mem.print(&buffer, "name {d}", .{i + 1 + back - window.records().len}), record.event.name);
+            }
+        }
+    }
 }
 
 test "a window keeps the newest records and the hash, and nothing that grows" {

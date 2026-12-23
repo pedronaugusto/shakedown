@@ -82,6 +82,7 @@ test {
     _ = @import("wide.zig");
     _ = @import("parsers_test.zig");
     _ = @import("explore.zig");
+    _ = @import("linearizable.zig");
     _ = @import("explore_test.zig");
     _ = @import("shrink_challenge_test.zig");
     _ = @import("sim_test.zig");

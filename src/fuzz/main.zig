@@ -43,6 +43,15 @@ const Options = struct {
     }
 };
 
+/// The package's own directory in the store `root`, made where it was not,
+/// its path absolute: the builds that are given it run in the package's
+/// directory and not in this program's.
+fn storeOf(a: std.mem.Allocator, io: Io, root: []const u8, name: []const u8) ![]const u8 {
+    const path = try std.Io.Dir.path.join(a, &.{ root, name });
+    try Io.Dir.cwd().createDirPath(io, path);
+    return Io.Dir.cwd().realPathFileAlloc(io, path, a);
+}
+
 pub fn main(init: std.process.Init) !u8 {
     const a = init.arena.allocator();
     const io = init.io;
@@ -52,8 +61,7 @@ pub fn main(init: std.process.Init) !u8 {
     };
     const package = try Io.Dir.cwd().realPathFileAlloc(io, options.package, a);
     const name = std.Io.Dir.path.basename(package);
-    const store_root = options.store orelse try std.Io.Dir.path.join(a, &.{ init.environ_map.get("HOME") orelse "/tmp", "shakedown-fuzz" });
-    const store = try std.Io.Dir.path.join(a, &.{ store_root, name });
+    const store = try storeOf(a, io, options.store orelse try std.Io.Dir.path.join(a, &.{ init.environ_map.get("HOME") orelse "/tmp", "shakedown-fuzz" }), name);
     const cache = try std.Io.Dir.path.join(a, &.{ store, "cache" });
     const found_dir = try std.Io.Dir.path.join(a, &.{ store, "findings" });
     try Io.Dir.cwd().createDirPath(io, found_dir);
@@ -139,6 +147,19 @@ fn parse(a: std.mem.Allocator, args: []const [:0]const u8) !Options {
     }
     o.build_args = build_args.items;
     return o;
+}
+
+test "a store named by a relative path is given to the builds by its absolute one" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const relative = try std.Io.Dir.path.join(a, &.{ ".zig-cache", "tmp", &tmp.sub_path, "store" });
+    const store = try storeOf(a, std.testing.io, relative, "package");
+    try std.testing.expect(std.Io.Dir.path.isAbsolute(store));
+    try std.testing.expectEqualStrings("package", std.Io.Dir.path.basename(store));
+    try tmp.dir.access(std.testing.io, "store/package", .{});
 }
 
 test "each --build-arg reaches the step's build, in order; an unknown flag is a usage error" {

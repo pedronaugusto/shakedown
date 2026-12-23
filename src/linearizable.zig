@@ -16,6 +16,8 @@ pub const Options = struct {
     max_operations: usize = 256,
     /// Failed (placed-set, model-state) memo entries. Zero disables caching.
     /// Capacity is reduced to fit max_bytes; a full cache only costs speed.
+    /// Room for this many states already rejected, a quarter of it kept free
+    /// so that a lookup stays short.
     max_cache_entries: usize = 1024,
     /// Candidate examinations, including candidates rejected by ordering.
     max_steps: u64 = 1_000_000,
@@ -162,6 +164,19 @@ fn choiceHash(index: usize) u64 {
     return x ^ (x >> 31);
 }
 
+test "a full cache keeps a quarter of its room free, and the states it has" {
+    const Number = struct {
+        pub const State = u32;
+    };
+    var cache: Cache(Number) = .init(64, 1);
+    defer cache.deinit(std.testing.allocator);
+    for (0..1000) |i| try cache.insert(std.testing.allocator, @intCast(i), &.{true}, choiceHash(i));
+    var free: usize = 0;
+    for (cache.entries) |entry| free += @intFromBool(!entry.occupied);
+    try std.testing.expect(free == 16);
+    for (0..1000) |i| try std.testing.expect(cache.contains(@intCast(i), &.{true}, choiceHash(i)) == (i < 48));
+}
+
 fn Cache(comptime Model: type) type {
     return struct {
         const Self = @This();
@@ -170,6 +185,7 @@ fn Cache(comptime Model: type) type {
         masks: []bool,
         width: usize,
         capacity: usize,
+        filled: usize = 0,
 
         fn init(capacity: usize, width: usize) Self {
             return .{ .entries = &.{}, .masks = &.{}, .width = width, .capacity = capacity };
@@ -207,12 +223,15 @@ fn Cache(comptime Model: type) type {
         fn insert(self: *Self, gpa: std.mem.Allocator, state: Model.State, used: []const bool, hash: u64) Error!void {
             if (self.capacity == 0) return;
             if (self.entries.len == 0) try self.allocate(gpa);
+            // A full table would be walked whole by every lookup that misses.
+            if (self.filled == self.capacity - self.capacity / 4) return;
             var index: usize = @intCast(hash % self.entries.len);
             for (0..self.entries.len) |_| {
                 const entry = &self.entries[index];
                 if (!entry.occupied) {
                     entry.* = .{ .occupied = true, .hash = hash, .state = state };
                     @memcpy(self.mask(index), used);
+                    self.filled += 1;
                     return;
                 }
                 if (entry.hash == hash and std.mem.eql(bool, self.mask(index), used) and equal(entry.state, state)) return;
