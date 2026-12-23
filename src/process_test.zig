@@ -380,6 +380,37 @@ test "a replaced process keeps its streams alone, starts where it is told, with 
     try expect.equal(Sim.Outcome.finished, sim.run(Holding.run, .{sim.io()}));
 }
 
+const Dialing = struct {
+    const address: Io.net.IpAddress = .{ .ip4 = .loopback(90) };
+
+    fn dial(init: std.process.Init) !void {
+        _ = try address.connect(init.io, .{ .mode = .stream });
+    }
+
+    fn run(io: Io) !void {
+        var server = try address.listen(io, .{});
+        defer server.deinit(io);
+        var child = try std.process.spawn(io, .{ .argv = &.{"dial"} });
+        try io.sleep(.fromMicroseconds(50), .awake);
+        child.kill(io);
+        const Accepting = struct {
+            fn accept(io_: Io, s: *Io.net.Server) !void {
+                (try s.accept(io_)).close(io_);
+            }
+        };
+        var accepting = try io.concurrent(Accepting.accept, .{ io, &server });
+        try io.sleep(.fromSeconds(1), .awake);
+        try expect.failure(error.Canceled, accepting.cancel(io));
+    }
+};
+
+test "a process killed as it connects takes its connection with it" {
+    const sim = try Sim.init(t.allocator, .{ .watchdog = null });
+    defer sim.deinit();
+    try sim.programs().register("dial", Dialing.dial, .{});
+    try expect.equal(Sim.Outcome.finished, sim.run(Dialing.run, .{sim.io()}));
+}
+
 const Logging = struct {
     fn run(io: Io) !void {
         const log = try Io.Dir.cwd().createFile(io, "log", .{});

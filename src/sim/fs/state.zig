@@ -45,6 +45,9 @@ pub const Node = struct {
     disk_meta: Meta,
     target: ?*Name = null,
     misdirect: ?u64 = null,
+    /// The network's id of the listener a Unix socket's path was made for;
+    /// 0 for any other file, and once the machine went down.
+    socket: u32 = 0,
     /// What the device would hold once every write reached it, where a
     /// lost write left it apart from `live`; null where the two agree. A
     /// sync makes this durable, not `live`; a crash drops it.

@@ -790,7 +790,9 @@ test "Net invalid link configuration fails before running" {
 }
 
 test "Net TCP retransmission delivers bytes exactly once in order" {
-    var source = try Source.init(t.allocator, .{ .replay = &.{ 0, 999999, 0, 999999, 999999 } });
+    // The handshake and the first byte are each lost once; the second byte and
+    // the end of either side arrive at the first try.
+    var source = try Source.init(t.allocator, .{ .replay = &.{ 0, 999999, 0, 999999, 999999, 999999, 999999 } });
     defer source.deinit();
     const sim = try Sim.init(t.allocator, .{ .source = &source, .schedule = .fifo, .watchdog = null });
     defer sim.deinit();
@@ -929,11 +931,297 @@ test "Net exponential latency agrees with independent inverse CDF landmarks" {
     try expect.equal('b', byte[0]);
 }
 
+/// `read`, or `Timeout` after a second.
+fn readSoon(io: Io, stream: Io.net.Stream, buf: []u8) !usize {
+    var vectors = [_][]u8{buf};
+    const result = try io.operateTimeout(.{ .net_read = .{ .socket_handle = stream.socket.handle, .data = &vectors } }, timeout(std.time.ns_per_s));
+    return (try result.net_read).data_len;
+}
+
+/// Two nodes, a listener on the second and a connection from the first.
+const Linked = struct {
+    sim: *Sim,
+    a: *Sim.Node,
+    b: *Sim.Node,
+    server: Io.net.Server,
+    client: Io.net.Stream,
+    peer: Io.net.Stream,
+
+    fn on(s: *Sim, a: *Sim.Node, b: *Sim.Node, options: Io.net.IpAddress.ListenOptions) !Linked {
+        const address = try Io.net.IpAddress.parseIp4("10.6.0.2", 80);
+        var server = try address.listen(b.io(), options);
+        const client = try address.connect(a.io(), .{ .mode = .stream });
+        return .{ .sim = s, .a = a, .b = b, .server = server, .client = client, .peer = try server.accept(b.io()) };
+    }
+
+    fn run(comptime body: anytype) !void {
+        const sim = try Sim.init(t.allocator, .{ .watchdog = null });
+        defer sim.deinit();
+        const a = try sim.node("a", .{});
+        const b = try sim.node("b", .{ .addresses = &.{try Io.net.IpAddress.parseIp4("10.6.0.2", 80)} });
+        try finished(sim.run(body, .{ sim, a, b }));
+    }
+};
+
+test "Net the end of a stream crosses the link as its bytes do" {
+    try Linked.run(struct {
+        fn run(s: *Sim, a: *Sim.Node, b: *Sim.Node) !void {
+            const l = try Linked.on(s, a, b, .{});
+            var buf: [4]u8 = undefined;
+            s.net().partition(&.{a}, &.{b});
+            l.client.close(a.io());
+            try expect.failure(error.Timeout, readSoon(b.io(), l.peer, &buf));
+            s.net().heal();
+            try expect.equal(0, try readSoon(b.io(), l.peer, &buf));
+            // What is sent then is sent, and draws a reset a round trip later.
+            const at = s.now(.awake).nanoseconds;
+            try expect.equal(4, try write(b.io(), l.peer, "late"));
+            try s.io().sleep(.fromMicroseconds(201), .awake);
+            try expect.failure(error.ConnectionResetByPeer, write(b.io(), l.peer, "late"));
+            try expect.equal(201_000, s.now(.awake).nanoseconds - at);
+            l.peer.close(b.io());
+            try expect.equal(1, s.core.network.sockets.count());
+        }
+    }.run);
+}
+
+test "Net a reset and a killed node's word cross the link too" {
+    try Linked.run(struct {
+        fn run(s: *Sim, a: *Sim.Node, b: *Sim.Node) !void {
+            const l = try Linked.on(s, a, b, .{});
+            var buf: [4]u8 = undefined;
+            s.net().hold(a, b);
+            a.kill();
+            try expect.failure(error.Timeout, readSoon(b.io(), l.peer, &buf));
+            s.net().release(a, b);
+            try expect.failure(error.ConnectionResetByPeer, readSoon(b.io(), l.peer, &buf));
+        }
+    }.run);
+}
+
+test "Net a connect learns there is no listener from the other side" {
+    try Linked.run(struct {
+        fn run(s: *Sim, a: *Sim.Node, b: *Sim.Node) !void {
+            const address = try Io.net.IpAddress.parseIp4("10.6.0.2", 81);
+            const at = s.now(.awake).nanoseconds;
+            try expect.failure(error.ConnectionRefused, address.connect(a.io(), .{ .mode = .stream }));
+            try expect.equal(200_000, s.now(.awake).nanoseconds - at);
+            s.net().partition(&.{a}, &.{b});
+            try expect.failure(error.Timeout, address.connect(a.io(), .{ .mode = .stream }));
+            try expect.equal(0, s.core.network.sockets.count());
+        }
+    }.run);
+}
+
+test "Net only a partition or lost packets run a stream out of time" {
+    try Linked.run(struct {
+        fn run(s: *Sim, a: *Sim.Node, b: *Sim.Node) !void {
+            const l = try Linked.on(s, a, b, .{});
+            var buf: [4096]u8 = undefined;
+            s.net().hold(a, b);
+            try expect.equal(1, try write(a.io(), l.client, "x"));
+            try s.io().sleep(.fromSeconds(61), .awake);
+            s.net().release(a, b);
+            try expect.equal(1, try readSoon(b.io(), l.peer, &buf));
+            // Slow is not lost: 64 KiB take more than a minute here.
+            try s.net().link(a, b, .{ .bandwidth = 1000 });
+            const bytes: [65536]u8 = @splat('y');
+            try expect.equal(bytes.len, try write(a.io(), l.client, &bytes));
+            try expect.equal(buf.len, try read(b.io(), l.peer, &buf));
+        }
+    }.run);
+}
+
+test "Net a receiver that reads no more leaves the sender's writes alone" {
+    try Linked.run(struct {
+        fn run(s: *Sim, a: *Sim.Node, b: *Sim.Node) !void {
+            const l = try Linked.on(s, a, b, .{});
+            try l.peer.shutdown(b.io(), .recv);
+            const bytes: [65536]u8 = @splat('y');
+            // More than its buffer holds: nothing of it is kept.
+            for (0..8) |_| {
+                try expect.equal(bytes.len, try write(a.io(), l.client, &bytes));
+                try s.io().sleep(.fromMilliseconds(1), .awake);
+            }
+            var buf: [1]u8 = undefined;
+            try expect.equal(0, try readSoon(b.io(), l.peer, &buf));
+        }
+    }.run);
+}
+
+test "Net a repeated pattern is a few packets, and a pool with none left is waited for" {
+    const sim = try Sim.init(t.allocator, .{ .watchdog = null, .net = .{ .max_packets = 1 } });
+    defer sim.deinit();
+    _ = sim.net();
+    const Work = struct {
+        fn drain(io: Io, stream: Io.net.Stream, total: *usize) !void {
+            var buf: [512]u8 = undefined;
+            while (true) {
+                const n = try read(io, stream, &buf);
+                if (n == 0) return;
+                try t.expect(std.mem.allEqual(u8, buf[0..n], 'x'));
+                total.* += n;
+            }
+        }
+        fn run(s: *Sim) !void {
+            const io = s.io();
+            const pair = try Io.net.Socket.createPair(io, .{});
+            defer pair[1].close(io);
+            var total: usize = 0;
+            var reader = try io.concurrent(drain, .{ io, Io.net.Stream{ .socket = pair[1] }, &total });
+            var buffer: [16]u8 = undefined;
+            var writer = (Io.net.Stream{ .socket = pair[0] }).writer(io, &buffer);
+            try writer.interface.splatByteAll('x', 4096);
+            try writer.interface.flush();
+            pair[0].close(io);
+            try reader.await(io);
+            try expect.equal(4096, total);
+        }
+    };
+    try finished(sim.run(Work.run, .{sim}));
+}
+
+test "Net connections that die before they are accepted leave the backlog" {
+    try Linked.run(struct {
+        fn run(s: *Sim, a: *Sim.Node, b: *Sim.Node) !void {
+            const address = try Io.net.IpAddress.parseIp4("10.6.0.2", 80);
+            var server = try address.listen(b.io(), .{ .kernel_backlog = 1 });
+            defer server.deinit(b.io());
+            _ = try address.connect(a.io(), .{ .mode = .stream });
+            a.kill();
+            try s.io().sleep(.fromMilliseconds(1), .awake);
+            const client = try address.connect(b.io(), .{ .mode = .stream });
+            defer client.close(b.io());
+            try expect.failure(error.ConnectionRefused, address.connect(b.io(), .{ .mode = .stream }));
+            const peer = try server.accept(b.io());
+            peer.close(b.io());
+        }
+    }.run);
+}
+
+test "Net listeners that share a port listen together, and a connection from it shares it too" {
+    const sim = try Sim.init(t.allocator, .{ .watchdog = null });
+    defer sim.deinit();
+    const Work = struct {
+        fn run(io: Io) !void {
+            const at = try Io.net.IpAddress.parse("127.0.0.1", 80);
+            var first = try at.listen(io, .{ .reuse_address = true });
+            defer first.deinit(io);
+            var second = try at.listen(io, .{ .reuse_address = true });
+            defer second.deinit(io);
+            try expect.failure(error.AddressInUse, at.listen(io, .{}));
+            const client = try at.connect(io, .{ .mode = .stream });
+            defer client.close(io);
+            const peer = try first.accept(io);
+            defer peer.close(io);
+            var other = try (try Io.net.IpAddress.parse("127.0.0.1", 81)).listen(io, .{});
+            defer other.deinit(io);
+            const out = try Sim.socketsOf(io).?.connect(&other.socket.address, .{ .local = at, .reuse_address = true });
+            out.close(io);
+        }
+    };
+    try finished(sim.run(Work.run, .{sim.io()}));
+}
+
+test "Net a Unix socket's path is a file that outlives its listener, and holds no port" {
+    const sim = try Sim.init(t.allocator, .{ .watchdog = null });
+    defer sim.deinit();
+    const Work = struct {
+        fn run(io: Io) !void {
+            const cwd = Io.Dir.cwd();
+            const address = try Io.net.UnixAddress.init("app.sock");
+            var server = try address.listen(io, .{});
+            try expect.equal(Io.File.Kind.unix_domain_socket, (try cwd.statFile(io, "app.sock", .{})).kind);
+            const tcp = try Io.net.IpAddress.parse("127.0.0.1", 49152);
+            try expect.failure(error.ConnectionRefused, tcp.connect(io, .{ .mode = .stream }));
+            server.deinit(io);
+            try expect.failure(error.ConnectionRefused, address.connect(io));
+            try expect.failure(error.AddressInUse, address.listen(io, .{}));
+            try cwd.deleteFile(io, "app.sock");
+            try expect.failure(error.FileNotFound, address.connect(io));
+            var again = try address.listen(io, .{});
+            defer again.deinit(io);
+            const client = try address.connect(io);
+            client.close(io);
+        }
+    };
+    try finished(sim.run(Work.run, .{sim.io()}));
+}
+
+test "Net a connect to a killed node's Unix socket leaves the sockets opened since alone" {
+    const sim = try Sim.init(t.allocator, .{ .watchdog = null, .schedule = .fifo });
+    defer sim.deinit();
+    const a = try sim.node("a", .{});
+    const b = try sim.node("b", .{});
+    const Work = struct {
+        fn dial(io: Io) !void {
+            const address = try Io.net.UnixAddress.init("/s");
+            (try address.connect(io)).close(io);
+        }
+        fn run(s: *Sim, x: *Sim.Node, y: *Sim.Node) !void {
+            const address = try Io.net.UnixAddress.init("/s");
+            _ = try address.listen(x.io(), .{});
+            var dialing = try s.io().concurrent(dial, .{x.io()});
+            for (0..64) |_| {
+                if (s.core.network.sockets.count() > 1) break;
+                try s.io().sleep(.zero, .awake);
+            }
+            x.kill();
+            const pair = try Io.net.Socket.createPair(y.io(), .{});
+            defer for (pair) |end| end.close(y.io());
+            const more = try Io.net.Socket.createPair(y.io(), .{});
+            defer for (more) |end| end.close(y.io());
+            dialing.await(s.io()) catch {}; // the node it dials on is gone, whatever it says of that
+            var byte: [1]u8 = undefined;
+            for ([_][2]Io.net.Socket{ pair, more }) |ends| {
+                try expect.equal(1, try write(y.io(), .{ .socket = ends[0] }, "x"));
+                try expect.equal(1, try read(y.io(), .{ .socket = ends[1] }, &byte));
+            }
+        }
+    };
+    try finished(sim.run(Work.run, .{ sim, a, b }));
+}
+
+test "Net a lookup that waits for its queue goes on when nodes were added meanwhile" {
+    const sim = try Sim.init(t.allocator, .{ .watchdog = null });
+    defer sim.deinit();
+    const first = try sim.node("first", .{ .addresses = &.{ try Io.net.IpAddress.parseIp4("10.7.0.1", 0), try Io.net.IpAddress.parseIp4("10.7.0.2", 0) } });
+    try sim.net().dns("many.test", first);
+    const Work = struct {
+        fn look(io: Io, queue: *Io.Queue(Io.net.HostName.LookupResult)) !void {
+            try (try Io.net.HostName.init("many.test")).lookup(io, queue, .{ .port = 80 });
+        }
+        fn run(s: *Sim) !void {
+            const io = s.io();
+            var slot: [1]Io.net.HostName.LookupResult = undefined;
+            var queue: Io.Queue(Io.net.HostName.LookupResult) = .init(&slot);
+            var looking = try io.concurrent(look, .{ io, &queue });
+            var addresses: u8 = 0;
+            var added: usize = 0;
+            while (true) {
+                try io.sleep(.fromNanoseconds(1), .awake);
+                for (0..16) |_| {
+                    var name: [16]u8 = undefined;
+                    _ = try s.node(try std.mem.print(&name, "n{d}", .{added}), .{});
+                    added += 1;
+                }
+                const result = queue.getOne(io) catch |err| if (err == error.Closed) break else return err;
+                if (result != .address) continue;
+                addresses += 1;
+                try expect.equal(addresses, result.address.ip4.bytes[3]);
+            }
+            try looking.await(io);
+            try expect.equal(@as(u8, 2), addresses);
+        }
+    };
+    try finished(sim.run(Work.run, .{sim}));
+}
+
 test "Net accept returns queued connections in virtual handle order" {
     var model = Model.init(t.allocator, .{});
     defer model.deinit();
     const only = try model.addNode(&.{});
-    const listener = try model.bind(only, model.address(only), .listener);
+    const listener = try model.bind(only, model.address(only), .listener, false);
     const first = try model.connect(only, listener.address);
     const second = try model.connect(only, listener.address);
     model.now = 200000;

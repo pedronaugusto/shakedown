@@ -1136,6 +1136,7 @@ fn crashed(fs: *Model) !void {
         n.live = n.disk.retain();
         n.meta = n.disk_meta;
         n.misdirect = null;
+        n.socket = 0;
         if (n.medium) |m| m.release(fs.gpa);
         n.medium = null;
     }

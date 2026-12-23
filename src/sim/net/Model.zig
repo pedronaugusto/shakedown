@@ -51,9 +51,21 @@ pub const Socket = struct {
     /// Its port shared, as `SO_REUSEADDR` and `SO_REUSEPORT` share it: a
     /// later bind of the port that shares it too is let through.
     reuse: bool = false,
-    /// The listener a connecting end dialed, for as long as it lives: a
-    /// connection's destination, whatever became of the end that answered.
-    dialed: ?Handle = null,
+    /// Whether it is the end that connected, and to where: a connection's
+    /// destination, whatever became of the end that answered.
+    client: bool = false,
+    dialed: ?struct { node: NodeId, address: Address } = null,
+    /// Where the accepted end's client connects from.
+    remote: ?Address = null,
+    /// No listener was there, or none with room, when the handshake came.
+    refused: bool = false,
+    /// The end of what its peer sends has come.
+    ended: bool = false,
+    /// The end of what it sends, and a reset, are sent once each.
+    end_sent: bool = false,
+    reset_sent: bool = false,
+    /// Bytes sent to a peer that is gone, until its reset comes.
+    adrift: usize = 0,
     datagrams: std.ArrayList(*Packet) = .empty,
     /// The simulated process that opened it, closed when it ends; 0 for
     /// the test's own.
@@ -62,6 +74,14 @@ pub const Socket = struct {
     /// stays until they arrive and its peer closes, so the peer reads them
     /// and then the end of the stream, as TCP's orderly close has it.
     closed: bool = false,
+
+    /// Whether it holds `addr`'s port on `node`, for that address or for any.
+    /// A Unix socket holds no port.
+    fn at(s: *const Socket, node: NodeId, addr: Address) bool {
+        if (s.node != node or s.path.len != 0 or s.local) return false;
+        if (std.meta.activeTag(s.address) != std.meta.activeTag(addr) or s.address.getPort() != addr.getPort()) return false;
+        return wildcard(s.address) or wildcard(addr) or sameIp(s.address, addr);
+    }
 };
 const Packet = struct {
     from: Handle,
@@ -69,15 +89,21 @@ const Packet = struct {
     source: Address,
     a: NodeId,
     b: NodeId,
-    kind: enum { stream, datagram, handshake },
+    kind: enum { stream, datagram, handshake, end, reset },
     at: i64,
+    /// When it left its sender: what a partition's expiry counts from.
     born: i64,
     delivery: i64,
     blocked: bool = false,
+    /// Sent again until its sender gave up: it expires when it is due.
+    lost: bool = false,
     seq: u64,
     len: usize = 0,
-    data: [65536]u8 = undefined,
+    /// Room for `most_carried` bytes; none for a stream's end or a reset.
+    data: []u8,
 };
+const most_carried = 65536;
+const expiry = 60000000000;
 fn order(_: void, a: *Packet, b: *Packet) std.math.Order {
     if (a.blocked != b.blocked) return if (a.blocked) .gt else .lt;
     return if (a.at == b.at) std.math.order(a.seq, b.seq) else std.math.order(a.at, b.at);
@@ -98,6 +124,10 @@ owned: std.ArrayList(*Socket) = .empty,
 idle: std.ArrayList(*Socket) = .empty,
 packets: std.ArrayList(*Packet) = .empty,
 free_packets: std.ArrayList(*Packet) = .empty,
+/// Packets for the ends of streams and for resets, which no close may lack:
+/// two are free for every socket there is.
+signals: std.ArrayList(*Packet) = .empty,
+free_signals: std.ArrayList(*Packet) = .empty,
 queue: std.PriorityQueue(*Packet, void, order),
 drawn_by: ?*anyopaque = null,
 draw_fn: ?*const fn (*anyopaque, u64) u64 = null,
@@ -112,13 +142,18 @@ pub fn deinit(m: *Model) void {
         s.datagrams.deinit(m.gpa);
         m.gpa.destroy(s);
     }
-    for (m.packets.items) |p| m.gpa.destroy(p);
+    for ([_][]const *Packet{ m.packets.items, m.signals.items }) |list| for (list) |p| {
+        m.gpa.free(p.data);
+        m.gpa.destroy(p);
+    };
     var names = m.names.keyIterator();
     while (names.next()) |name| m.gpa.free(name.*);
     m.names.deinit(m.gpa);
     m.queue.deinit(m.gpa);
     m.free_packets.deinit(m.gpa);
     m.packets.deinit(m.gpa);
+    m.free_signals.deinit(m.gpa);
+    m.signals.deinit(m.gpa);
     m.sockets.deinit(m.gpa);
     m.owned.deinit(m.gpa);
     m.idle.deinit(m.gpa);
@@ -202,8 +237,11 @@ pub fn status(m: *Model, a: NodeId, b: NodeId, held: ?bool, partitioned: ?bool) 
 fn adjust(m: *Model, p: *Packet) void {
     if (m.sockets.get(p.to)) |s| if (s.local) return;
     const state = m.links.getPtr(key(p.a, p.b)).?;
-    p.blocked = state.held and !state.partitioned;
-    p.at = if (state.partitioned) p.born +| 60000000000 else if (state.held) std.math.maxInt(i64) else @max(m.now, p.delivery);
+    const blocked = state.held and !state.partitioned;
+    // What was held is under way from when it is let go.
+    if (p.blocked and !blocked) p.born = @max(p.born, m.now);
+    p.blocked = blocked;
+    p.at = if (blocked) std.math.maxInt(i64) else @max(m.now, if (state.partitioned) p.born +| expiry else p.delivery);
 }
 fn draw(m: *Model, max: u64) u64 {
     return m.draw_fn.?(m.drawn_by.?, max);
@@ -245,31 +283,75 @@ fn latency(m: *Model, d: Dist) i64 {
 fn packet(m: *Model) Error!*Packet {
     if (m.free_packets.pop()) |p| return p;
     if (m.packets.items.len >= m.options.max_packets) return error.SystemResources;
-    try m.queue.ensureTotalCapacity(m.gpa, m.options.max_packets);
+    try m.queue.ensureTotalCapacity(m.gpa, m.options.max_packets + m.signals.items.len);
     try m.packets.ensureUnusedCapacity(m.gpa, 1);
     try m.free_packets.ensureTotalCapacity(m.gpa, m.options.max_packets);
+    const data = try m.gpa.alloc(u8, most_carried);
+    errdefer m.gpa.free(data);
     const p = try m.gpa.create(Packet);
+    p.data = data;
     m.packets.appendAssumeCapacity(p);
     return p;
 }
 fn recycle(m: *Model, p: *Packet) void {
-    m.free_packets.appendAssumeCapacity(p);
+    (if (p.data.len == 0) &m.free_signals else &m.free_packets).appendAssumeCapacity(p);
 }
-fn handleFromId(id: u32) Handle {
+/// Two free signals for every socket there is and one more.
+fn reserveSignals(m: *Model) error{OutOfMemory}!void {
+    const wanted = 2 * (@as(usize, m.sockets.count()) + 1);
+    while (m.free_signals.items.len < wanted) {
+        const all = m.signals.items.len + 1;
+        try m.signals.ensureTotalCapacity(m.gpa, all);
+        try m.free_signals.ensureTotalCapacity(m.gpa, all);
+        try m.queue.ensureTotalCapacity(m.gpa, m.options.max_packets + all);
+        const p = try m.gpa.create(Packet);
+        p.data = &.{};
+        m.signals.appendAssumeCapacity(p);
+        m.free_signals.appendAssumeCapacity(p);
+    }
+}
+/// The end of a stream, or a reset, on its way from the end `from` to `to`:
+/// over the link as bytes go, `trips` times its latency, behind the bytes
+/// where it ends them. Between local ends it is there at once.
+fn signal(m: *Model, from: *Socket, to: *Socket, kind: enum { end, reset }, trips: u2) void {
+    const sent = if (kind == .end) &from.end_sent else &from.reset_sent;
+    if (sent.*) return;
+    sent.* = true;
+    if (to.local) {
+        if (kind == .end) to.ended = true else to.reset = true;
+        return;
+    }
+    const state = m.links.getPtr(key(from.node, to.node)).?;
+    var at = m.now;
+    for (0..trips) |_| at +|= m.latency(state.value.latency);
+    const again = m.retransmit(state.value);
+    at +|= again;
+    if (kind == .end) {
+        at = @max(at, to.last_delivery);
+        to.last_delivery = at;
+    }
+    m.sequence += 1;
+    const p = m.free_signals.pop().?; // `reserveSignals` left two for each socket
+    p.* = .{ .from = from.handle, .to = to.handle, .source = from.address, .a = from.node, .b = to.node, .kind = if (kind == .end) .end else .reset, .at = at, .born = m.now, .delivery = at, .lost = again >= expiry, .seq = m.sequence, .data = p.data };
+    if (state.held or state.partitioned) m.adjust(p);
+    // `reserveSignals` left room for every signal.
+    m.queue.push(m.gpa, p) catch @panic("shakedown: the network's queue has no room for a signal");
+}
+pub fn handleFromId(id: u32) Handle {
     return switch (@typeInfo(Handle)) {
         .pointer => @ptrFromInt(id),
         .int => @intCast(id),
         else => @compileError("unsupported Io socket handle representation"),
     };
 }
-fn handleId(handle: Handle) u64 {
+pub fn handleId(handle: Handle) u64 {
     return switch (@typeInfo(Handle)) {
         .pointer => @intFromPtr(handle), // safe: recover a virtual identifier, not a memory address
         .int => @intCast(handle),
         else => @compileError("unsupported Io socket handle representation"),
     };
 }
-fn socket(m: *Model, node: NodeId, kind: @FieldType(Socket, "kind"), address_: Address, capacity: usize) Error!*Socket {
+pub fn socket(m: *Model, node: NodeId, kind: @FieldType(Socket, "kind"), address_: Address, capacity: usize) Error!*Socket {
     const limit = switch (@typeInfo(Handle)) {
         .pointer => std.math.maxInt(u32),
         .int => @min(std.math.maxInt(u32), std.math.maxInt(Handle)),
@@ -278,6 +360,7 @@ fn socket(m: *Model, node: NodeId, kind: @FieldType(Socket, "kind"), address_: A
     if (m.next_handle >= limit) return error.SystemResources;
     try m.sockets.ensureUnusedCapacity(m.gpa, 1);
     try m.idle.ensureTotalCapacity(m.gpa, m.owned.items.len + 1);
+    try m.reserveSignals();
     const s = if (m.idle.pop()) |old| old else blk: {
         try m.owned.ensureUnusedCapacity(m.gpa, 1);
         const fresh = try m.gpa.create(Socket);
@@ -304,10 +387,12 @@ pub fn get(m: *Model, handle: Handle, node: NodeId) Error!*Socket {
     if (s.closed) return error.SocketUnconnected;
     if (s.node != node) return error.SocketUnconnected;
     if (s.timed_out) return error.ConnectionTimedOut;
+    if (s.refused) return error.ConnectionRefused;
     if (s.reset) return error.ConnectionResetByPeer;
     return s;
 }
-pub fn bind(m: *Model, node: NodeId, requested: Address, kind: @FieldType(Socket, "kind")) Error!*Socket {
+/// `reuse` lets it share its port with those of its kind that share theirs.
+pub fn bind(m: *Model, node: NodeId, requested: Address, kind: @FieldType(Socket, "kind"), reuse: bool) Error!*Socket {
     var addr = requested;
     if (!wildcard(addr) and m.route(node, addr) != node) return error.AddressUnavailable;
     if (addr.getPort() == 0) {
@@ -318,16 +403,32 @@ pub fn bind(m: *Model, node: NodeId, requested: Address, kind: @FieldType(Socket
             if (m.bound(node, addr, kind) == null) break;
         }
         if (attempts == 16384) return error.SystemResources;
-    } else if (m.bound(node, addr, kind) != null) return error.AddressInUse;
-    return m.socket(node, kind, addr, if (kind == .stream) m.options.default_link.buffer else 0);
+    } else {
+        var it = m.sockets.valueIterator();
+        while (it.next()) |s| if (s.*.kind == kind and s.*.at(node, addr) and !(reuse and s.*.reuse)) return error.AddressInUse;
+    }
+    const s = try m.socket(node, kind, addr, if (kind == .stream) m.options.default_link.buffer else 0);
+    s.reuse = reuse;
+    return s;
 }
+/// The socket of `kind` that answers at `addr`: one bound to that address
+/// before one bound to every address, then the oldest.
 fn bound(m: *Model, node: NodeId, addr: Address, kind: @FieldType(Socket, "kind")) ?*Socket {
+    var found: ?*Socket = null;
     var it = m.sockets.valueIterator();
     while (it.next()) |item| {
         const s = item.*;
-        if (s.node == node and s.kind == kind and std.meta.activeTag(s.address) == std.meta.activeTag(addr) and s.address.getPort() == addr.getPort() and (wildcard(s.address) or wildcard(addr) or sameIp(s.address, addr))) return s;
+        if (s.kind != kind or !s.at(node, addr)) continue;
+        const best = found orelse {
+            found = s;
+            continue;
+        };
+        const any = wildcard(s.address);
+        if (any == wildcard(best.address)) {
+            if (handleId(s.handle) < handleId(best.handle)) found = s;
+        } else if (!any) found = s;
     }
-    return null;
+    return found;
 }
 pub fn pair(m: *Model, a: NodeId, b: NodeId, local: bool) Error![2]*Socket {
     const capacity = m.links.getPtr(key(a, b)).?.value.buffer;
@@ -342,7 +443,6 @@ pub fn pair(m: *Model, a: NodeId, b: NodeId, local: bool) Error![2]*Socket {
 }
 pub fn connect(m: *Model, node: NodeId, addr: Address) Error!*Socket {
     const destination = m.route(node, addr) orelse return error.ConnectionRefused;
-    const listener = m.bound(destination, addr, .listener) orelse return error.ConnectionRefused;
     // A connection to a loopback address comes from that loopback address,
     // as a kernel's does, not from the node's own.
     const source: ?Address = if (sameIp(addr, .{ .ip4 = .loopback(0) }))
@@ -351,7 +451,7 @@ pub fn connect(m: *Model, node: NodeId, addr: Address) Error!*Socket {
         .{ .ip6 = .loopback(0) }
     else
         null;
-    return m.connectFrom(node, listener, false, source, false);
+    return m.connectFrom(node, destination, .{ .address = addr }, source, false);
 }
 /// A stream connect from `local`, bound first as a kernel binds a socket
 /// before its connect. The bind is refused `AddressUnavailable` for an IP
@@ -364,7 +464,6 @@ pub fn connectBound(m: *Model, node: NodeId, addr: Address, local: Address, reus
     if (!wildcard(local) and m.route(node, local) != node) return error.AddressUnavailable;
     if (local.getPort() != 0 and m.portTaken(node, local, reuse)) return error.AddressInUse;
     const destination = m.route(node, addr) orelse return error.ConnectionRefused;
-    const listener = m.bound(destination, addr, .listener) orelse return error.ConnectionRefused;
     var source = local;
     if (wildcard(local)) {
         source = if (sameIp(addr, .{ .ip4 = .loopback(0) })) .{ .ip4 = .loopback(0) } else if (sameIp(addr, .{ .ip6 = .loopback(0) })) .{ .ip6 = .loopback(0) } else m.address(node);
@@ -383,9 +482,10 @@ pub fn connectBound(m: *Model, node: NodeId, addr: Address, local: Address, reus
     while (it.next()) |item| {
         const s = item.*;
         if (s.node != node or s.kind != .stream or !sameIp(s.address, source) or s.address.getPort() != source.getPort()) continue;
-        if (s.dialed == listener.handle) return error.AddressUnavailable;
+        const to = s.dialed orelse continue;
+        if (to.node == destination and sameIp(to.address, addr) and to.address.getPort() == addr.getPort()) return error.AddressUnavailable;
     }
-    const s = try m.connectFrom(node, listener, false, source, true);
+    const s = try m.connectFrom(node, destination, .{ .address = addr }, source, true);
     s.reuse = reuse;
     return s;
 }
@@ -395,45 +495,65 @@ fn portTaken(m: *Model, node: NodeId, addr: Address, reuse: bool) bool {
     var it = m.sockets.valueIterator();
     while (it.next()) |item| {
         const s = item.*;
-        if (s.node != node or s.kind == .datagram or std.meta.activeTag(s.address) != std.meta.activeTag(addr) or s.address.getPort() != addr.getPort()) continue;
-        if (!(wildcard(s.address) or wildcard(addr) or sameIp(s.address, addr))) continue;
-        if (!(reuse and s.reuse)) return true;
+        if (s.kind != .datagram and s.at(node, addr) and !(reuse and s.reuse)) return true;
     }
     return false;
 }
-pub fn connectListener(m: *Model, node: NodeId, listener: *Socket, local: bool) Error!*Socket {
-    return m.connectFrom(node, listener, local, null, false);
+/// A connection to a Unix listener of the same node.
+pub fn connectListener(m: *Model, node: NodeId, listener: *Socket) Error!*Socket {
+    if (m.waiting(listener) >= listener.backlog) return error.ConnectionRefused;
+    return m.connectFrom(node, listener.node, .{ .listener = listener }, null, false);
 }
-fn connectFrom(m: *Model, node: NodeId, listener: *Socket, local: bool, source: ?Address, bound_port: bool) Error!*Socket {
+/// How many connections wait for `listener` to accept them.
+fn waiting(m: *Model, listener: *Socket) usize {
     var count: usize = 0;
     var it = m.sockets.valueIterator();
-    while (it.next()) |s| if (s.*.listener == listener.handle and !s.*.accepted) {
+    while (it.next()) |s| if (s.*.listener == listener.handle and !s.*.accepted and !s.*.reset and !s.*.timed_out) {
         count += 1;
     };
-    if (count >= listener.backlog) return error.ConnectionRefused;
-    const endpoints = try m.pair(node, listener.node, local);
+    return count;
+}
+/// The two ends of a connection and its handshake on the way. At an address
+/// it finds its listener, or none, when it gets there.
+fn connectFrom(m: *Model, node: NodeId, destination: NodeId, to: union(enum) { address: Address, listener: *Socket }, source: ?Address, bound_port: bool) Error!*Socket {
+    const local = to == .listener;
+    const endpoints = try m.pair(node, destination, local);
     errdefer {
-        m.abort(endpoints[0].handle);
-        m.abort(endpoints[1].handle);
+        m.release(endpoints[0].handle, false);
+        m.release(endpoints[1].handle, false);
     }
     if (source) |a| endpoints[0].address = a;
-    if (!bound_port) {
+    if (!bound_port and !local) {
         endpoints[0].address.setPort(m.next_port);
         m.next_port = if (m.next_port == 65535) 49152 else m.next_port + 1;
     }
-    endpoints[1].address = listener.address;
+    endpoints[0].client = true;
     endpoints[0].connected = false;
     endpoints[1].connected = false;
-    endpoints[1].listener = listener.handle;
-    endpoints[0].dialed = listener.handle;
+    endpoints[1].remote = endpoints[0].address;
+    switch (to) {
+        .address => |a| {
+            endpoints[0].dialed = .{ .node = destination, .address = a };
+            endpoints[1].address = a;
+        },
+        .listener => |listener| {
+            endpoints[1].address = listener.address;
+            endpoints[1].listener = listener.handle;
+        },
+    }
     const p = try m.packet();
     errdefer m.recycle(p);
     m.sequence += 1;
-    const l = m.links.getPtr(key(node, listener.node)).?.value;
-    var delay: i64 = if (local) 0 else m.latency(l.latency) +| m.latency(l.latency);
-    if (!local) delay +|= m.retransmit(l);
-    p.* = .{ .from = endpoints[0].handle, .to = endpoints[1].handle, .source = endpoints[0].address, .a = node, .b = listener.node, .kind = .handshake, .at = m.now +| delay, .born = m.now, .delivery = m.now +| delay, .seq = m.sequence };
-    if (!local and (m.links.getPtr(key(node, listener.node)).?.held or m.links.getPtr(key(node, listener.node)).?.partitioned)) m.adjust(p);
+    const state = m.links.getPtr(key(node, destination)).?;
+    var delay: i64 = 0;
+    var again: i64 = 0;
+    if (!local) {
+        delay = m.latency(state.value.latency) +| m.latency(state.value.latency);
+        again = m.retransmit(state.value);
+        delay +|= again;
+    }
+    p.* = .{ .from = endpoints[0].handle, .to = endpoints[1].handle, .source = endpoints[0].address, .a = node, .b = destination, .kind = .handshake, .at = m.now +| delay, .born = m.now, .delivery = m.now +| delay, .lost = again >= expiry, .seq = m.sequence, .data = p.data };
+    if (!local and (state.held or state.partitioned)) m.adjust(p);
     try m.queue.push(m.gpa, p); // packet reserved the capacity
     m.change +%= 1;
     return endpoints[0];
@@ -443,7 +563,7 @@ pub fn accept(m: *Model, listener: *Socket) ?*Socket {
     var it = m.sockets.valueIterator();
     while (it.next()) |item| {
         const s = item.*;
-        if (s.listener == listener.handle and s.connected and !s.accepted and !s.reset and (first == null or handleId(s.handle) < handleId(first.?.handle))) first = s;
+        if (s.listener == listener.handle and s.connected and !s.accepted and !s.reset and !s.timed_out and (first == null or handleId(s.handle) < handleId(first.?.handle))) first = s;
     }
     if (first) |s| s.accepted = true;
     return first;
@@ -453,63 +573,123 @@ fn retransmit(m: *Model, l: Link) i64 {
     var retry: u6 = 0;
     while (m.chance(l.loss_per_million)) : (retry += 1) {
         delay +|= @as(i64, 200000000) << retry;
-        if (delay >= 60000000000) return 60000000000;
+        if (delay >= expiry) return expiry;
     }
     return delay;
 }
-fn enqueue(m: *Model, sender: *Socket, receiver: *Socket, bytes: []const u8, kind: @FieldType(Packet, "kind")) Error!void {
+/// What one call sends: `header`, then `data`, its last slice `splat` times.
+const Gathered = struct {
+    header: []const u8,
+    data: []const []const u8 = &.{},
+    splat: usize = 1,
+
+    /// As much of it as `out` holds; how much that is.
+    fn fill(g: Gathered, out: []u8) usize {
+        var n = copy(out, g.header);
+        for (g.data, 1..) |bytes, i| {
+            const times = if (bytes.len == 0) 0 else if (i == g.data.len) g.splat else 1;
+            for (0..times) |_| {
+                if (n == out.len) return n;
+                n += copy(out[n..], bytes);
+            }
+        }
+        return n;
+    }
+    fn copy(out: []u8, bytes: []const u8) usize {
+        const n = @min(out.len, bytes.len);
+        @memcpy(out[0..n], bytes[0..n]);
+        return n;
+    }
+    fn total(g: Gathered) usize {
+        var n = g.header.len;
+        for (g.data, 1..) |bytes, i| n +|= if (i == g.data.len) bytes.len *| g.splat else bytes.len;
+        return n;
+    }
+};
+/// Sends the first `len` bytes of `gathered`.
+fn enqueue(m: *Model, sender: *Socket, receiver: *Socket, gathered: Gathered, len: usize, kind: @FieldType(Packet, "kind")) Error!void {
     const p = try m.packet();
     errdefer m.recycle(p);
     const state = m.links.getPtr(key(sender.node, receiver.node)).?;
     m.sequence += 1;
     var at = m.now;
+    var born = m.now;
+    var again: i64 = 0;
     if (!sender.local) {
         if (state.value.bandwidth) |rate| {
-            const service = std.math.lossyCast(i64, (@as(u128, bytes.len) * 1000000000 + rate - 1) / rate);
+            const service = std.math.lossyCast(i64, (@as(u128, len) * 1000000000 + rate - 1) / rate);
             state.available = @max(state.available, m.now) +| service;
             at = state.available;
+            born = at;
         }
         at +|= m.latency(state.value.latency);
-        if (kind == .stream) at +|= m.retransmit(state.value) else if (m.chance(state.value.reorder_per_million)) at +|= m.latency(state.value.latency);
+        if (kind == .stream) {
+            again = m.retransmit(state.value);
+            at +|= again;
+        } else if (m.chance(state.value.reorder_per_million)) at +|= m.latency(state.value.latency);
     }
     if (kind == .stream) {
         at = @max(at, receiver.last_delivery);
         receiver.last_delivery = at;
-        receiver.reserved += bytes.len;
+        receiver.reserved += len;
     }
     p.* = .{ .from = sender.handle, .to = receiver.handle, .source = blk: {
         var source = if (wildcard(sender.address)) m.address(sender.node) else sender.address;
         source.setPort(sender.address.getPort());
         break :blk source;
-    }, .a = sender.node, .b = receiver.node, .kind = kind, .at = at, .born = m.now, .delivery = at, .seq = m.sequence, .len = bytes.len };
-    @memcpy(p.data[0..bytes.len], bytes);
+    }, .a = sender.node, .b = receiver.node, .kind = kind, .at = at, .born = born, .delivery = at, .lost = again >= expiry, .seq = m.sequence, .len = len, .data = p.data };
+    _ = gathered.fill(p.data[0..len]);
     if (!sender.local and (state.held or state.partitioned)) m.adjust(p);
     try m.queue.push(m.gpa, p); // packet reserved the capacity
 }
 pub fn write(m: *Model, s: *Socket, bytes: []const u8) Error!?usize {
+    return m.writeVector(s, bytes, &.{}, 1);
+}
+/// One packet of the stream, of `header` and then `data`, its last slice
+/// `splat` times: as much as it carries and the peer has room for. Null when
+/// there is no room yet, or no packet while some of the stream's are under way.
+pub fn writeVector(m: *Model, s: *Socket, header: []const u8, data: []const []const u8, splat: usize) Error!?usize {
     if (s.kind != .stream or s.send_closed) return error.SocketUnconnected;
-    const receiver = m.sockets.get(s.peer orelse return error.SocketUnconnected) orelse return error.ConnectionResetByPeer;
-    if (receiver.reset) return error.ConnectionResetByPeer;
-    if (receiver.closed) {
-        // Bytes sent to a closed socket draw a reset.
-        s.reset = true;
-        m.abort(receiver.handle);
-        return error.ConnectionResetByPeer;
+    const gathered: Gathered = .{ .header = header, .data = data, .splat = splat };
+    const wanted = @min(gathered.total(), most_carried);
+    const receiver = m.sockets.get(s.peer orelse return error.SocketUnconnected);
+    if (receiver == null or receiver.?.closed) {
+        if (s.local) {
+            // Bytes sent to a closed socket draw a reset.
+            s.reset = true;
+            if (receiver) |r| m.release(r.handle, false);
+            return error.ConnectionResetByPeer;
+        }
+        // They are sent, and draw a reset that takes its time to come back;
+        // from one that is gone it is on its way.
+        if (receiver) |r| m.signal(r, s, .reset, 2);
+        const n = @min(wanted, m.options.default_link.buffer -| s.adrift);
+        if (n == 0 and wanted != 0) return null;
+        s.adrift += n;
+        return n;
     }
-    if (receiver.receive_closed) return error.SocketUnconnected;
-    const capacity = @min(receiver.bytes.len, m.links.getPtr(key(s.node, receiver.node)).?.value.buffer);
-    const available = capacity -| (receiver.len + receiver.reserved);
-    if (available == 0 and bytes.len != 0) return null;
-    const n = @min(@min(bytes.len, available), 65536);
-    if (n != 0) try m.enqueue(s, receiver, bytes[0..n], .stream);
+    const to = receiver.?;
+    if (to.reset) return error.ConnectionResetByPeer;
+    // Only a Unix peer's sender learns that nobody reads.
+    if (to.local and to.receive_closed) return error.SocketUnconnected;
+    const capacity = @min(to.bytes.len, m.links.getPtr(key(s.node, to.node)).?.value.buffer);
+    const available = capacity -| (to.len + to.reserved);
+    if (available == 0 and wanted != 0) return null;
+    const n = @min(wanted, available);
+    if (n != 0) m.enqueue(s, to, gathered, n, .stream) catch |err| switch (err) {
+        error.SystemResources => if (to.reserved != 0) return null else return err,
+        else => return err,
+    };
     return n;
 }
 pub fn read(m: *Model, s: *Socket, out: []u8) Error!?usize {
     if (s.kind != .stream) return error.SocketUnconnected;
     if (s.len == 0) {
         if (out.len == 0 or s.receive_closed) return 0;
-        const peer = m.sockets.get(s.peer orelse return error.SocketUnconnected) orelse return error.ConnectionResetByPeer;
-        if (peer.send_closed and s.reserved == 0) return 0;
+        if (s.ended and s.reserved == 0) return 0;
+        // A peer that is gone sent a reset, which is on its way.
+        const peer = s.peer orelse return error.SocketUnconnected;
+        if (s.local and m.sockets.get(peer) == null) return error.ConnectionResetByPeer;
         return null;
     }
     const n = @min(s.len, out.len);
@@ -540,9 +720,9 @@ pub fn send(m: *Model, s: *Socket, addr: Address, bytes: []const u8) Error!void 
 fn sendTo(m: *Model, sender: *Socket, receiver: *Socket, bytes: []const u8) Error!void {
     const l = m.links.getPtr(key(sender.node, receiver.node)).?.value;
     if (m.chance(l.loss_per_million)) return;
-    try m.enqueue(sender, receiver, bytes, .datagram);
+    try m.enqueue(sender, receiver, .{ .header = bytes }, bytes.len, .datagram);
     if (m.chance(l.duplicate_per_million)) {
-        m.enqueue(sender, receiver, bytes, .datagram) catch |err| switch (err) {
+        m.enqueue(sender, receiver, .{ .header = bytes }, bytes.len, .datagram) catch |err| switch (err) {
             error.SystemResources => {}, // every packet in flight: the duplicate is not sent
             else => return err,
         };
@@ -574,17 +754,23 @@ pub fn close(m: *Model, handle: Handle) void {
     if (orderly and peer != null and !peer.?.reset) {
         if (peer.?.closed) {
             // Both ends closed: nothing is left to deliver to either.
-            m.abort(peer.?.handle);
-            m.abort(handle);
+            m.release(peer.?.handle, false);
+            m.release(handle, false);
             return;
         }
         s.closed = true;
-        s.send_closed = true;
+        m.finish(s);
         s.receive_closed = true;
         m.change +%= 1;
         return;
     }
     m.abort(handle);
+}
+
+/// Ends what a stream sends: its peer reads the end after the last byte.
+pub fn finish(m: *Model, s: *Socket) void {
+    s.send_closed = true;
+    if (m.sockets.get(s.peer orelse return)) |peer| m.signal(s, peer, .end, 1);
 }
 
 /// Ends a stream's directions with its handle left open for its owner to
@@ -598,32 +784,37 @@ pub fn disconnect(m: *Model, handle: Handle, how: struct { send: bool, receive: 
         var index: usize = 0;
         while (index < m.queue.items.len) {
             const p = m.queue.items[index];
-            if (p.kind == .stream and (p.to == handle or p.from == handle)) {
+            if ((p.kind == .stream or p.kind == .end) and (p.to == handle or p.from == handle)) {
                 _ = m.queue.popIndex(index);
                 if (m.sockets.get(p.to)) |receiver| receiver.reserved -|= p.len;
                 m.recycle(p);
             } else index += 1;
         }
         if (s.peer) |peer| if (m.sockets.get(peer)) |other| {
-            if (!other.closed) other.reset = true;
+            if (!other.closed) m.signal(s, other, .reset, 1);
         };
         s.send_closed = true;
         s.receive_closed = true;
     } else {
-        if (how.send) s.send_closed = true;
+        if (how.send) m.finish(s);
         if (how.receive) s.receive_closed = true;
     }
     m.change +%= 1;
 }
 
 /// Closes a socket at once: what it had in flight is lost, and its peer
-/// is reset (a node killed, a reset).
+/// is reset (a node killed, a reset), once word of it gets there.
 pub fn abort(m: *Model, handle: Handle) void {
-    const s = m.sockets.fetchRemove(handle) orelse return;
+    m.release(handle, true);
+}
+/// Lets a socket go, and tells its peer unless `tell` is false.
+fn release(m: *Model, handle: Handle, tell: bool) void {
+    const s = (m.sockets.fetchRemove(handle) orelse return).value;
     var index: usize = 0;
     while (index < m.queue.items.len) {
         const p = m.queue.items[index];
-        if (p.to == handle or (p.from == handle and p.kind != .datagram)) {
+        // Its reset goes on without it.
+        if (p.to == handle or (p.from == handle and p.kind != .datagram and p.kind != .reset)) {
             _ = m.queue.popIndex(index);
             if (p.kind == .stream) if (m.sockets.get(p.to)) |receiver| {
                 receiver.reserved -|= p.len;
@@ -631,24 +822,28 @@ pub fn abort(m: *Model, handle: Handle) void {
             m.recycle(p);
         } else index += 1;
     }
-    if (s.value.kind == .listener) {
+    if (s.kind == .listener) {
         while (true) {
             var child: ?Handle = null;
             var children = m.sockets.valueIterator();
-            while (children.next()) |item| if (item.*.listener == handle and !item.*.accepted) {
+            while (children.next()) |item| if (item.*.listener == handle and !item.*.accepted and (child == null or handleId(item.*.handle) < handleId(child.?))) {
                 child = item.*.handle;
-                break;
             };
-            m.abort(child orelse break);
+            m.release(child orelse break, true);
         }
     }
-    if (s.value.peer) |peer| if (m.sockets.get(peer)) |other| {
-        // A peer that closed in order is let go with it.
-        if (other.closed) m.abort(peer) else other.reset = true;
+    if (tell) if (s.peer) |peer| if (m.sockets.get(peer)) |other| {
+        if (other.closed or (!s.connected and s.client)) {
+            // A peer that closed in order is let go with it, and so is one
+            // the handshake never reached.
+            m.release(peer, false);
+        } else if (!s.connected) {
+            other.reset = true;
+        } else m.signal(s, other, .reset, 1);
     };
-    for (s.value.datagrams.items) |p| m.recycle(p);
-    s.value.datagrams.clearRetainingCapacity();
-    m.idle.appendAssumeCapacity(s.value);
+    for (s.datagrams.items) |p| m.recycle(p);
+    s.datagrams.clearRetainingCapacity();
+    m.idle.appendAssumeCapacity(s);
     m.change +%= 1;
 }
 pub fn reset(m: *Model, a: NodeId, b: NodeId) void {
@@ -683,9 +878,8 @@ pub fn kill(m: *Model, node: NodeId) void {
     while (true) {
         var found: ?Handle = null;
         var it = m.sockets.valueIterator();
-        while (it.next()) |s| if (s.*.node == node) {
+        while (it.next()) |s| if (s.*.node == node and (found == null or handleId(s.*.handle) < handleId(found.?))) {
             found = s.*.handle;
-            break;
         };
         m.abort(found orelse break);
     }
@@ -703,35 +897,70 @@ pub fn pump(m: *Model) void {
             continue;
         };
         const state = m.links.getPtr(key(p.a, p.b)).?;
-        if (!s.local and (state.partitioned or p.at -| p.born >= 60000000000)) {
-            if (p.kind != .datagram) {
-                s.timed_out = true;
-                if (m.sockets.get(p.from)) |sender| sender.timed_out = true;
-            }
-            s.reserved -|= p.len;
-            m.recycle(p);
-        } else if (s.reset) {
-            s.reserved -|= p.len;
-            m.recycle(p);
-        } else switch (p.kind) {
-            .handshake => {
-                if (m.sockets.get(p.from)) |sender| {
-                    s.connected = true;
-                    sender.connected = true;
-                } else s.reset = true;
-                m.recycle(p);
-            },
-            .stream => {
-                const tail = (s.head + s.len) % s.bytes.len;
-                const first = @min(p.len, s.bytes.len - tail);
-                @memcpy(s.bytes[tail..][0..first], p.data[0..first]);
-                @memcpy(s.bytes[0 .. p.len - first], p.data[first..p.len]);
-                s.len += p.len;
-                s.reserved -= p.len;
-                m.recycle(p);
-            },
-            .datagram => if (s.datagrams.items.len < m.options.max_packets) s.datagrams.appendAssumeCapacity(p) else m.recycle(p),
+        const from = p.from;
+        const kind = p.kind;
+        const kept = m.arrive(s, p, !s.local and (state.partitioned or p.lost));
+        if (!kept) m.recycle(p);
+        // A connection that ends before it is accepted leaves the queue.
+        const over = s.reset or s.timed_out;
+        if (over and s.listener != null and !s.accepted) {
+            m.release(p.to, false);
+        } else if (kind == .reset) {
+            if (m.sockets.get(from)) |sender| if (sender.closed) m.release(from, false);
+            if (s.closed) m.release(p.to, false);
         }
         m.change +%= 1;
     }
+}
+/// What the packet `p` does to the socket it is for, `expired` or not;
+/// whether the socket keeps it.
+fn arrive(m: *Model, s: *Socket, p: *Packet, expired: bool) bool {
+    const sender = m.sockets.get(p.from);
+    if (expired) {
+        s.reserved -|= p.len;
+        if (p.kind == .datagram) return false;
+        s.timed_out = true;
+        if (sender) |other| other.timed_out = true;
+        return false;
+    }
+    if (s.reset) {
+        s.reserved -|= p.len;
+        return false;
+    }
+    switch (p.kind) {
+        .handshake => {
+            const client = sender.?; // a socket let go takes its handshake with it
+            if (s.listener == null) {
+                const listener = m.bound(s.node, client.dialed.?.address, .listener);
+                if (listener == null or m.waiting(listener.?) >= listener.?.backlog) {
+                    client.refused = true;
+                    m.release(s.handle, false);
+                    return false;
+                }
+                s.listener = listener.?.handle;
+                s.address = listener.?.address;
+                s.reuse = listener.?.reuse;
+            }
+            s.connected = true;
+            client.connected = true;
+        },
+        .stream => {
+            s.reserved -= p.len;
+            // Nobody reads them any more, which its sender does not learn.
+            if (s.receive_closed) return false;
+            const tail = (s.head + s.len) % s.bytes.len;
+            const first = @min(p.len, s.bytes.len - tail);
+            @memcpy(s.bytes[tail..][0..first], p.data[0..first]);
+            @memcpy(s.bytes[0 .. p.len - first], p.data[first..p.len]);
+            s.len += p.len;
+        },
+        .end => s.ended = true,
+        .reset => s.reset = true,
+        .datagram => {
+            if (s.datagrams.items.len >= m.options.max_packets) return false;
+            s.datagrams.appendAssumeCapacity(p);
+            return true;
+        },
+    }
+    return false;
 }

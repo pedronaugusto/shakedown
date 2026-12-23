@@ -5,6 +5,7 @@ const Io = std.Io;
 const Core = @import("../Core.zig");
 const Model = @import("Model.zig");
 const NodeId = Model.NodeId;
+const Disk = @import("../fs/Model.zig");
 const IoCall = @import("../../io_call.zig").IoCall;
 const io_call = @import("../../io_call.zig");
 pub fn supports(comptime name: []const u8) bool {
@@ -70,6 +71,8 @@ fn socketResult(s: *Model.Socket, address: Io.net.IpAddress) Io.net.Socket {
 fn established(c: *Core, node: NodeId, s: *Model.Socket, timeout: Io.Timeout) !Io.net.Socket {
     const m = &c.network;
     const handle = s.handle;
+    // A process that ends meanwhile gives it back as it does the others.
+    s.owner = c.ownerOf();
     errdefer {
         if (m.sockets.get(handle)) |left| {
             const peer = left.peer;
@@ -101,6 +104,32 @@ const bound = struct {
         return established(c, node, s, o.timeout);
     }
 };
+/// The disk that holds the path of a Unix socket; null on a node without
+/// one, and for a name in no file system (Linux's abstract ones).
+fn diskOf(c: *Core, node: NodeId, addr: *const Io.net.UnixAddress) ?*Disk {
+    if (addr.path.len == 0 or addr.path[0] == 0) return null;
+    const disk = c.disk(node) orelse return null;
+    c.touch(Core.Object.disk(node), true);
+    disk.model.at = c.nowHere(.real);
+    return disk.model;
+}
+/// The directory a relative path of the calling context starts from.
+fn workingDirectory(c: *const Core, disk: *Disk) Disk.Error!u32 {
+    const ctx = c.currentContext() orelse return 0;
+    return disk.directory(Core.cwdOf(ctx) orelse return 0);
+}
+fn listenerAt(m: *Model, node: NodeId, path: []const u8) ?*Model.Socket {
+    var it = m.sockets.valueIterator();
+    while (it.next()) |s| if (s.*.node == node and s.*.kind == .listener and std.mem.eql(u8, s.*.path, path)) return s.*;
+    return null;
+}
+/// A listener at `path`, which it keeps.
+fn listenUnix(m: *Model, node: NodeId, path: []u8, o: Io.net.UnixAddress.ListenOptions) !*Model.Socket {
+    const s = try m.socket(node, .listener, .{ .ip4 = .loopback(0) }, 0);
+    s.path = path;
+    s.backlog = o.kernel_backlog;
+    return s;
+}
 const slots = struct {
     pub fn netInterfaceNameResolve(_: *Core, _: NodeId, _: *const Io.net.Interface.Name) !Io.net.Interface {
         return error.InterfaceNotFound;
@@ -112,16 +141,15 @@ const slots = struct {
     pub fn netListenIp(c: *Core, node: NodeId, addr: *const Io.net.IpAddress, o: Io.net.IpAddress.ListenOptions) !Io.net.Socket {
         if (o.mode != .stream) return error.SocketModeUnsupported;
         if (o.protocol != .tcp) return error.ProtocolUnsupportedBySystem;
-        const s = try begin(c).bind(node, addr.*, .listener);
+        const s = try begin(c).bind(node, addr.*, .listener, o.reuse_address);
         s.backlog = o.kernel_backlog;
-        s.reuse = o.reuse_address;
         return socketResult(s, s.address);
     }
     pub fn netBindIp(c: *Core, node: NodeId, addr: *const Io.net.IpAddress, o: Io.net.IpAddress.BindOptions) !Io.net.Socket {
         if (o.mode != .dgram) return error.SocketModeUnsupported;
         if (o.ip6_only == false) return error.OptionUnsupported;
         if (o.protocol) |protocol| if (protocol != .udp) return error.ProtocolUnsupportedBySystem;
-        const s = try begin(c).bind(node, addr.*, .datagram);
+        const s = try begin(c).bind(node, addr.*, .datagram, false);
         s.allow_broadcast = o.allow_broadcast;
         return socketResult(s, s.address);
     }
@@ -136,10 +164,7 @@ const slots = struct {
         while (true) {
             const s = try m.get(handle, node);
             if (s.kind != .listener) return error.SocketUnconnected;
-            if (m.accept(s)) |accepted| {
-                const peer = m.sockets.get(accepted.peer.?) orelse return error.ConnectionResetByPeer;
-                return socketResult(accepted, peer.address);
-            }
+            if (m.accept(s)) |accepted| return socketResult(accepted, accepted.remote.?);
             try wait(c, c.current, .never);
         }
     }
@@ -152,34 +177,35 @@ const slots = struct {
         }
         return .{ socketResult(pair[0], pair[0].address), socketResult(pair[1], pair[1].address) };
     }
+    /// The path is a file of the node's disk, which outlives the listener:
+    /// until it is deleted, nothing listens there again.
     pub fn netListenUnix(c: *Core, node: NodeId, addr: *const Io.net.UnixAddress, o: Io.net.UnixAddress.ListenOptions) !Io.net.Socket.Handle {
         const m = begin(c);
-        var it = m.sockets.valueIterator();
-        while (it.next()) |s| if (s.*.node == node and std.mem.eql(u8, s.*.path, addr.path)) return error.AddressInUse;
         const path = try c.gpa.dupe(u8, addr.path);
         errdefer c.gpa.free(path);
-        const s = try m.bind(node, .{ .ip4 = .loopback(0) }, .listener);
-        s.path = path;
-        s.backlog = o.kernel_backlog;
+        const disk = diskOf(c, node, addr) orelse {
+            if (listenerAt(m, node, addr.path) != null) return error.AddressInUse;
+            return (try listenUnix(m, node, path, o)).handle;
+        };
+        const base = try workingDirectory(c, disk);
+        // A socket the network has no room for leaves no name behind.
+        const before = try disk.snapshot();
+        defer before.deinit();
+        errdefer disk.restoreStorage(before);
+        const inode = disk.create(base, addr.path, .unix_domain_socket, .default_file, null) catch |err| return if (err == error.PathAlreadyExists) error.AddressInUse else err;
+        const s = try listenUnix(m, node, path, o);
+        disk.root.nodes.items[inode].socket = @intCast(Model.handleId(s.handle));
         return s.handle;
     }
     pub fn netConnectUnix(c: *Core, node: NodeId, addr: *const Io.net.UnixAddress) !Io.net.Socket.Handle {
         const m = begin(c);
-        var found: ?*Model.Socket = null;
-        var it = m.sockets.valueIterator();
-        while (it.next()) |s| if (s.*.node == node and s.*.kind == .listener and std.mem.eql(u8, s.*.path, addr.path)) {
-            found = s.*;
-            break;
-        };
-        const s = try m.connectListener(node, found orelse return error.FileNotFound, true);
-        const handle = s.handle;
-        errdefer {
-            const peer = s.peer;
-            m.abort(handle);
-            if (peer) |p| m.abort(p);
-        }
-        while (!(try m.get(handle, node)).connected) try wait(c, c.current, .never);
-        return handle;
+        const listener = if (diskOf(c, node, addr)) |disk| blk: {
+            const n = disk.root.nodes.items[try disk.resolve(try workingDirectory(c, disk), addr.path, true)];
+            // A path whose listener is gone, or that is no socket.
+            if (n.kind != .unix_domain_socket or n.socket == 0) return error.ConnectionRefused;
+            break :blk m.sockets.get(Model.handleFromId(n.socket)) orelse return error.ConnectionRefused;
+        } else listenerAt(m, node, addr.path) orelse return error.FileNotFound;
+        return (try established(c, node, try m.connectListener(node, listener), .none)).handle;
     }
     pub fn netClose(c: *Core, node: NodeId, sockets: []const Io.net.Socket) void {
         const m = begin(c);
@@ -198,10 +224,10 @@ const slots = struct {
         const s = try m.get(handle, node);
         if (s.kind != .stream) return error.SocketUnconnected;
         switch (how) {
-            .send => s.send_closed = true,
+            .send => m.finish(s),
             .recv => s.receive_closed = true,
             .both => {
-                s.send_closed = true;
+                m.finish(s);
                 s.receive_closed = true;
             },
         }
@@ -233,13 +259,20 @@ const slots = struct {
                 try queue.putOne(io, .{ .address = address });
                 count += 1;
             }
-        } else for (m.addresses.items) |item| if (item.node == node.?) {
-            if (o.family) |f| if (std.meta.activeTag(item.address) != f) continue;
-            var address = item.address;
-            address.setPort(o.port);
-            try queue.putOne(io, .{ .address = address });
-            count += 1;
-        };
+        } else {
+            // The queue may keep this waiting while a node is added, which
+            // moves the list.
+            var i: usize = 0;
+            while (i < m.addresses.items.len) : (i += 1) {
+                const item = m.addresses.items[i];
+                if (item.node != node.?) continue;
+                if (o.family) |f| if (std.meta.activeTag(item.address) != f) continue;
+                var address = item.address;
+                address.setPort(o.port);
+                try queue.putOne(io, .{ .address = address });
+                count += 1;
+            }
+        }
         if (count == 0) return error.NoAddressReturned;
     }
     pub fn netWriteFile(c: *Core, node: NodeId, handle: Io.net.Socket.Handle, header: []const u8, file: *Io.File.Reader, limit: Io.Limit) !usize {
@@ -334,28 +367,7 @@ pub fn perform(c: *Core, node: NodeId, operation: Io.Operation) ?Io.Operation.Re
         },
         .net_write => |w| blk: {
             const s = m.get(w.socket_handle, node) catch |err| break :blk .{ .net_write = mapped(Io.Operation.NetWrite.Error, err) };
-            var n: usize = 0;
-            const hn = m.write(s, w.header) catch |err| break :blk .{ .net_write = mapped(Io.Operation.NetWrite.Error, err) };
-            if (hn) |count| {
-                n += count;
-                if (count < w.header.len) break :blk .{ .net_write = n };
-            } else break :blk null;
-            for (w.data, 0..) |bytes, i| {
-                const repetitions = if (i + 1 == w.data.len) w.splat else 1;
-                for (0..repetitions) |_| {
-                    const written = m.write(s, bytes) catch |err| {
-                        if (n != 0) break :blk .{ .net_write = n };
-                        break :blk .{ .net_write = mapped(Io.Operation.NetWrite.Error, err) };
-                    };
-                    if (written) |count| {
-                        n += count;
-                        if (count < bytes.len) break :blk .{ .net_write = n };
-                    } else {
-                        if (n == 0) break :blk null;
-                        break :blk .{ .net_write = n };
-                    }
-                }
-            }
+            const n = (m.writeVector(s, w.header, w.data, w.splat) catch |err| break :blk .{ .net_write = mapped(Io.Operation.NetWrite.Error, err) }) orelse break :blk null;
             break :blk .{ .net_write = n };
         },
         .net_send => |w| blk: {

@@ -21,6 +21,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- The end of a stream, a reset and the refusal of a connect cross a simulated link as bytes do: with its latency, held by `hold`, queued by `partition`. They reached the other side at once, so code that waits for the end of a stream through a partition passed.
+- A Unix socket's path is a file on the node's simulated disk, which outlives its listener: listening there again is `AddressInUse` until it is deleted, and a connect to one whose listener is gone is `ConnectionRefused`. A Unix listener holds no TCP port.
+- A stream runs out of time only by a partition or lost packets, not by a `hold` of a minute or a slow bandwidth.
+- `shutdown(.recv)` on a simulated TCP stream leaves its peer's writes alone.
+- One vectored write to a simulated stream is one packet of up to 64 KiB, however often its pattern repeats, and waits where every packet is under way.
+- A process killed as it connects takes its half-open connection with it, a connection that dies before it is accepted leaves the backlog, and a Unix connect given up never touches a socket opened since.
+- Simulated listeners that both set `reuse_address` share a port, and an accepted end shares its listener's.
+- A host name lookup that waits for its queue goes on when a node is added meanwhile, where it read freed memory.
 - `std.process.replace` on a simulation closes what the process had open but its standard streams: its files with their locks, its sockets, its pipe ends. It starts the new program in `options.cwd`, and without an `environ_map` it passes on the environment the process started with.
 - `Child.wait` and `Child.kill` on a simulation end the run as `double_close` where the parent has closed a stream of the child's by hand and left it in the `Child`.
 - A file on the simulated disk handed to a child (`StdIo.file`, `.inherit`) is the child's own copy, which stays open when the parent closes its own. The copies share an offset and a lock.

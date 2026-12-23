@@ -324,6 +324,8 @@ const slots = struct {
         const n = fs.root.nodes.items[id];
         if (n.kind == .sym_link and !options.follow_symlinks and !options.path_only) return error.SymLinkLoop;
         if (n.kind == .directory and (!options.allow_directory or options.isWrite())) return error.IsDir;
+        // A Unix socket is connected to, never opened.
+        if (n.kind == .unix_domain_socket and !options.path_only) return error.NoDevice;
         if (options.isWrite() and !canWrite(n.meta.permissions)) return error.AccessDenied;
         const file = try fs.openHandle(id, options.isRead(), options.isWrite(), options.path_only, false);
         errdefer fs.close(file.handle);

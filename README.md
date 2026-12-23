@@ -779,6 +779,8 @@ socket namespace. Addresses default to distinct `10.x.x.x` IPv4 addresses; DNS
 registration is explicit with `sim.net().dns("service.test", node)`. Hand
 `node.io()` to ordinary `std.Io` clients and servers, including `std.http`.
 TCP, UDP, Unix sockets and stream socket pairs use no kernel network resources.
+A Unix socket's path is a file on the calling node's disk, which stays when its
+listener closes: listening there again is `AddressInUse` until it is deleted.
 Unix paths and loopback addresses belong to the calling node. IPv4 and IPv6
 bindings are separate; requesting a dual-stack UDP binding returns
 `OptionUnsupported`. Interface queries return `InterfaceNotFound`.
@@ -801,7 +803,11 @@ pending delivery. `resetConnections` and `node.kill()` reset streams. A close
 is TCP's: a stream that read all it was sent closes in order, its peer reading
 what was sent and then the end of the stream (a write to it then resets the
 writer), and one that leaves bytes unread resets its peer. `shutdown(.send)`
-produces EOF after the queued bytes. Kill cooperatively
+produces EOF after the queued bytes, and `shutdown(.recv)` tells the peer
+nothing. The end of a stream and a reset cross the link as bytes do, with its
+latency and through its holds and partitions, and so does the refusal of a
+connect that finds no listener; between the ends of a socket pair or a Unix
+connection they are there at once. Kill cooperatively
 cancels the node's tasks while respecting blocked cancellation protection.
 `node.crash(policy)` also applies that node's disk crash model and can fail with
 `OutOfMemory`. `node.restart(f, args)` starts an owned task; it reports `NodeBusy`
