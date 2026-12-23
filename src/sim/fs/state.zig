@@ -78,7 +78,14 @@ pub const Entry = struct {
 };
 /// Bytes of a file a read cannot return: a latent sector error, until
 /// written again. A file's ranges are disjoint and kept in offset order.
-pub const Unreadable = struct { inode: u32, start: u64, len: u64 };
+pub const Unreadable = struct {
+    inode: u32,
+    start: u64,
+    len: u64,
+    /// In `State.damaged`, the serial when it went bad: only what was
+    /// written after makes it good again.
+    since: u64 = 0,
+};
 pub const Change = struct { parent: u32, name: *Name, inode: ?u32 };
 pub const Effect = union(enum) {
     write: struct { inode: u32, offset: u64, len: u64, image: *Image },
@@ -121,9 +128,12 @@ pub const State = struct {
     entries: std.ArrayList(Entry) = .empty,
     disk_entries: std.ArrayList(Entry) = .empty,
     pending: std.ArrayList(Record) = .empty,
-    /// The bad ranges of every file, as storage holds them: they survive a
-    /// crash.
+    /// The bad ranges of every file, as a read meets them: a write over one
+    /// is read back from the cache.
     unreadable: std.ArrayList(Unreadable) = .empty,
+    /// The bad ranges as storage holds them: one is good again once a write
+    /// over it is durable, and a crash brings back the others.
+    damaged: std.ArrayList(Unreadable) = .empty,
     serial: u64 = 0,
     barrier: u64 = 0,
     /// The next entry's cookie.
@@ -140,6 +150,7 @@ pub const State = struct {
         s.disk_entries.deinit(gpa);
         s.pending.deinit(gpa);
         s.unreadable.deinit(gpa);
+        s.damaged.deinit(gpa);
         gpa.destroy(s);
     }
     pub fn clone(s: *State, gpa: Allocator) !*State {
@@ -158,6 +169,7 @@ pub const State = struct {
             next.pending.appendAssumeCapacity(r);
         }
         try next.unreadable.appendSlice(gpa, s.unreadable.items);
+        try next.damaged.appendSlice(gpa, s.damaged.items);
         return next;
     }
 };

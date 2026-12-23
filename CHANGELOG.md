@@ -17,6 +17,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Bytes damaged on the simulated disk stay damaged when a write already handed to the device under them is made durable, by the sync of another file or by a crash that keeps it.
+- A bad sector of the simulated disk reads again after a crash only if the write over it, or the cut before it, was durable.
 - `crashStates` gives the state in which a rename that changes only the case of a name was kept.
 - A barrier on the simulated disk orders no effect that was written out only after an earlier barrier behind what that one ordered, so `crashStates` gives the states in which the later of the two alone was kept.
 - On the simulated disk, creating, linking or renaming into a directory that was deleted while a handle to it is open is `FileNotFound`, as on Linux and macOS.

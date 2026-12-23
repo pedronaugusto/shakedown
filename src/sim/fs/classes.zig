@@ -239,6 +239,9 @@ pub fn ClassedStates(comptime Ctx: type) type {
                                 const digest = try self.classed(part.inode, file, n.live);
                                 stands.* = digest;
                                 class.update(std.mem.asBytes(&digest));
+                                for ([_]*Snapshot.Digest{ &bytes, &class }) |d| {
+                                    for (outcome.root.unreadable.items) |u| if (u.inode == part.inode) std.hash.autoHash(&d.a, u);
+                                }
                             },
                             .metadata => for ([_]*Snapshot.Digest{ &bytes, &class }) |d| {
                                 std.hash.autoHash(&d.a, n.meta);
@@ -294,7 +297,9 @@ pub fn ClassedStates(comptime Ctx: type) type {
         fn classed(self: *Self, inode: u32, file: File, image: *state.Image) anyerror!u128 {
             const own = try self.images.of(image);
             if (file.linked or self.before.root.nodes.items[inode].kind != .file) return own;
-            for (self.before.root.unreadable.items) |u| if (u.inode == inode) return own;
+            for ([_][]const state.Unreadable{ self.before.root.unreadable.items, self.before.root.damaged.items }) |bad| {
+                for (bad) |u| if (u.inode == inode) return own;
+            }
             const bytes = try self.fs.gpa.alloc(u8, std.math.cast(usize, image.size) orelse return error.OutOfMemory);
             defer self.fs.gpa.free(bytes);
             _ = image.read(0, bytes);
@@ -324,6 +329,7 @@ pub fn ClassedStates(comptime Ctx: type) type {
                             n.live = from.live.retain();
                             n.disk.release(fs.gpa);
                             n.disk = from.disk.retain();
+                            try fs.takeRanges(part.inode, chosen.outcome.root);
                             if (stands) |digest| try tree.contents.put(self.scratch.allocator(), part.inode, digest);
                         },
                         .metadata => {

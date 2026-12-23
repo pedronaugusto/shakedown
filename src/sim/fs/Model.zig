@@ -601,7 +601,7 @@ fn store(fs: *Model, inode: u32, requested_offset: u64, bytes: []const u8, drawn
     node.medium = medium;
     node.misdirect = null;
     node.meta = meta;
-    if (!lost) fs.readable(inode, offset, end);
+    if (!lost) readable(&fs.root.unreadable, inode, offset, end, std.math.maxInt(u64));
     return bytes.len;
 }
 /// Where a write of `len` bytes at `requested` lands: another sector of the
@@ -641,7 +641,7 @@ pub fn setLength(fs: *Model, inode: u32, size: u64) Error!void {
     node.medium = medium;
     node.meta = meta;
     // What the file no longer holds is no longer bad.
-    fs.readable(inode, size, std.math.maxInt(u64));
+    readable(&fs.root.unreadable, inode, size, std.math.maxInt(u64), std.math.maxInt(u64));
 }
 /// A read the code under test makes through the simulation's `Io`: the
 /// read faults `Options.faults` asks for are drawn here, over the sectors
@@ -745,6 +745,9 @@ fn syncSetup(fs: *Model) !void {
         n.medium = null;
     }
     try fs.root.disk_entries.ensureTotalCapacity(fs.gpa, fs.root.entries.items.len);
+    try fs.root.damaged.ensureTotalCapacity(fs.gpa, fs.root.unreadable.items.len);
+    fs.root.damaged.clearRetainingCapacity();
+    fs.root.damaged.appendSliceAssumeCapacity(fs.root.unreadable.items);
     for (fs.root.disk_entries.items) |e| e.name.release(fs.gpa);
     fs.root.disk_entries.clearRetainingCapacity();
     for (fs.root.entries.items) |e| fs.root.disk_entries.appendAssumeCapacity(e.retain());
@@ -775,7 +778,26 @@ fn flip(fs: *Model, id: u32, offset: u64, len: u64) Error!void {
     errdefer durable.release(fs.gpa);
     const medium = if (n.medium) |m| try fs.inverted(m, offset, reach) else null;
     errdefer if (medium) |m| m.release(fs.gpa);
+    // Nor does a write that waits for a sync bring the bytes back whole.
+    // Snapshots share its record, so it gets one of its own.
+    const ops = try fs.gpa.alloc(?*state.Op, fs.root.pending.items.len);
+    defer fs.gpa.free(ops);
+    @memset(ops, null);
+    errdefer for (ops) |op| if (op) |o| o.release(fs.gpa);
+    for (ops, fs.root.pending.items) |*op, r| {
+        if (r.op.effect != .write) continue;
+        const w = r.op.effect.write;
+        if (w.inode != id or w.offset >= offset +| reach or w.offset + w.len <= offset) continue;
+        const own = try fs.gpa.create(state.Op);
+        errdefer fs.gpa.destroy(own);
+        own.* = .{ .serial = r.op.serial, .before = r.op.before, .effect = .{ .write = .{ .inode = id, .offset = w.offset, .len = w.len, .image = try fs.inverted(w.image, offset, reach) } } };
+        op.* = own;
+    }
     try fs.unique();
+    for (ops, fs.root.pending.items) |op, *r| if (op) |own| {
+        r.op.release(fs.gpa);
+        r.op = own;
+    };
     const node = &fs.root.nodes.items[id];
     node.live.release(fs.gpa);
     node.disk.release(fs.gpa);
@@ -798,15 +820,19 @@ pub fn failReads(fs: *Model, path: []const u8, offset: u64, len: u32) !void {
     const id = try fs.resolve(0, path, true);
     if (len == 0) {
         try fs.unique();
-        fs.readable(id, 0, std.math.maxInt(u64));
+        for ([_]*std.ArrayList(state.Unreadable){ &fs.root.unreadable, &fs.root.damaged }) |list| readable(list, id, 0, std.math.maxInt(u64), std.math.maxInt(u64));
     } else try fs.markUnreadable(id, offset, len);
 }
-/// Makes `[start, start + len)` of a file unreadable, joined with the bad
-/// ranges it meets or touches, so a file's ranges stay disjoint and in
-/// order.
+/// Makes `[start, start + len)` of a file unreadable, now and in storage,
+/// joined with the bad ranges it meets or touches, so a file's ranges stay
+/// disjoint and in order.
 fn markUnreadable(fs: *Model, id: u32, start: u64, len: u64) Error!void {
     try fs.unique();
     try fs.root.unreadable.ensureUnusedCapacity(fs.gpa, 1);
+    try fs.root.damaged.ensureUnusedCapacity(fs.gpa, 2);
+    // In storage it goes bad now, whatever part of it was bad before.
+    readable(&fs.root.damaged, id, start, start +| len, std.math.maxInt(u64));
+    insertRange(&fs.root.damaged, .{ .inode = id, .start = start, .len = (start +| len) - start, .since = fs.root.serial });
     const list = &fs.root.unreadable;
     var low = start;
     var high = start +| len;
@@ -819,33 +845,47 @@ fn markUnreadable(fs: *Model, id: u32, start: u64, len: u64) Error!void {
             _ = list.orderedRemove(i);
         } else i += 1;
     }
-    var at: usize = 0;
-    while (at < list.items.len and (list.items[at].inode < id or (list.items[at].inode == id and list.items[at].start < low))) at += 1;
-    list.insertAssumeCapacity(at, .{ .inode = id, .start = low, .len = high - low });
+    insertRange(list, .{ .inode = id, .start = low, .len = high - low });
 }
-/// `[start, end)` of a file reads again: a write covered it, as a drive
-/// remaps a sector it is written, or the file no longer holds it. Leaves
-/// at most one range more, which the caller has room for.
-fn readable(fs: *Model, id: u32, start: u64, end: u64) void {
-    const list = &fs.root.unreadable;
+/// The bad ranges of a file as `from` has them.
+pub fn takeRanges(fs: *Model, id: u32, from: *const State) error{OutOfMemory}!void {
+    for ([_]*std.ArrayList(state.Unreadable){ &fs.root.unreadable, &fs.root.damaged }, [_][]const state.Unreadable{ from.unreadable.items, from.damaged.items }) |list, bad| {
+        readable(list, id, 0, std.math.maxInt(u64), std.math.maxInt(u64));
+        for (bad) |u| if (u.inode == id) {
+            try list.ensureUnusedCapacity(fs.gpa, 1);
+            insertRange(list, u);
+        };
+    }
+}
+/// `range` in its place in `list`, which has room for it.
+fn insertRange(list: *std.ArrayList(state.Unreadable), range: state.Unreadable) void {
+    var at: usize = 0;
+    while (at < list.items.len and (list.items[at].inode < range.inode or (list.items[at].inode == range.inode and list.items[at].start < range.start))) at += 1;
+    list.insertAssumeCapacity(at, range);
+}
+/// `[start, end)` of a file reads again, where it went bad before `serial`:
+/// a write covered it, as a drive remaps a sector it is written, or the file
+/// no longer holds it. Leaves at most one range more, which the caller has
+/// room for.
+fn readable(list: *std.ArrayList(state.Unreadable), id: u32, start: u64, end: u64, serial: u64) void {
     var i: usize = 0;
     while (i < list.items.len) {
         const u = list.items[i];
         const u_end = u.start +| u.len;
-        if (u.inode != id or u.start >= end or u_end <= start) {
+        if (u.inode != id or u.start >= end or u_end <= start or u.since >= serial) {
             i += 1;
             continue;
         }
         if (u.start < start and u_end > end) {
             list.items[i].len = start - u.start;
-            list.insertAssumeCapacity(i + 1, .{ .inode = id, .start = end, .len = u_end - end });
+            list.insertAssumeCapacity(i + 1, .{ .inode = id, .start = end, .len = u_end - end, .since = u.since });
             return;
         }
         if (u.start < start) {
             list.items[i].len = start - u.start;
             i += 1;
         } else if (u_end > end) {
-            list.items[i] = .{ .inode = id, .start = end, .len = u_end - end };
+            list.items[i] = .{ .inode = id, .start = end, .len = u_end - end, .since = u.since };
             i += 1;
         } else _ = list.orderedRemove(i);
     }
@@ -905,7 +945,7 @@ pub fn flushInode(fs: *Model, id: u32, kind: Flush) !void {
             else => false,
         };
         try fs.persistPrerequisites(r.op);
-        if (!own_content) try fs.apply(r.op.effect, null);
+        if (own_content) try fs.heal(r.op, 0, std.math.maxInt(u64)) else try fs.apply(r.op, null);
         r.synced = true;
     }
     const n = &fs.root.nodes.items[id];
@@ -946,7 +986,7 @@ fn persistPrerequisites(fs: *Model, op: *state.Op) !void {
             else => false,
         };
         if (!required) continue;
-        try fs.apply(earlier.op.effect, null);
+        try fs.apply(earlier.op, null);
         earlier.synced = true;
     }
 }
@@ -989,20 +1029,33 @@ fn collect(fs: *Model) void {
             }
         }
         fs.root.pending.items.len = kept;
-        var bad: usize = 0;
-        for (fs.root.unreadable.items) |u| if (u.inode != id) {
-            fs.root.unreadable.items[bad] = u;
-            bad += 1;
-        };
-        fs.root.unreadable.items.len = bad;
+        for ([_]*std.ArrayList(state.Unreadable){ &fs.root.unreadable, &fs.root.damaged }) |list| {
+            var bad: usize = 0;
+            for (list.items) |u| if (u.inode != id) {
+                list.items[bad] = u;
+                bad += 1;
+            };
+            list.items.len = bad;
+        }
         const meta = n.meta;
         n.release(fs.gpa);
         const empty = fs.root.nodes.items[0].live;
         n.* = .{ .kind = .unknown, .live = empty.retain(), .disk = empty.retain(), .meta = meta, .disk_meta = meta };
     }
 }
-fn apply(fs: *Model, effect: Effect, sector_index: ?u64) !void {
-    switch (effect) {
+/// What of `[start, end)` the durable write or length change `op` covers is
+/// good again in storage.
+fn heal(fs: *Model, op: *const state.Op, start: u64, end: u64) error{OutOfMemory}!void {
+    const inode, const from, const to = switch (op.effect) {
+        .write => |w| .{ w.inode, w.offset, w.offset + w.len },
+        .length => |l| .{ l.inode, l.image.size, std.math.maxInt(u64) },
+        .metadata, .entries => return,
+    };
+    try fs.root.damaged.ensureUnusedCapacity(fs.gpa, 1);
+    readable(&fs.root.damaged, inode, @max(start, from), @min(end, to), op.serial);
+}
+fn apply(fs: *Model, op: *const state.Op, sector_index: ?u64) !void {
+    switch (op.effect) {
         .write => |w| {
             var offset = w.offset;
             var len = w.len;
@@ -1022,12 +1075,14 @@ fn apply(fs: *Model, effect: Effect, sector_index: ?u64) !void {
                 n.disk = next;
                 pos += count;
             }
+            try fs.heal(op, offset, offset + len);
         },
         .length => |l| {
             const n = &fs.root.nodes.items[l.inode];
             const next = try n.disk.edit(fs.gpa, l.image.size, 0, &.{});
             n.disk.release(fs.gpa);
             n.disk = next;
+            try fs.heal(op, 0, std.math.maxInt(u64));
         },
         .metadata => |m| fs.root.nodes.items[m.inode].disk_meta = m.meta,
         .entries => |e| {
@@ -1038,6 +1093,14 @@ fn apply(fs: *Model, effect: Effect, sector_index: ?u64) !void {
 }
 fn crashed(fs: *Model) !void {
     try fs.root.entries.ensureTotalCapacity(fs.gpa, fs.root.disk_entries.items.len);
+    try fs.root.unreadable.ensureTotalCapacity(fs.gpa, fs.root.damaged.items.len);
+    fs.root.unreadable.clearRetainingCapacity();
+    for (fs.root.damaged.items) |u| {
+        const bad = fs.root.unreadable.items;
+        if (bad.len != 0 and bad[bad.len - 1].inode == u.inode and bad[bad.len - 1].start + bad[bad.len - 1].len == u.start) {
+            bad[bad.len - 1].len += u.len;
+        } else fs.root.unreadable.appendAssumeCapacity(.{ .inode = u.inode, .start = u.start, .len = u.len });
+    }
     for (fs.root.entries.items) |e| e.name.release(fs.gpa);
     fs.root.entries.clearRetainingCapacity();
     for (fs.root.disk_entries.items) |e| fs.root.entries.appendAssumeCapacity(e.retain());
@@ -1063,7 +1126,7 @@ pub fn crash(fs: *Model, policy: CrashPolicy) !void {
     if (policy == .keep_all or policy == .os_crash) {
         for (fs.root.pending.items) |r| if (!r.synced and (policy == .keep_all or r.written)) {
             try fs.persistPrerequisites(r.op);
-            try fs.apply(r.op.effect, null);
+            try fs.apply(r.op, null);
         };
     } else if (policy == .random) {
         var iter = try fs.crashStates(std.math.maxInt(u32));
@@ -1087,7 +1150,7 @@ pub fn crash(fs: *Model, policy: CrashPolicy) !void {
             order[applied] = u;
             if (!iter.allowed(order[0 .. applied + 1], u)) continue;
             const r = fs.root.pending.items[u.record];
-            try fs.apply(r.op.effect, u.sector);
+            try fs.apply(r.op, u.sector);
             applied += 1;
         }
     }
@@ -1297,6 +1360,8 @@ pub fn stateDigest(fs: *const Model, images: *ImageDigests) error{OutOfMemory}!u
     }
     H.of(&h, s.unreadable.items.len);
     for (s.unreadable.items) |u| H.of(&h, .{ u.inode, u.start, u.len });
+    H.of(&h, s.damaged.items.len);
+    for (s.damaged.items) |u| H.of(&h, u);
     return h.final();
 }
 
@@ -1491,7 +1556,7 @@ pub const CrashStateIterator = struct {
             it.fs.restoreStorage(it.before);
             defer it.fs.restoreStorage(saved);
             try it.fs.unique();
-            for (chosen) |u| try it.fs.apply(it.before.root.pending.items[u.record].op.effect, u.sector);
+            for (chosen) |u| try it.fs.apply(it.before.root.pending.items[u.record].op, u.sector);
             try it.fs.crashed();
             var duplicate = false;
             for (it.seen.items) |snap| if (it.fs.sameStorage(snap.root)) {
@@ -1523,6 +1588,8 @@ fn sameStorage(fs: *const Model, other: *const State) bool {
     for (fs.root.nodes.items, other.nodes.items) |a, b| {
         if (!std.meta.eql(a.meta, b.meta) or !Image.eql(a.live, b.live)) return false;
     }
+    if (fs.root.unreadable.items.len != other.unreadable.items.len) return false;
+    for (fs.root.unreadable.items, other.unreadable.items) |a, b| if (!std.meta.eql(a, b)) return false;
     return true;
 }
 pub fn crashStates(fs: *Model, limit: u32) error{OutOfMemory}!CrashStateIterator {
@@ -1606,6 +1673,72 @@ pub fn realPath(fs: *const Model, inode: u32, out: []u8) Error!usize {
         };
     }
     return used_len;
+}
+
+test "a damaged byte stays damaged when the write under it is made durable" {
+    var source: Source = try .init(std.testing.allocator, .{ .prng = 0 });
+    defer source.deinit();
+    const fs = try Model.init(std.testing.allocator, &source, .{});
+    defer fs.deinit();
+    try fs.write("x", "0123");
+    try fs.write("y", "0");
+    const x = try fs.resolve(0, "x", true);
+    _ = try fs.put(x, 0, "abcd");
+    try fs.flushInode(x, .writeout);
+    const before = try fs.snapshot();
+    defer before.deinit();
+    try fs.corrupt("x", 0, 1);
+    var bytes: [4]u8 = undefined;
+    for (0..2) |by| {
+        const marked = try fs.snapshot();
+        defer marked.deinit();
+        defer fs.restoreStorage(marked);
+        // Another file's sync, then a crash that keeps what was written out.
+        if (by == 0) try fs.flushInode(try fs.resolve(0, "y", true), .full);
+        try fs.crash(if (by == 0) .lose_all else .os_crash);
+        _ = try fs.get(x, 0, &bytes);
+        try std.testing.expectEqualStrings(&.{ 'a' ^ 0xff, 'b', 'c', 'd' }, &bytes);
+    }
+    // A snapshot from before the damage has its own record of the write.
+    fs.restoreStorage(before);
+    try fs.crash(.os_crash);
+    _ = try fs.get(x, 0, &bytes);
+    try std.testing.expectEqualStrings("abcd", &bytes);
+}
+
+test "a bad sector is good again once a write over it is durable, not before" {
+    var source: Source = try .init(std.testing.allocator, .{ .prng = 0 });
+    defer source.deinit();
+    const fs = try Model.init(std.testing.allocator, &source, .{ .sector = 1 });
+    defer fs.deinit();
+    try fs.write("f", "0123");
+    const f = try fs.resolve(0, "f", true);
+    try fs.failReads("f", 1, 2);
+    var byte: [1]u8 = undefined;
+    _ = try fs.put(f, 1, "x");
+    try expect.equal(@as(usize, 1), try fs.get(f, 1, &byte));
+    {
+        const written = try fs.snapshot();
+        defer written.deinit();
+        defer fs.restoreStorage(written);
+        try fs.crash(.lose_all);
+        try std.testing.expectError(error.InputOutput, fs.get(f, 1, &byte));
+        // So is one the file was cut before.
+        try fs.setLength(f, 0);
+        try fs.crash(.lose_all);
+        try std.testing.expectError(error.InputOutput, fs.get(f, 1, &byte));
+    }
+    try fs.flushInode(f, .data);
+    try fs.crash(.lose_all);
+    try expect.equal(@as(usize, 1), try fs.get(f, 1, &byte));
+    try expect.equal(@as(u8, 'x'), byte[0]);
+    try std.testing.expectError(error.InputOutput, fs.get(f, 2, &byte));
+    // One that goes bad under a write already handed over stays bad.
+    _ = try fs.put(f, 0, "y");
+    try fs.flushInode(f, .writeout);
+    try fs.failReads("f", 0, 1);
+    try fs.crash(.os_crash);
+    try std.testing.expectError(error.InputOutput, fs.get(f, 0, &byte));
 }
 
 test "nothing is made in a directory that was deleted" {
@@ -1758,7 +1891,7 @@ fn tryOrder(fs: *Model, it: *CrashStateIterator, chosen: []const Unit, seen: *st
     fs.restoreStorage(it.before);
     defer fs.restoreStorage(saved);
     try fs.unique();
-    for (chosen) |u| try fs.apply(it.before.root.pending.items[u.record].op.effect, u.sector);
+    for (chosen) |u| try fs.apply(it.before.root.pending.items[u.record].op, u.sector);
     try fs.crashed();
     for (seen.items) |snap| if (fs.sameStorage(snap.root)) return false;
     try seen.append(fs.gpa, try fs.snapshot());
