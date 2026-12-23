@@ -1080,6 +1080,42 @@ test "a peer is silent on its own connection alone, so code that asks again on a
     try expect.equal(@as(u32, 4), asks.timeouts);
 }
 
+/// Waits for an event nobody sets, on an object it must give back.
+const Abandoned = struct {
+    held: ?[]u8 = null,
+    set_up: u32 = 0,
+    torn_down: u32 = 0,
+
+    pub fn setUp(a: *Abandoned, _: *FaultIo) !void {
+        a.held = try testing.allocator.alloc(u8, 16);
+        a.set_up += 1;
+    }
+    pub fn run(_: *Abandoned, io: Io) !void {
+        try io.sleep(.fromNanoseconds(1), .awake);
+        var never: Io.Event = .unset;
+        try never.wait(io);
+    }
+    pub fn writeState(_: *Abandoned, _: Io, w: *Io.Writer) !void {
+        try w.writeAll("a state that takes memory");
+    }
+    pub fn check(_: *Abandoned, _: Io, _: anyerror!void, _: ?shakedown.Injected) !void {}
+    pub fn tearDown(a: *Abandoned) void {
+        testing.allocator.free(a.held.?);
+        a.held = null;
+        a.torn_down += 1;
+    }
+};
+
+test "a run the simulation ends is torn down as any other" {
+    var report: shakedown.EveryFaultReport = .{};
+    defer report.deinit();
+    var ctx: Abandoned = .{};
+    try expect.failure(error.CheckFailed, shakedown.everyFault(testing.allocator, testing.io, &ctx, .{ .diagnostics = &report, .sim = .{ .watchdog = null } }));
+    try expect.equal(@as(anyerror, error.Deadlock), report.failure.?.err);
+    try expect.equal(@as(u32, 1), ctx.set_up);
+    try expect.equal(@as(u32, 1), ctx.torn_down);
+}
+
 test "code that waits for its peer without end is found, and so is code that waits past its bound" {
     for ([_]struct { how: Asks.How, err: anyerror }{
         .{ .how = .waits, .err = error.Deadlock },

@@ -21,6 +21,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Over std's Threaded, a cancel a task re-armed and the cancel protection it set end with the task. They stayed with its pool thread, so the next task there was cancelled though nothing cancelled it.
+- An await on a batch with a stalled operation goes to the base for the operations the base holds as pending (std's Threaded on Windows, Uring). It waited out its timeout, or for ever.
+- `everyFault` on a simulation calls `tearDown` after a run the simulation ended: a deadlock, a time limit, a stuck task, a call it does not model.
+- `everyCrash` names the call made at a failing point's step where tasks overlap.
 - The end of a stream, a reset and the refusal of a connect cross a simulated link as bytes do: with its latency, held by `hold`, queued by `partition`. They reached the other side at once, so code that waits for the end of a stream through a partition passed.
 - A Unix socket's path is a file on the node's simulated disk, which outlives its listener: listening there again is `AddressInUse` until it is deleted, and a connect to one whose listener is gone is `ConnectionRefused`. A Unix listener holds no TCP port.
 - A stream runs out of time only by a partition or lost packets, not by a `hold` of a minute or a slow bandwidth.

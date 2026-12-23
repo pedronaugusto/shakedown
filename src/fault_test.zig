@@ -872,6 +872,122 @@ test "a stalled batched read is kept from the base, and the await times out on t
     try expect.equal(@as(u64, 1), fio.count(.batchCancel));
 }
 
+/// A base that keeps what it has begun as pending, and completes one
+/// operation of a batch at each await.
+const Pending = struct {
+    awaits: u32 = 0,
+
+    const Over = shakedown.Layer(@This(), .{ .batchAwaitConcurrent = awaitOne, .batchCancel = cancelAll });
+
+    fn awaitOne(userdata: ?*anyopaque, b: *Io.Batch, _: Io.Timeout) Io.Batch.AwaitConcurrentError!void {
+        Over.of(userdata).state.awaits += 1;
+        while (b.submitted.head != .none) {
+            const index = b.submitted.head;
+            const submission = b.storage[index.toIndex()].submission;
+            b.submitted.head = submission.node.next;
+            if (b.submitted.head == .none) b.submitted.tail = .none;
+            const last = b.pending.tail;
+            b.storage[index.toIndex()] = .{ .pending = .{ .node = .{ .prev = last, .next = .none }, .tag = .file_read_streaming, .userdata = undefined } };
+            if (last == .none) b.pending.head = index else b.storage[last.toIndex()].pending.node.next = index;
+            b.pending.tail = index;
+        }
+        const index = b.pending.head;
+        if (index == .none) return error.Timeout;
+        take(b, index);
+        b.storage[index.toIndex()] = .{ .completion = .{ .node = .{ .next = .none }, .result = .{ .file_read_streaming = 1 } } };
+        b.completed = .{ .head = index, .tail = index };
+    }
+    fn cancelAll(_: ?*anyopaque, b: *Io.Batch) void {
+        while (b.pending.head != .none) {
+            const index = b.pending.head;
+            take(b, index);
+            const last = b.unused.tail;
+            b.storage[index.toIndex()] = .{ .unused = .{ .prev = last, .next = .none } };
+            if (last == .none) b.unused.head = index else b.storage[last.toIndex()].unused.next = index;
+            b.unused.tail = index;
+        }
+    }
+    /// Takes the first pending operation off the list.
+    fn take(b: *Io.Batch, index: Io.Operation.OptionalIndex) void {
+        const next = b.storage[index.toIndex()].pending.node.next;
+        b.pending.head = next;
+        if (next == .none) b.pending.tail = .none else b.storage[next.toIndex()].pending.node.prev = .none;
+    }
+};
+
+test "an await goes to the base for what it holds as pending, though another operation is silent" {
+    var base: Pending.Over = .init(testing.io, .{});
+    const fio = try FaultIo.init(testing.allocator, base.io(), .{ .plan = &.{
+        .{ .at = .{ .nth = .{ .call = .file_read_streaming, .n = 1 } }, .fault = .stall },
+    } });
+    defer fio.deinit();
+    const io = fio.io();
+    const file: Io.File = .{ .handle = if (builtin.target.os.tag == .windows) std.os.windows.INVALID_HANDLE_VALUE else -1, .flags = .{ .nonblocking = false } };
+    var bytes: [3][1]u8 = undefined;
+    var data: [3][1][]u8 = undefined;
+    var storage: [3]Io.Operation.Storage = undefined;
+    var batch: Io.Batch = .init(&storage);
+    defer batch.cancel(io);
+    for (0..3) |i| {
+        data[i] = .{&bytes[i]};
+        batch.addAt(@intCast(i), .{ .file_read_streaming = .{ .file = file, .data = &data[i] } });
+    }
+    const wait: Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(1), .clock = .awake } };
+    for (1..3) |i| {
+        try batch.awaitConcurrent(io, wait);
+        try expect.equal(@as(u32, @intCast(i)), batch.next().?.index);
+    }
+    try expect.equal(@as(u32, 2), base.state.awaits);
+    // Only the silent one is left: that is waited out, on the clock.
+    try expect.failure(error.Timeout, batch.awaitConcurrent(io, wait));
+    try expect.equal(@as(u32, 2), base.state.awaits);
+}
+
+test "a cancel a task re-armed and the protection it set end with the task, not with its thread" {
+    if (builtin.single_threaded) return error.SkipZigTest; // one thread runs no concurrent task
+    var threaded: Io.Threaded = .init(testing.allocator, .{ .async_limit = .limited(1), .concurrent_limit = .limited(1) });
+    defer threaded.deinit();
+    const fio = try FaultIo.init(testing.allocator, threaded.io(), .{ .plan = &.{
+        .{ .at = .{ .nth = .{ .call = .sleep, .n = 1 } }, .fault = .cancel },
+    } });
+    defer fio.deinit();
+    const io = fio.io();
+    const Task = struct {
+        fn rearms(on: Io, thread: *std.Thread.Id) bool {
+            thread.* = std.Thread.getCurrentId();
+            on.sleep(.fromNanoseconds(1), .awake) catch {
+                on.recancel();
+                return true;
+            };
+            return false;
+        }
+        fn blocks(on: Io, thread: *std.Thread.Id) void {
+            thread.* = std.Thread.getCurrentId();
+            _ = on.swapCancelProtection(.blocked);
+        }
+        fn asks(on: Io, thread: *std.Thread.Id, room: [2048]u8) Io.Cancelable!u8 {
+            thread.* = std.Thread.getCurrentId();
+            try on.checkCancel();
+            return room[2047];
+        }
+    };
+    var first: std.Thread.Id = undefined;
+    var second: std.Thread.Id = undefined;
+    var one = try io.concurrent(Task.rearms, .{ io, &first });
+    try testing.expect(one.await(io));
+    // A context past the room on the stack comes whole too.
+    var two = try io.concurrent(Task.asks, .{ io, &second, @as([2048]u8, @splat(7)) });
+    try expect.equal(@as(u8, 7), try two.await(io));
+    try expect.equal(first, second);
+    var three = try io.concurrent(Task.blocks, .{ io, &second });
+    three.await(io);
+    try expect.equal(first, second);
+    try fio.setPlan(&.{.{ .at = .{ .nth = .{ .call = .sleep, .n = 1 } }, .fault = .cancel }});
+    var four = try io.concurrent(Task.rearms, .{ io, &second });
+    try testing.expect(four.await(io));
+    try expect.equal(first, second);
+}
+
 test "an operation still pending at a second await is not counted again, and one called off is forgotten" {
     if (builtin.target.os.tag == .windows) return error.SkipZigTest; // a pipe read is not a pollable batch operation there
     var tmp = testing.tmpDir(.{});

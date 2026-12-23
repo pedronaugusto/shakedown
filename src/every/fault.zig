@@ -325,14 +325,18 @@ const Run = struct {
     /// simulation ends otherwise (a deadlock, a stuck task, a call it does
     /// not model) fails the whole as `CheckFailed`, named by its outcome.
     fn once(r: Run, gpa: Allocator, ctx: anytype, options: EveryFaultOptions, report: *EveryFaultReport, kind: Kind) EveryFaultError!void {
-        const sim = r.sim orelse return onceOn(gpa, ctx, r.fio, r.fio.io(), null, options, report, kind);
+        // Held here, past the root task: a run the simulation ends leaves
+        // that task where it stands, and none of its `defer`s run.
+        var left: Left = .init(gpa);
+        defer left.release(ctx);
+        const sim = r.sim orelse return onceOn(gpa, ctx, r.fio, r.fio.io(), null, options, report, kind, &left);
         var verdict: EveryFaultError!void = {};
         const Root = struct {
-            fn root(g: Allocator, c: @TypeOf(ctx), fio: *FaultIo, on: *Sim, o: EveryFaultOptions, into: *EveryFaultReport, k: Kind, out: *(EveryFaultError!void)) void {
-                out.* = onceOn(g, c, fio, on.io(), on, o, into, k);
+            fn root(g: Allocator, c: @TypeOf(ctx), fio: *FaultIo, on: *Sim, o: EveryFaultOptions, into: *EveryFaultReport, k: Kind, out: *(EveryFaultError!void), l: *Left) void {
+                out.* = onceOn(g, c, fio, on.io(), on, o, into, k, l);
             }
         };
-        const err: anyerror = switch (sim.run(Root.root, .{ gpa, ctx, r.fio, sim, options, report, kind, &verdict })) {
+        const err: anyerror = switch (sim.run(Root.root, .{ gpa, ctx, r.fio, sim, options, report, kind, &verdict, &left })) {
             .finished => return verdict,
             .step_limit => return error.TooManySteps,
             .failed => |err| err,
@@ -343,6 +347,29 @@ const Run = struct {
             .unmodeled => error.Unmodeled,
         };
         return fail(gpa, options, r.fio, report.*, .{ .injected = if (kind.fault()) |f| f.injected else null, .err = err, .trace = "" });
+    }
+};
+
+/// What a run holds until it is over, however it ends.
+const Left = struct {
+    /// `setUp` succeeded, and `tearDown` was not called yet.
+    torn_down: bool = true,
+    /// The object's state before the run's call, and after.
+    before: Io.Writer.Allocating,
+    after: Io.Writer.Allocating,
+
+    fn init(gpa: Allocator) Left {
+        return .{ .before = .init(gpa), .after = .init(gpa) };
+    }
+    fn tearDown(l: *Left, ctx: anytype) void {
+        if (l.torn_down) return;
+        l.torn_down = true;
+        ctx.tearDown();
+    }
+    fn release(l: *Left, ctx: anytype) void {
+        l.tearDown(ctx);
+        l.before.deinit();
+        l.after.deinit();
     }
 };
 
@@ -387,8 +414,8 @@ fn writesState(comptime Ctx: type) bool {
 /// `tearDown` releases what it left, and `tearDown` follows every run whose
 /// `setUp` succeeded, the failing ones included. With `writeState`, a run its
 /// fault failed is held to the state before it, then made again. `sim` is the
-/// simulation it is made on, if it is.
-fn onceOn(gpa: Allocator, ctx: anytype, fio: *FaultIo, io: Io, sim: ?*Sim, options: EveryFaultOptions, report: *EveryFaultReport, kind: Kind) EveryFaultError!void {
+/// simulation it is made on, if it is, and `left` what the caller releases.
+fn onceOn(gpa: Allocator, ctx: anytype, fio: *FaultIo, io: Io, sim: ?*Sim, options: EveryFaultOptions, report: *EveryFaultReport, kind: Kind, left: *Left) EveryFaultError!void {
     const stated = comptime writesState(@TypeOf(ctx));
     const judged = if (sim) |s| s.unfaultedIo() else io;
     const faulted = kind.fault();
@@ -398,13 +425,12 @@ fn onceOn(gpa: Allocator, ctx: anytype, fio: *FaultIo, io: Io, sim: ?*Sim, optio
         if (options.diagnostics) |d| d.* = .{ .runs = report.runs, .failure = .{ .injected = null, .err = err, .trace = "" } };
         return error.CheckFailed;
     };
-    defer ctx.tearDown();
+    left.torn_down = false;
+    defer left.tearDown(ctx);
     // Every run writes the state before its call, the clean one too: what
     // `writeState` calls takes steps, the same in each.
-    var before: Io.Writer.Allocating = .init(gpa);
-    defer before.deinit();
     if (stated) {
-        try stateOf(gpa, ctx, fio, judged, options, report.*, if (faulted) |f| f.injected else null, &before);
+        try stateOf(gpa, ctx, fio, judged, options, report.*, if (faulted) |f| f.injected else null, &left.before);
         switch (kind) {
             .clean => |swept| swept.first = fio.steps().peek(),
             .faulted => {},
@@ -433,11 +459,9 @@ fn onceOn(gpa: Allocator, ctx: anytype, fio: *FaultIo, io: Io, sim: ?*Sim, optio
     const failed = if (stated) injected != null and std.meta.isError(result) else false;
     if (stated) if (failed) {
         fio.takeRearmed();
-        var after: Io.Writer.Allocating = .init(gpa);
-        defer after.deinit();
-        try stateOf(gpa, ctx, fio, judged, options, report.*, injected, &after);
-        if (!std.mem.eql(u8, before.written(), after.written())) {
-            return stateChanged(gpa, options, fio, report.*, injected.?, before.written(), after.written());
+        try stateOf(gpa, ctx, fio, judged, options, report.*, injected, &left.after);
+        if (!std.mem.eql(u8, left.before.written(), left.after.written())) {
+            return stateChanged(gpa, options, fio, report.*, injected.?, left.before.written(), left.after.written());
         }
     };
     ctx.check(judged, result, injected) catch |err| {

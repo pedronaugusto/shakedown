@@ -794,6 +794,7 @@ fn of(userdata: ?*anyopaque) *FaultIo {
 }
 
 fn forward(f: *FaultIo, comptime name: []const u8, args: anytype) Return(name) {
+    if (comptime spawns(name)) if (f.tasks.id == &threadOf) return f.spawn(name, args);
     return @call(.auto, @field(f.base.vtable, name), .{f.base.userdata} ++ args);
 }
 
@@ -1133,7 +1134,102 @@ fn operationOutcome(comptime tag: Io.Operation.Tag, result: Io.Operation.Result)
 
 /// A task holding a cancel this `FaultIo` landed, and whether `recancel`
 /// re-armed it.
-const Held = struct { task: u64, rearmed: bool = false };
+/// A cancel landed on `task`; null when the task has ended, the entry free
+/// for another.
+const Held = struct { task: ?u64, rearmed: bool = false };
+
+/// Whether `name` starts a task.
+fn spawns(comptime name: []const u8) bool {
+    for ([_][]const u8{ "async", "concurrent", "groupAsync", "groupConcurrent" }) |slot| if (std.mem.eql(u8, name, slot)) return true;
+    return false;
+}
+
+/// The calling thread is in the base's call that starts a task: one that
+/// starts now runs at once, as part of the task that asked for it.
+threadlocal var starting: bool = false;
+
+/// Starts a task that leaves nothing of its own with its thread. The base's
+/// next task there is another, and a base clears its own cancelation then.
+/// Only where a task is its thread; a base that names its tasks never gives
+/// two one name.
+fn spawn(f: *FaultIo, comptime name: []const u8, args: anytype) Return(name) {
+    const context_at = comptime if (std.mem.startsWith(u8, name, "group")) 1 else 2;
+    const context: []const u8 = args[context_at];
+    const alignment: std.mem.Alignment = args[context_at + 1];
+    const Start = @TypeOf(args[args.len - 1]);
+    const Header = struct {
+        f: *FaultIo,
+        start: Start,
+        offset: usize,
+
+        fn parts(raw: *const anyopaque) struct { *const @This(), *const anyopaque } {
+            const h: *const @This() = @ptrCast(@alignCast(raw)); // safe: `spawn` gave the base a header, at its alignment, ahead of the context
+            const bytes: [*]const u8 = @ptrCast(raw);
+            return .{ h, bytes + h.offset };
+        }
+        fn run(raw: *const anyopaque) void {
+            const h, const own = parts(raw);
+            const inline_ = starting;
+            starting = false;
+            defer starting = inline_;
+            defer if (!inline_) h.f.ended();
+            h.start(own);
+        }
+        fn runInto(raw: *const anyopaque, result: *anyopaque) void {
+            const h, const own = parts(raw);
+            const inline_ = starting;
+            starting = false;
+            defer starting = inline_;
+            defer if (!inline_) h.f.ended();
+            h.start(own, result);
+        }
+    };
+    const whole = alignment.max(.of(Header));
+    const offset = alignment.forward(@sizeOf(Header));
+    // The base copies the context before it returns, so this is its only
+    // use. A context with no room here takes the heap's, and one with none
+    // there either starts as it is.
+    var room: [1024]u8 align(16) = undefined;
+    const len = offset + context.len;
+    const held: ?[]u8 = if (len <= room.len and whole.compare(.lte, .@"16")) null else blk: {
+        var lock = f.acquire();
+        defer lock.deinit(f.base);
+        const raw = f.gpa.rawAlloc(len, whole, @returnAddress()) orelse return @call(.auto, @field(f.base.vtable, name), .{f.base.userdata} ++ args);
+        break :blk raw[0..len];
+    };
+    defer if (held) |bytes| {
+        var lock = f.acquire();
+        defer lock.deinit(f.base);
+        f.gpa.rawFree(bytes, whole, @returnAddress());
+    };
+    const bytes = held orelse room[0..len];
+    const header: *Header = @ptrCast(@alignCast(bytes.ptr)); // safe: both places are aligned for a header
+    header.* = .{ .f = f, .start = args[args.len - 1], .offset = offset };
+    @memcpy(bytes[offset..], context);
+    var own = args;
+    own[context_at] = bytes;
+    own[context_at + 1] = whole;
+    own[args.len - 1] = if (comptime context_at == 1) Header.run else Header.runInto;
+    const outer = starting;
+    starting = true;
+    defer starting = outer;
+    return @call(.auto, @field(f.base.vtable, name), .{f.base.userdata} ++ own);
+}
+
+/// The calling task ends: a cancel it held or re-armed, and the protection
+/// it set, end with it.
+fn ended(f: *FaultIo) void {
+    const task = f.tasks.id(f.base);
+    var held = f.acquire();
+    defer held.deinit(f.base);
+    const s = held.value();
+    _ = s.protections.remove(task);
+    for (s.cancels.items) |*h| if (h.task == task) {
+        const rearmed = h.rearmed;
+        h.* = .{ .task = null };
+        if (rearmed) f.disarmOne(s);
+    };
+}
 
 /// How a `FaultIo` sees the calling task.
 pub const Tasks = struct {
@@ -1190,6 +1286,10 @@ fn land(f: *FaultIo) bool {
         }
         return true;
     };
+    for (s.cancels.items) |*h| if (h.task == null) {
+        h.* = .{ .task = task };
+        return true;
+    };
     // A cancel that could not be held could not be re-armed: it does not land.
     s.cancels.append(f.gpa, .{ .task = task }) catch {
         f.notMade();
@@ -1233,8 +1333,8 @@ fn rearmedLands(f: *FaultIo) bool {
         return false;
     };
     if (f.tasks.blocked(f.base)) return false;
-    // Only the task itself changes its entry, and entries are never
-    // removed, so its index still holds it.
+    // Only the task itself changes its entry, its end included, and entries
+    // are never removed, so its index still holds it.
     var held = f.acquire();
     defer held.deinit(f.base);
     const s = held.value();
@@ -1569,7 +1669,9 @@ fn awaitBase(f: *FaultIo, comptime concurrent: bool, b: *Io.Batch, state: ?*Batc
     if (state) |s| keepStalled(b, s, &kept);
     defer putBack(b, &kept);
     const completed = b.completed.head != .none;
-    if (b.submitted.head == .none and kept.head != .none) {
+    // A base may keep what it has begun as pending, where others leave it
+    // submitted.
+    if (b.submitted.head == .none and b.pending.head == .none and kept.head != .none) {
         if (completed) return;
         if (!concurrent or timeout == .none) return f.stall();
         try f.base.vtable.sleep(f.base.userdata, timeout);

@@ -12,7 +12,6 @@
 //! outcomes whose bytes are of one class at the path they are found at are
 //! merged, and the product is taken of what is left.
 const std = @import("std");
-const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Model = @import("Model.zig");
 const state = @import("state.zig");

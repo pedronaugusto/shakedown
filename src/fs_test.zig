@@ -406,6 +406,57 @@ test "a constant promise of a check that compares the disk with what returned fa
     }
 }
 
+/// One task waits from the first calls on while another writes; no recovery
+/// is right once `second` is there.
+const Overlapping = struct {
+    pub fn setUp(_: *Overlapping, _: *Sim) !void {}
+    pub fn run(_: *Overlapping, io: Io) !void {
+        var ready: Io.Event = .unset;
+        var waiting = try io.concurrent(wait, .{ io, &ready });
+        try io.sleep(.fromNanoseconds(1), .awake);
+        const cwd = Io.Dir.cwd();
+        for ([_][]const u8{ "first", "second", "third" }) |name| {
+            const file = try cwd.createFile(io, name, .{});
+            defer file.close(io);
+            try file.writePositionalAll(io, name, 0);
+            try file.sync(io);
+        }
+        ready.set(io);
+        try waiting.await(io);
+    }
+    fn wait(io: Io, ready: *Io.Event) !void {
+        try ready.wait(io);
+    }
+    pub fn recover(_: *Overlapping, _: Io, _: std.mem.Allocator) !void {}
+    pub fn check(_: *Overlapping, io: Io, _: std.mem.Allocator) !void {
+        _ = Io.Dir.cwd().statFile(io, "second", .{}) catch |err| return if (err == error.FileNotFound) {} else err;
+        return error.SecondIsThere;
+    }
+};
+
+test "a crash point is named by the call made at its step, not by the one that returned in its place" {
+    const options: Sim.Options = .{ .schedule = .fifo, .watchdog = null };
+    var ctx: Overlapping = .{};
+    var report: shakedown.EveryFaultReport = .{};
+    defer report.deinit();
+    try expect.failure(error.CheckFailed, shakedown.everyCrash(t.allocator, &ctx, .{ .sim = options, .diagnostics = &report }));
+    try expect.equal(@as(anyerror, error.SecondIsThere), report.failure.?.err);
+    const injected = report.failure.?.injected.?;
+
+    var traced = options;
+    traced.trace = .all;
+    const clean = try Sim.init(t.allocator, traced);
+    defer clean.deinit();
+    try t.expect(clean.run(Overlapping.run, .{ &ctx, clean.io() }) == .finished);
+    const records = clean.trace().records();
+    // The wait returned long after calls made later than it.
+    try t.expect(records[@intCast(injected.step - 1)].step != injected.step);
+    for (records) |record| {
+        if (record.step == injected.step) return expect.equal(record.event.call, injected.call);
+    }
+    return error.TestUnexpectedResult;
+}
+
 test "Fs everyCrash sweeps call boundaries and recovery on fresh schedulers" {
     var ctx: CrashContext = .{};
     const report = try shakedown.everyCrash(t.allocator, &ctx, .{ .sim = .{ .watchdog = null }, .max_states = 64 });

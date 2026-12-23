@@ -295,7 +295,10 @@ const Sweep = struct {
 
     /// The crash before the call at step `at + 1`, or none after the root returned.
     fn injectedAt(sweep: *const Sweep, at: usize) ?reports.Injected {
-        return if (at < sweep.baseline.len) .{ .step = at + 1, .call = sweep.baseline[at].event.call, .fault = .crash } else null;
+        // The records are in the order their calls returned, which another
+        // task's waiting call parts from the order they were made in.
+        for (sweep.baseline) |record| if (record.step == at + 1) return .{ .step = at + 1, .call = record.event.call, .fault = .crash };
+        return null;
     }
 
     /// `point` on `a`, adding the recoveries' leaks to `leaks`. `loud`, to
