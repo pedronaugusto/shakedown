@@ -1,6 +1,6 @@
 //! Time as a `Clock` and a simulation keep it: nanoseconds in an `i64`,
 //! from each clock's zero, which past ±292 years saturate. std's spans and
-//! timestamps come in here, by aegis's checked conversions, and go back out.
+//! timestamps come in here, by aegis's clamped conversions, and go back out.
 const std = @import("std");
 const expect = @import("expect.zig");
 const aegis = @import("aegis");
@@ -13,9 +13,6 @@ pub const Span = aegis.units.Duration(.nanosecond, i64);
 pub fn Reading(comptime ClockTag: anytype) type {
     return aegis.units.Instant(ClockTag, .nanosecond, i64);
 }
-
-/// std's span, which holds every one kept and more.
-const WideSpan = aegis.units.Duration(.nanosecond, i96);
 
 /// `kept`, a reading as it is kept, back out as std's timestamp.
 pub fn timestamp(kept: i64) Io.Timestamp {
@@ -32,16 +29,12 @@ const Kept = struct {};
 
 /// `d` as it is kept.
 pub fn span(d: Io.Duration) Span {
-    const wide = WideSpan.fromIoDuration(d, .exact);
-    return wide.convert(.nanosecond, i64, .exact) catch
-        if (wide.compare(.fromRaw(0)) == .lt) .fromRaw(std.math.minInt(i64)) else .fromRaw(std.math.maxInt(i64));
+    return .fromIoDurationClamped(d, .exact);
 }
 
 /// `t`, read on a clock of `ClockTag`'s, as it is kept.
 pub fn reading(comptime ClockTag: anytype, t: Io.Timestamp) Reading(ClockTag) {
-    const wide = aegis.units.Instant(ClockTag, .nanosecond, i96).fromTimestamp(t, .exact);
-    return wide.convert(.nanosecond, i64, .exact) catch
-        if (wide.compare(.fromRaw(0)) == .lt) .fromRaw(std.math.minInt(i64)) else .fromRaw(std.math.maxInt(i64));
+    return .fromTimestampClamped(t, .exact);
 }
 
 test "spans and readings past an i64 saturate, and those within come back as they went" {

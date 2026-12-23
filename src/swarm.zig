@@ -152,14 +152,12 @@ fn drawRate(source: *Source, max: u32, into: *u32) u32 {
 /// A duration bound in nanoseconds, as the knob draws it: a bound `valid` holds non-negative, kept in an `i64`
 /// (`nanoseconds.span`), so it converts to a `u64` whole; a negative one draws nothing.
 fn nanos(d: Io.Duration) u64 {
-    const bound = nanoseconds.span(d).convert(.nanosecond, u64, .exact) catch return 0;
-    return bound.raw();
+    return nanoseconds.span(d).convertClamped(.nanosecond, u64, .exact).raw();
 }
 
 /// A drawn knob's nanoseconds as a span: a knob is at most its bound, which `nanos` took from an `i64`.
 fn knobSpan(knob_nanoseconds: u64) Span {
-    const kept = aegis.units.Duration(.nanosecond, u64).fromRaw(knob_nanoseconds);
-    return kept.convert(.nanosecond, i64, .exact) catch .fromRaw(std.math.maxInt(i64));
+    return aegis.units.Duration(.nanosecond, u64).fromRaw(knob_nanoseconds).convertClamped(.nanosecond, i64, .exact);
 }
 
 /// `latency` with its upper end `extra` nanoseconds later.
