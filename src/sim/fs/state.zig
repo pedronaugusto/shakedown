@@ -107,7 +107,14 @@ pub const Op = struct {
         gpa.destroy(op);
     }
 };
-pub const Record = struct { op: *Op, synced: bool = false, written: bool = false, ordered: bool = false };
+pub const Record = struct {
+    op: *Op,
+    synced: bool = false,
+    written: bool = false,
+    /// The serial at the first barrier made once it was written out: what is
+    /// issued from then on waits for it. 0 before.
+    ordered: u64 = 0,
+};
 pub const State = struct {
     refs: usize = 1,
     nodes: std.ArrayList(Node) = .empty,

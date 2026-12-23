@@ -17,6 +17,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- `crashStates` gives the state in which a rename that changes only the case of a name was kept.
+- A barrier on the simulated disk orders no effect that was written out only after an earlier barrier behind what that one ordered, so `crashStates` gives the states in which the later of the two alone was kept.
 - On the simulated disk, creating, linking or renaming into a directory that was deleted while a handle to it is open is `FileNotFound`, as on Linux and macOS.
 - On the simulated disk, renaming a file onto another link of it in another directory leaves both, and renaming an entry to its own name does nothing. A directory with files in it can change the case of its name where names have none.
 - The shrinker goes on when a swap of two sibling spans leaves a shorter tape, where it panicked and the failing tape was lost.

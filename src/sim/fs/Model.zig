@@ -884,8 +884,8 @@ pub fn flushInode(fs: *Model, id: u32, kind: Flush) !void {
     };
     if (kind == .writeout) return;
     if (kind == .barrier) {
-        for (fs.root.pending.items) |*r| if (r.written) {
-            r.ordered = true;
+        for (fs.root.pending.items) |*r| if (r.written and r.ordered == 0) {
+            r.ordered = fs.root.serial;
         };
         fs.root.barrier = fs.root.serial;
         return;
@@ -1448,7 +1448,7 @@ pub const CrashStateIterator = struct {
         const op = records[unit.record].op;
         const earlier = records[needed.record];
         if (earlier.op.serial >= op.serial) return false;
-        if (earlier.ordered and earlier.op.serial <= op.before) return true;
+        if (earlier.ordered != 0 and earlier.ordered <= op.before) return true;
         if (it.fs.options.durability != .ordered_metadata or op.effect != .entries) return false;
         const inode = op.effect.entries.data_inode orelse return false;
         return switch (earlier.op.effect) {
@@ -1517,7 +1517,8 @@ fn sameStorage(fs: *const Model, other: *const State) bool {
             continue;
         }
         const i = fs.findHashed(other.entries.items, e.parent, e.name.hash, e.name.bytes) orelse return false;
-        if (e.inode != other.entries.items[i].inode) return false;
+        // A listing shows the case a name was given.
+        if (e.inode != other.entries.items[i].inode or !std.mem.eql(u8, e.name.bytes, other.entries.items[i].name.bytes)) return false;
     }
     for (fs.root.nodes.items, other.nodes.items) |a, b| {
         if (!std.meta.eql(a.meta, b.meta) or !Image.eql(a.live, b.live)) return false;
@@ -1656,6 +1657,59 @@ test "a directory with files in it takes its own name in another case" {
         try expect.equal(docs, fs.root.entries.items[at].inode);
         _ = try fs.resolve(0, "docs/f", true);
     }
+}
+
+test "a crash may keep or lose a change of a name's case" {
+    var source: Source = try .init(std.testing.allocator, .{ .prng = 0 });
+    defer source.deinit();
+    const fs = try Model.init(std.testing.allocator, &source, .{ .names = .darwin });
+    defer fs.deinit();
+    try fs.write("a", "x");
+    try fs.rename(0, "a", 0, "A", false);
+    var it = try fs.crashStates(16);
+    defer it.deinit();
+    for ([_][]const u8{ "a", "A" }) |name| {
+        const snap = (try it.next()).?;
+        defer snap.deinit();
+        try expect.equal(@as(usize, 1), snap.root.entries.items.len);
+        try std.testing.expectEqualStrings(name, snap.root.entries.items[0].name.bytes);
+    }
+    try std.testing.expect(try it.next() == null);
+}
+
+test "a barrier orders what was written out before it, and nothing since the one before" {
+    var source: Source = try .init(std.testing.allocator, .{ .prng = 0 });
+    defer source.deinit();
+    const fs = try Model.init(std.testing.allocator, &source, .{ .sector = 1 });
+    defer fs.deinit();
+    var ids: [3]u32 = undefined;
+    for (&ids, [_][]const u8{ "a", "b", "c" }) |*id, path| {
+        try fs.write(path, "0");
+        id.* = try fs.resolve(0, path, true);
+    }
+    const a, const b, const c = ids;
+    _ = try fs.put(a, 0, "1");
+    try fs.flushInode(b, .barrier);
+    _ = try fs.put(c, 0, "1");
+    try fs.flushInode(c, .writeout);
+    try fs.flushInode(a, .barrier);
+    _ = try fs.put(b, 0, "1");
+    var it = try fs.crashStates(64);
+    defer it.deinit();
+    var c_alone = false;
+    while (try it.next()) |snap| {
+        defer snap.deinit();
+        var new: [3]bool = undefined;
+        for (&new, ids) |*is, id| {
+            var byte: [1]u8 = undefined;
+            _ = snap.root.nodes.items[id].live.read(0, &byte);
+            is.* = byte[0] == '1';
+        }
+        c_alone = c_alone or (new[2] and !new[0]);
+        // The write after the second barrier waits for both before it.
+        try std.testing.expect(!new[1] or (new[0] and new[2]));
+    }
+    try std.testing.expect(c_alone);
 }
 
 /// Every subset in every order, the states `CrashStateIterator` must reach.
