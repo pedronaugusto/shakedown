@@ -1627,6 +1627,72 @@ test "Fs everyCrash explores the images lying syncs leave, and a publish ordered
     }
 }
 
+test "Fs one call is one write of the disk, gathered or repeated" {
+    const sim = try Sim.init(t.allocator, .{ .watchdog = null });
+    defer sim.deinit();
+    const Body = struct {
+        fn pad(io: Io) !void {
+            const file = try Io.Dir.cwd().createFile(io, "padded", .{});
+            defer file.close(io);
+            var buffer: [256]u8 = undefined;
+            var writer = file.writer(io, &buffer);
+            try writer.interface.writeAll("head");
+            try writer.interface.splatByteAll(7, 64 * 1024);
+            try writer.interface.flush();
+        }
+        fn gather(io: Io) !void {
+            const file = try Io.Dir.cwd().createFile(io, "gathered", .{ .truncate = false });
+            defer file.close(io);
+            const written = try io.vtable.fileWritePositional(io.userdata, file, "header--", &.{ "payload-", "ab" }, 3, 0);
+            try expect.equal(@as(usize, 22), written);
+        }
+    };
+    try t.expect(sim.run(Body.pad, .{sim.io()}) == .finished);
+    var writes: usize = 0;
+    for (sim.fs().model.root.pending.items) |r| writes += @intFromBool(r.op.effect == .write);
+    try t.expect(writes <= 4);
+    const padded = try sim.fs().read(t.allocator, "padded");
+    defer t.allocator.free(padded);
+    try expect.equal(@as(usize, 4 + 64 * 1024), padded.len);
+    try t.expect(std.mem.startsWith(u8, padded, "head") and std.mem.allEqual(u8, padded[4..], 7));
+
+    // All of it is in one sector, and a crash keeps all of it or nothing.
+    const second = try Sim.init(t.allocator, .{ .watchdog = null });
+    defer second.deinit();
+    try second.fs().write("gathered", "");
+    try t.expect(second.run(Body.gather, .{second.io()}) == .finished);
+    var states = try second.fs().crashStates(16);
+    defer states.deinit();
+    var count: usize = 0;
+    while (try states.next()) |snap| : (count += 1) {
+        defer snap.deinit();
+        second.fs().restore(snap);
+        const found = try second.fs().read(t.allocator, "gathered");
+        defer t.allocator.free(found);
+        try expect.equal(@as([]const u8, if (count == 0) "" else "header--payload-ababab").len, found.len);
+    }
+    try expect.equal(@as(usize, 2), count);
+}
+
+test "Fs a gathered write takes the buffers the disk has room for" {
+    const sim = try Sim.init(t.allocator, .{ .fs = .{ .capacity = 8 }, .watchdog = null });
+    defer sim.deinit();
+    const Body = struct {
+        fn run(io: Io) !void {
+            const file = try Io.Dir.cwd().createFile(io, "f", .{});
+            defer file.close(io);
+            const write = io.vtable.fileWritePositional;
+            try expect.equal(@as(usize, 5), try write(io.userdata, file, "abc", &.{ "de", "fghi", "j" }, 1, 0));
+            try expect.equal(@as(usize, 3), try write(io.userdata, file, "", &.{"x"}, 100, 5));
+            try expect.failure(error.NoSpaceLeft, write(io.userdata, file, "", &.{"x"}, 100, 8));
+        }
+    };
+    try t.expect(sim.run(Body.run, .{sim.io()}) == .finished);
+    const f = try sim.fs().read(t.allocator, "f");
+    defer t.allocator.free(f);
+    try t.expectEqualStrings("abcdexxx", f);
+}
+
 test "Fs settle ends drawn storage faults: a writer that retries until its records read back is live after it" {
     const sim = try Sim.init(t.allocator, .{ .fs = .{ .faults = .{ .misdirect_per_million = 1_000_000 } }, .watchdog = null });
     defer sim.deinit();

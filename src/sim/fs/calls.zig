@@ -167,22 +167,55 @@ pub fn readVector(fs: *Fs, file: Io.File, buffers: []const []u8, offset: u64) !u
     }
     return total;
 }
+/// One write of the file system, whatever the buffers it is gathered from:
+/// those the disk has room for, and of a pattern no more repetitions than
+/// `most_repeated` bytes hold. The count says what was taken.
 pub fn writeVector(fs: *Fs, file: Io.File, header: []const u8, buffers: []const []const u8, splat: usize, offset: u64) !usize {
     const id = (try writable(fs, file)).inode;
+    const room = fs.room(id, offset);
+    const whole = buffers[0..buffers.len -| 1];
+    const pattern = if (buffers.len == 0) "" else buffers[buffers.len - 1];
     var total: usize = 0;
-    total += try fs.put(id, offset, header);
-    for (buffers, 0..) |bytes, i| {
-        const repeats = if (i + 1 == buffers.len) splat else 1;
-        for (0..repeats) |_| {
-            const n = fs.put(id, offset + total, bytes) catch |err| {
-                if (total != 0) return total;
-                return err;
-            };
-            total += n;
-        }
+    var pieces: usize = 0;
+    var first: []const u8 = "";
+    var full = false;
+    for (0..whole.len + 1) |i| {
+        const bytes = if (i == 0) header else whole[i - 1];
+        if (bytes.len == 0) continue;
+        // The first is asked for whatever the room, for its error.
+        full = pieces != 0 and bytes.len > room -| total;
+        if (full) break;
+        if (pieces == 0) first = bytes;
+        pieces += 1;
+        total += bytes.len;
     }
-    return total;
+    var repeats: usize = 0;
+    if (!full and pattern.len != 0 and splat != 0) {
+        const fits: usize = @intCast(@min(splat, (room -| total) / pattern.len));
+        repeats = @min(fits, @max(1, most_repeated / pattern.len));
+        if (pieces == 0) {
+            first = pattern;
+            repeats = @max(1, repeats);
+        }
+        total += repeats * pattern.len;
+    }
+    if (total == first.len) return fs.put(id, offset, first);
+    const gathered = try fs.gpa.alloc(u8, total);
+    defer fs.gpa.free(gathered);
+    var at: usize = 0;
+    for (0..whole.len + 1) |i| {
+        if (at == total - repeats * pattern.len) break;
+        const bytes = if (i == 0) header else whole[i - 1];
+        @memcpy(gathered[at..][0..bytes.len], bytes);
+        at += bytes.len;
+    }
+    for (0..repeats) |_| {
+        @memcpy(gathered[at..][0..pattern.len], pattern);
+        at += pattern.len;
+    }
+    return fs.put(id, offset, gathered);
 }
+const most_repeated = 1 << 20;
 /// Operation arms share the open description's seek position.
 pub fn perform(fs: *Fs, op: Io.Operation) ?Io.Operation.Result {
     switch (op) {

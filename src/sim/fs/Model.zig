@@ -604,6 +604,11 @@ fn store(fs: *Model, inode: u32, requested_offset: u64, bytes: []const u8, drawn
     if (!lost) readable(&fs.root.unreadable, inode, offset, end, std.math.maxInt(u64));
     return bytes.len;
 }
+/// How many bytes a write at `offset` has room for.
+pub fn room(fs: *const Model, inode: u32, offset: u64) u64 {
+    const cap = fs.options.capacity orelse return std.math.maxInt(u64) - offset;
+    return fs.root.nodes.items[inode].live.size +| (cap -| fs.used()) -| offset;
+}
 /// Where a write of `len` bytes at `requested` lands: another sector of the
 /// file, at the same offset within it and inside the size the file will
 /// have, by `Faults.misdirect_per_million`; else where it was asked to.

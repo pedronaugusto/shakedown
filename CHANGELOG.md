@@ -17,6 +17,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- One vectored write to a simulated file is one write of the disk, whatever its buffers and however often its pattern repeats: one draw of each write fault, and no crash state tears it inside a sector. It takes at most a mebibyte of a repeated pattern at once.
 - Bytes damaged on the simulated disk stay damaged when a write already handed to the device under them is made durable, by the sync of another file or by a crash that keeps it.
 - A bad sector of the simulated disk reads again after a crash only if the write over it, or the cut before it, was durable.
 - `crashStates` gives the state in which a rename that changes only the case of a name was kept.
