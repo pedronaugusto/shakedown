@@ -641,7 +641,8 @@ frame at a time, and `at` starts a task at an instant, for input replay.
 source. `allocator()` lays memory out the same way in every run of a seed, from
 a region at a fixed address, so maps keyed by pointer iterate alike;
 `expectDeterministic` runs a body twice from one seed and names the first call,
-or the first step whose state checksum, differs. `conformance.run` checks any
+or the first step whose state checksum, differs; a body that fails or is ended
+the same way in both is `Unfinished`. `conformance.run` checks any
 `Io` against std's guarantees: the simulation, std's threaded `Io`, a `Layer`
 and a `FaultIo` all pass it. `pub const panic = shakedown.panic;` in a test's
 root prints the seed, the tape and the last calls of the simulation a task

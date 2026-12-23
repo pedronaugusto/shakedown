@@ -447,6 +447,24 @@ const Leaky = struct {
     }
 };
 
+test "expectDeterministic fails a body that ends the same way short of its end in both runs" {
+    const Short = struct {
+        fails: bool,
+        fn body(s: *@This(), io: Io) anyerror!void {
+            if (s.fails) return error.Broken;
+            var never: Io.Event = .unset;
+            try never.wait(io);
+        }
+    };
+    for ([_]struct { bool, []const u8 }{ .{ true, "error.Broken" }, .{ false, "deadlock" } }) |case| {
+        var short: Short = .{ .fails = case[0] };
+        var report: shakedown.DeterminismReport = undefined;
+        try expect.failure(error.Unfinished, shakedown.expectDeterministic(testing.allocator, &short, Short.body, .{ .sim = .{ .watchdog = null }, .diagnostics = &report }));
+        defer report.deinit();
+        try testing.expect(std.mem.find(u8, report.text, case[1]) != null);
+    }
+}
+
 test "expectDeterministic passes one seed's runs, and names where two differ" {
     var steady: Leaky = .{ .leaks = false };
     try shakedown.expectDeterministic(testing.allocator, &steady, Leaky.body, .{});

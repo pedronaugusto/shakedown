@@ -20,15 +20,16 @@ pub fn DeterminismOptions(comptime Ctx: type) type {
         /// A digest of the body's state, taken after every step of each
         /// run: the two must agree on every one.
         checksum: ?*const fn (Ctx) u64 = null,
-        /// Filled when the runs differ, if given; otherwise the difference
-        /// is printed. Free with `DeterminismReport.deinit`.
+        /// Filled when the runs differ or do not finish, if given;
+        /// otherwise that is printed. Free with `DeterminismReport.deinit`.
         diagnostics: ?*DeterminismReport = null,
     };
 }
 
-/// Where two runs of one seed parted.
+/// Where two runs of one seed parted, or how both ended short.
 pub const DeterminismReport = struct {
-    /// The first record, or step, at which they differ.
+    /// The first record, or step, at which they differ; for `Unfinished`,
+    /// how many records each made.
     index: u64,
     /// What each run did there.
     text: []u8,
@@ -41,13 +42,16 @@ pub const DeterminismReport = struct {
     }
 };
 
-/// `Nondeterministic`: the runs differ (reported). The others: a simulation
-/// could not be made.
-pub const DeterminismError = error{ Nondeterministic, OutOfMemory, ExecutorUnavailable, FaultNotInErrorSet, FaultNotApplicable, SystemResources, InvalidLink, InvalidSchedule };
+/// `Nondeterministic`: the runs differ (reported). `Unfinished`: they are the
+/// same, and neither got to the body's end: it returned an error, or the
+/// simulation ended it, at a deadlock or a limit (reported). The others: a
+/// simulation could not be made.
+pub const DeterminismError = error{ Nondeterministic, Unfinished, OutOfMemory, ExecutorUnavailable, FaultNotInErrorSet, FaultNotApplicable, SystemResources, InvalidLink, InvalidSchedule };
 
 /// Runs `body(ctx, io)` as the root task of two simulations of
 /// `options.seed`, one after the other. The body must start from the same
-/// state each time: it sets up what it uses.
+/// state each time: it sets up what it uses. It must also finish: what comes
+/// after an error is compared by no run.
 pub fn expectDeterministic(
     gpa: Allocator,
     ctx: anytype,
@@ -58,16 +62,25 @@ pub fn expectDeterministic(
     defer first.deinit(gpa);
     var second = try Run.go(gpa, ctx, body, options);
     defer second.deinit(gpa);
-    const index, const text = try first.compare(gpa, &second) orelse return;
+    const Found = struct { DeterminismError, u64, []u8 };
+    const err, const index, const text = found: {
+        if (try first.compare(gpa, &second)) |difference| break :found Found{ error.Nondeterministic, difference[0], difference[1] };
+        const records: u64 = first.records.items.len;
+        switch (first.outcome) {
+            .finished => return,
+            .failed => |failure| break :found Found{ error.Unfinished, records, try gpa.print("shakedown: two runs of one seed are the same, and both failed with error.{t}\n", .{failure}) },
+            else => |how| break :found Found{ error.Unfinished, records, try gpa.print("shakedown: two runs of one seed are the same, and both ended as {t}\n", .{how}) },
+        }
+    };
     if (options.diagnostics) |d| {
         d.* = .{ .index = index, .text = text, .gpa = gpa };
-        return error.Nondeterministic;
+        return err;
     }
     defer gpa.free(text);
     // As a failed property's report goes (`check`): through `std.log`, as a
     // warning, for the program's log function to place.
     std.log.scoped(.shakedown).warn("{s}", .{std.mem.trimEnd(u8, text, "\n")});
-    return error.Nondeterministic;
+    return err;
 }
 
 /// What one run left to compare: its outcome, its records with the hash
