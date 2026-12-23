@@ -25,6 +25,9 @@ pub fn Plan(comptime Call: type, comptime Fault: type) type {
         fired_count: usize = 0,
 
         const Self = @This();
+        /// The bit of an entry's counter that says its fault was injected.
+        /// The rest of it counts matches.
+        const injected: u32 = 1 << 31;
 
         pub const Entry = struct {
             at: At,
@@ -37,8 +40,10 @@ pub fn Plan(comptime Call: type, comptime Fault: type) type {
             /// The n-th call (from 1) matching `call` (null = any call) and
             /// `path`, and as many after it as `times` allows. With `after`,
             /// the index of another entry, calls count only once that entry
-            /// has fired: a fault sequenced after another, whatever calls a
-            /// concurrent task makes before it.
+            /// has fired, from the call after the one it fired for: a fault
+            /// sequenced after another, whatever calls a concurrent task
+            /// makes before it. An entry whose match went to an entry listed
+            /// before it has not fired.
             nth: struct { call: ?Call = null, n: u32, path: Match = .any, after: ?u32 = null },
             /// The call that takes this step: what `everyFault` uses.
             step: u64,
@@ -82,45 +87,51 @@ pub fn Plan(comptime Call: type, comptime Fault: type) type {
 
         /// `decide` for a step the caller has already taken.
         pub fn decideAt(p: *Self, step: u64, call: Call, subject: ?[]const u8) ?Fault {
-            var chosen: ?Fault = null;
+            var chosen: ?usize = null;
             for (p.entries, p.options.counters[0..p.entries.len], 0..) |entry, *counter, i| {
                 const fires = switch (entry.at) {
                     .step => |s| fires: {
                         if (s != step) break :fires false;
-                        counter.* = 1;
+                        _ = count(counter);
                         break :fires true;
                     },
                     .nth => |nth| fires: {
                         if (!callMatches(nth.call, call) or !nth.path.matches(subject)) break :fires false;
                         if (nth.after) |after| if (!p.hasFired(after)) break :fires false;
-                        counter.* +|= 1;
-                        break :fires counter.* >= nth.n and (entry.times == 0 or counter.* - nth.n < entry.times);
+                        const matches = count(counter);
+                        break :fires matches >= nth.n and (entry.times == 0 or matches - nth.n < entry.times);
                     },
                     .chance => |c| fires: {
                         if (!callMatches(c.call, call) or !c.path.matches(subject)) break :fires false;
-                        if (entry.times != 0 and counter.* >= entry.times) break :fires false;
+                        if (entry.times != 0 and counter.* & ~injected >= entry.times) break :fires false;
                         if (!p.options.source.?.chance(c.per_million)) break :fires false;
-                        counter.* +|= 1;
+                        _ = count(counter);
                         break :fires true;
                     },
                 };
-                if (!fires or chosen != null) continue;
-                chosen = entry.fault;
-                if (p.fired_count < p.options.fired.len) {
-                    p.options.fired[p.fired_count] = .{ .entry = @intCast(i), .step = step };
-                }
-                p.fired_count += 1;
+                if (fires and chosen == null) chosen = i;
             }
-            return chosen;
+            const i = chosen orelse return null;
+            // Marked after every entry was asked, so an entry waiting for
+            // this one does not count the call that fired it.
+            p.options.counters[i] |= injected;
+            if (p.fired_count < p.options.fired.len) {
+                p.options.fired[p.fired_count] = .{ .entry = @intCast(i), .step = step };
+            }
+            p.fired_count += 1;
+            return p.entries[i].fault;
         }
 
-        /// Whether entry `index` has fired at least once.
+        /// Counts a match, and returns how many there were with it.
+        fn count(counter: *u32) u32 {
+            if (counter.* & ~injected != injected - 1) counter.* += 1;
+            return counter.* & ~injected;
+        }
+
+        /// Whether entry `index` has fired at least once, in a call before
+        /// this one.
         fn hasFired(p: *const Self, index: u32) bool {
-            const count = p.options.counters[index];
-            return switch (p.entries[index].at) {
-                .nth => |nth| count >= nth.n,
-                .step, .chance => count > 0,
-            };
+            return p.options.counters[index] & injected != 0;
         }
 
         /// The entries that fired, in order, as far as `Options.fired` holds them.
@@ -190,6 +201,41 @@ test "an entry after another counts its calls only once that one has fired" {
     try expect.equal(@as(?u8, 1), plan.decide(.read, null));
     try expect.equal(@as(?u8, 2), plan.decide(.sync, null));
     try expect.equalSlices(TestPlan.Fired, &.{ .{ .entry = 0, .step = 3 }, .{ .entry = 1, .step = 4 } }, plan.fired());
+}
+
+test "an entry after another counts from the call after the one that fired it, in either order" {
+    for ([_][2]TestPlan.Entry{
+        .{
+            .{ .at = .{ .nth = .{ .call = .read, .n = 1 } }, .fault = 1 },
+            .{ .at = .{ .nth = .{ .call = .read, .n = 1, .after = 0 } }, .fault = 2 },
+        },
+        .{
+            .{ .at = .{ .nth = .{ .call = .read, .n = 1, .after = 1 } }, .fault = 2 },
+            .{ .at = .{ .nth = .{ .call = .read, .n = 1 } }, .fault = 1 },
+        },
+    }) |entries| {
+        var steps: Steps = .init();
+        var counters: [2]u32 = undefined;
+        var plan: TestPlan = .init(&entries, .{ .steps = &steps, .counters = &counters });
+        try expect.equal(@as(?u8, 1), plan.decide(.read, null));
+        try expect.equal(@as(?u8, 2), plan.decide(.read, null));
+        try expect.equal(@as(?u8, null), plan.decide(.read, null));
+    }
+}
+
+test "an entry whose match went to an earlier entry has not fired for the one after it" {
+    var steps: Steps = .init();
+    var counters: [3]u32 = undefined;
+    const entries = [_]TestPlan.Entry{
+        .{ .at = .{ .step = 0 }, .fault = 1 },
+        .{ .at = .{ .nth = .{ .call = .read, .n = 1 } }, .fault = 2, .times = 2 },
+        .{ .at = .{ .nth = .{ .call = .sync, .n = 1, .after = 1 } }, .fault = 3 },
+    };
+    var plan: TestPlan = .init(&entries, .{ .steps = &steps, .counters = &counters });
+    try expect.equal(@as(?u8, 1), plan.decide(.read, null));
+    try expect.equal(@as(?u8, null), plan.decide(.sync, null));
+    try expect.equal(@as(?u8, 2), plan.decide(.read, null));
+    try expect.equal(@as(?u8, 3), plan.decide(.sync, null));
 }
 
 test "a step entry fires at exactly its step, and the first firing entry wins" {
