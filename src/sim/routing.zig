@@ -8,16 +8,9 @@ const State = struct { context: *Core.Context };
 const overrides_by_slot = blk: {
     var overrides: layer.Overrides = .{};
     for (@typeInfo(Io.VTable).@"struct".field_names) |name| @field(overrides, name) = forwarder(name);
-    overrides.futexWake = futexWake;
     break :blk overrides;
 };
 pub const Routing = layer.Layer(State, overrides_by_slot);
-/// Answers for the node it routes to: the fault layer beneath is shared, and
-/// would answer for the first.
-fn futexWake(userdata: ?*anyopaque, ptr: *const u32, max_waiters: u32) void {
-    if (asking.answer(ptr, Routing.of(userdata).state.context)) return;
-    forwarder("futexWake")(userdata, ptr, max_waiters);
-}
 fn forwarder(comptime name: []const u8) @FieldType(Io.VTable, name) {
     const Fn = @typeInfo(@FieldType(Io.VTable, name)).pointer.child;
     const info = @typeInfo(Fn).@"fn";
@@ -30,6 +23,16 @@ fn forwarder(comptime name: []const u8) @FieldType(Io.VTable, name) {
             return l.base;
         }
     };
+    // The question which simulation is beneath (`asking.zig`) is answered for
+    // the node routed to: the fault layer beneath is shared, and would answer
+    // for the first.
+    if (comptime std.mem.eql(u8, name, "futexWake")) return &struct {
+        fn f(u: ?*anyopaque, ptr: *const u32, max_waiters: u32) void {
+            if (asking.answer(ptr, Routing.of(u).state.context)) return;
+            const b = Forward.base(u);
+            b.vtable.futexWake(b.userdata, ptr, max_waiters);
+        }
+    }.f;
     return switch (params.len) {
         1 => &struct {
             fn f(u: ?*anyopaque) ret {
