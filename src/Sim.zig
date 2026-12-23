@@ -233,6 +233,7 @@ fn startAt(s: *Sim, comptime f: anytype, args: std.meta.ArgsTuple(@TypeOf(f)), s
     };
     const root = try s.core.spawn(.{ .root = Start.start }, std.mem.asBytes(&args), .of(Args), @sizeOf(?anyerror), .of(?anyerror), .ready);
     root.spawned_at = spawned_at;
+    Core.ownByTest(root);
 }
 
 fn errorOf(value: anytype) ?anyerror {
@@ -279,6 +280,7 @@ pub fn at(s: *Sim, t: Io.Timestamp, hook: *Hook) error{ OutOfMemory, SystemResou
     const when = nanoseconds.reading(Core, t);
     const task = try s.core.spawn(.{ .at = hook }, &.{}, .@"1", 0, .@"1", .parked);
     task.spawned_at = @returnAddress();
+    if (s.core.current == null) Core.ownByTest(task);
     if (when.compare(.fromRaw(s.core.clocks[@backingInt(Core.Kept.awake)])) != .gt) {
         task.wait = .none;
         s.core.makeReady(task);

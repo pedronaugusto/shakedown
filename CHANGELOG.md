@@ -17,6 +17,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- `Plan`: an entry with `after` counts its calls from the one after the call its entry fired for, whichever of the two is listed first. Listed second, it counted that very call, and its own fault was lost. An entry whose match went to an entry before it no longer counts as fired.
+- `explore` with `.per_process` memory tries every order the preemption bound allows, those of a task that was yet to start when another was chosen too. It left some out and said `complete`. It makes more runs than before for it: orders it took for covered were not, so no option sleeps there any more. In the package's own test, at one preemption, it makes 2032 runs, where `.shared` makes 7882.
+- `explore` fails with `Unsatisfiable` when every run was discarded, and is not `complete` when a run drew more than `max_choices`. What it does after a run grows with the run and no longer with its square.
+- `Sim` under `.pct` runs a task of a higher priority as soon as it is ready, as probabilistic concurrency testing has it, and not only at a change point or when the running one waits. A seed may take another order than before.
+- `Sim`: a wake goes past a futex waiter whose wait a cancel or its timeout has ended already, to one still waiting. A mutex could stay unlocked with a task waiting for it, which ended the run as a deadlock.
+- `Sim`: a cancel requested before a task awaits another passes to the awaited one, and a member added to a group after the group was canceled is canceled too, both as on std's threaded `Io`. Both ended as deadlocks.
+- `Sim` with `.async_start = .deferred` starts a member that another adds with `Group.async` while the group is awaited.
+- The task `Sim.run` and `Sim.start` make, and an `at` hook's, belong to the simulation's first node, whichever node's `Io` the test called last. Killing that node canceled the test.
+- `Sim.step` under a bounded schedule goes on when a process that was to run next was ended between two steps, where it panicked.
 - `Sim.fsOf`, `Sim.programsOf` and `Sim.socketsOf` find the simulation beneath any `Layer`, a `Clock` among them, where they gave null: a seam over such a layer made its raw calls on the real system, in the test's own directory. A layer that overrides `futexWake` and does not pass a wake on still hides the simulation. A package's tests that wrap a simulation this way reach the simulated disk once the package takes this version; until then they still reach the real one.
 
 ## [0.8.3] - 2026-12-22

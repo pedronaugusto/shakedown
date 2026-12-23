@@ -120,7 +120,7 @@ const slots = struct {
         c.touch(Core.Object.task(target.actor), true);
         if (target.state.current() != .done) {
             target.awaiter = t;
-            if (c.block(t, .{ .task = target }, true) == .canceled) {
+            if (Core.cancelPoint(t) or c.block(t, .{ .task = target }, true) == .canceled) {
                 // As std's threaded Io does: the cancel passes on to the
                 // awaited task, and stays the awaiter's if that task does
                 // not take it.
@@ -201,8 +201,7 @@ const slots = struct {
         group.token.raw = t;
         const canceled = Core.cancelPoint(t) or c.block(t, .{ .group = group }, true) == .canceled;
         if (canceled) {
-            cancelMembers(c, group);
-            while (group.state != 0) _ = c.block(t, .{ .group = group }, false);
+            cancelGroup(c, t, group);
             c.record(.groupAwait, e, digest(error.Canceled));
             return error.Canceled;
         }
@@ -216,9 +215,8 @@ const slots = struct {
         const t = e.task orelse outside("Group.cancel");
         c.touch(Core.Object.group(@intFromPtr(group)), true); // safe: the address only names the group
         startDeferred(c, group);
-        cancelMembers(c, group);
         group.token.raw = t;
-        while (group.state != 0) _ = c.block(t, .{ .group = group }, false);
+        cancelGroup(c, t, group);
         group.token.raw = null;
         c.record(.groupCancel, e, 0);
     }
@@ -548,11 +546,15 @@ fn spawnMember(
     spawned_at: usize,
 ) Core.SpawnError!*Task {
     touchGroup(c, group);
-    const t = try c.spawn(.{ .member = start }, context, context_alignment, 0, .@"1", state);
+    // A deferred member waits for the group to be awaited; this one is when a
+    // member adds another meanwhile.
+    const awaiter = Core.groupAwaiter(group);
+    const t = try c.spawn(.{ .member = start }, context, context_alignment, 0, .@"1", if (awaiter != null and state == .deferred) .ready else state);
     t.group = group;
     t.spawned_at = spawned_at;
     group.state += 1;
     if (group.token.raw == null) group.token.raw = Core.groupMarker(group);
+    if (awaiter) |a| if (a.canceling_group) c.requestCancel(t);
     return t;
 }
 
@@ -562,10 +564,15 @@ fn startDeferred(c: *Core, group: *Io.Group) void {
     }
 }
 
-fn cancelMembers(c: *Core, group: *Io.Group) void {
-    for (c.tasks.items) |t| {
-        if (t.group == group) c.requestCancel(t);
+/// Cancels the members of a group, which `t` awaits, and waits for them and
+/// for those they add meanwhile, canceled as they are added.
+fn cancelGroup(c: *Core, t: *Task, group: *Io.Group) void {
+    for (c.tasks.items) |member| {
+        if (member.group == group) c.requestCancel(member);
     }
+    t.canceling_group = true;
+    defer t.canceling_group = false;
+    while (group.state != 0) _ = c.block(t, .{ .group = group }, false);
 }
 
 // Operations.

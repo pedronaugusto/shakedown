@@ -84,6 +84,7 @@ test {
     _ = @import("explore_test.zig");
     _ = @import("shrink_challenge_test.zig");
     _ = @import("sim_test.zig");
+    _ = @import("sim_tasks_test.zig");
     _ = @import("sim_bugs_test.zig");
     _ = @import("sim_determinism_test.zig");
     _ = @import("sim_options_test.zig");

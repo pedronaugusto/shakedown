@@ -275,6 +275,9 @@ pub const Task = struct {
     wait: Wait = .none,
     /// Whether the current wait ends on a cancel.
     cancelable: bool = false,
+    /// Whether it waits for a group it canceled: a member added meanwhile
+    /// is canceled too.
+    canceling_group: bool = false,
     wake: Wake = .none,
     futex_prev: ?*Task = null,
     futex_next: ?*Task = null,
@@ -416,6 +419,15 @@ pub fn currentContext(c: *const Core) ?*Context {
 pub fn nodeId(c: *const Core) NodeId {
     const ctx = c.currentContext() orelse return first_node;
     return ctx.node;
+}
+
+/// Makes `t`, which the test started and no task did, the test's own: on
+/// the first node and of no process, whichever node's `Io` the test called
+/// last.
+pub fn ownByTest(t: *Task) void {
+    t.node = first_node;
+    t.process = null;
+    t.io_context = null;
 }
 
 /// The simulated process making the call being made; null for the test's
@@ -824,8 +836,9 @@ fn siftDown(items: []*Task, start: usize) void {
 }
 
 /// Whether a ready task outranks `t` under PCT.
+/// Whether PCT has a task ready that is to run in place of the running `t`.
 fn outranked(c: *const Core, t: *const Task) bool {
-    return c.readyCount() > 0 and higher(c.ready.items[0], t);
+    return c.options.schedule == .pct and c.readyCount() > 0 and higher(c.ready.items[0], t);
 }
 
 /// Hands control from `from` to the next task, or to the driver when the
@@ -994,6 +1007,7 @@ pub fn retire(c: *Core, t: *Task) noreturn {
 
 /// Takes a ready task out of the run queue.
 fn unready(c: *Core, t: *Task) void {
+    if (c.forced == t) c.forced = null;
     const items = c.ready.items;
     const at = std.mem.findScalarPos(*Task, items, c.ready_head, t) orelse return;
     switch (c.options.schedule) {
@@ -1382,14 +1396,16 @@ pub fn unlink(c: *Core, t: *Task) void {
     t.futex_linked = false;
 }
 
-/// Wakes up to `max` tasks waiting on `address`, first come first woken.
+/// Wakes up to `max` tasks waiting on `address`, first come first woken. A
+/// task whose wait a cancel or its timeout has ended already, though it has
+/// yet to run, takes no wake from the ones still waiting.
 pub fn wakeFutex(c: *Core, address: usize, max: u32) u32 {
     var woken: u32 = 0;
     var it = c.bucketOf(address).head;
     while (it) |t| {
         if (woken == max) break;
         it = t.futex_next;
-        if (t.futex_address != address) continue;
+        if (t.futex_address != address or t.wake != .none) continue;
         c.unlink(t);
         c.wake(t, .woken);
         woken += 1;
@@ -1428,11 +1444,15 @@ pub fn enter(c: *Core, call_site: usize, yields: bool) Call {
     }
     if (c.options.schedule == .bounded) {
         c.preemptionPoint(t);
-    } else if (c.next_change < c.change_count and c.steps >= c.change_points[c.next_change]) {
+        return .{ .task = t, .step = step, .node = node };
+    }
+    if (c.next_change < c.change_count and c.steps >= c.change_points[c.next_change]) {
         // A PCT change point: the running task drops below every other.
         t.priority = c.change_count - c.next_change;
         c.next_change += 1;
-        if (c.outranked(t)) c.yield(t);
+    }
+    if (c.outranked(t)) {
+        c.yield(t);
     } else if (yields and c.chance(c.options.yield_per_million)) {
         c.yield(t);
     }
@@ -1536,11 +1556,11 @@ pub fn record(c: *Core, call: IoCall, entered: Call, outcome: u64) void {
     // A call that made another task ready ends at a point where that task may run first, as a
     // real scheduler may run it at once: the caller's next step need not be an `Io` call (a lock
     // taken uncontended, a queue put with no getter waiting, are atomics alone).
-    if (c.readied and c.options.schedule == .bounded) {
+    if (c.readied) {
         c.readied = false;
-        if (entered.task) |t| {
-            if (c.current == t) c.preemptionPoint(t);
-        }
+        const t = entered.task orelse return;
+        if (c.current != t) return;
+        if (c.options.schedule == .bounded) c.preemptionPoint(t) else if (c.outranked(t)) c.yield(t);
     }
 }
 
