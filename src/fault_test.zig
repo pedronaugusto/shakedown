@@ -943,6 +943,20 @@ test "an await goes to the base for what it holds as pending, though another ope
     try expect.equal(@as(u32, 2), base.state.awaits);
 }
 
+/// Starts a task on a pool whose places were all taken until an await that has
+/// returned. A worker gives its place back after it completed the task, so the
+/// pool may refuse for a moment yet.
+fn startAfter(io: Io, function: anytype, args: std.meta.ArgsTuple(@TypeOf(function))) Io.Future(@typeInfo(@TypeOf(function)).@"fn".return_type.?) {
+    while (true) {
+        return io.concurrent(function, args) catch |err| switch (err) {
+            error.ConcurrencyUnavailable => {
+                std.Thread.yield() catch std.atomic.spinLoopHint();
+                continue;
+            },
+        };
+    }
+}
+
 test "a cancel a task re-armed and the protection it set end with the task, not with its thread" {
     if (builtin.single_threaded) return error.SkipZigTest; // one thread runs no concurrent task
     var threaded: Io.Threaded = .init(testing.allocator, .{ .async_limit = .limited(1), .concurrent_limit = .limited(1) });
@@ -976,14 +990,14 @@ test "a cancel a task re-armed and the protection it set end with the task, not 
     var one = try io.concurrent(Task.rearms, .{ io, &first });
     try testing.expect(one.await(io));
     // A context past the room on the stack comes whole too.
-    var two = try io.concurrent(Task.asks, .{ io, &second, @as([2048]u8, @splat(7)) });
+    var two = startAfter(io, Task.asks, .{ io, &second, @as([2048]u8, @splat(7)) });
     try expect.equal(@as(u8, 7), try two.await(io));
     try expect.equal(first, second);
-    var three = try io.concurrent(Task.blocks, .{ io, &second });
+    var three = startAfter(io, Task.blocks, .{ io, &second });
     three.await(io);
     try expect.equal(first, second);
     try fio.setPlan(&.{.{ .at = .{ .nth = .{ .call = .sleep, .n = 1 } }, .fault = .cancel }});
-    var four = try io.concurrent(Task.rearms, .{ io, &second });
+    var four = startAfter(io, Task.rearms, .{ io, &second });
     try testing.expect(four.await(io));
     try expect.equal(first, second);
 }
