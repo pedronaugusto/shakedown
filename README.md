@@ -893,8 +893,11 @@ descriptor is: a pipe's side stays open while any copy is, and the copies of a
 file on the disk share its offset and its lock. A pipe write of at most 512
 bytes waits until all of it fits, so writers that share a pipe never come into
 the middle of one. `std.process.replace` closes everything the process had open
-but its standard streams, and starts the new program in `cwd` with the
-environment given, or the one the process started with. A package whose own
+but its standard streams, and starts the new program with the environment
+given, or the one the process started with. Whether it starts in `cwd` the seed
+draws, and the call's record in the trace says `cwd taken` or `cwd not taken`:
+Zig 0.17's std changes to it on macOS alone, so a program that means to run on
+other systems sets its own directory before it calls `replace`. A package whose own
 calls start, signal and wait for processes past `std.process` finds the
 simulation from its `Io` (`Sim.programsOf`) and makes them there:
 `terminal(size)` is a master and a slave, one file each over two pipes, the

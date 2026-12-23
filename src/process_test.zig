@@ -326,7 +326,7 @@ test "a process replaces its image with another program under the same streams" 
 }
 
 /// Opens a lock, a pipe's write end and a socket, then replaces itself with
-/// what its arguments name, in `work`.
+/// `replacement`, in `work`: it goes there first, as it must.
 fn holds(sim: *Sim, init: std.process.Init) !void {
     const io = init.io;
     _ = try Io.Dir.cwd().createFile(io, "/lock", .{ .lock = .exclusive });
@@ -334,7 +334,13 @@ fn holds(sim: *Sim, init: std.process.Init) !void {
     const address: Io.net.IpAddress = .{ .ip4 = .loopback(80) };
     _ = try address.listen(io, .{});
     try init.environ_map.put("NAME", "changed");
-    return std.process.replace(io, .{ .argv = &.{"replacement"}, .cwd = .{ .path = "work" } });
+    try std.process.setCurrentPath(io, "work");
+    return std.process.replace(io, .{ .argv = &.{"replacement"} });
+}
+
+/// Leaves the change of directory to `replace`, which not every system does.
+fn trusting(init: std.process.Init) !void {
+    return std.process.replace(init.io, .{ .argv = &.{"replacement"}, .cwd = .{ .path = "work" } });
 }
 
 /// Says where it is and what `NAME` is, once it has the lock and the port.
@@ -355,6 +361,38 @@ fn astray(init: std.process.Init) !void {
     if (std.process.replace(init.io, .{ .argv = &.{"replacement"}, .cwd = .{ .path = "missing" } }) != error.FileNotFound) return error.Unreported;
 }
 
+const Trusting = struct {
+    fn run(io: Io, in_work: *bool) !void {
+        const result = try std.process.run(t.allocator, io, .{ .argv = &.{"trusting"} });
+        defer t.allocator.free(result.stdout);
+        defer t.allocator.free(result.stderr);
+        try t.expectEqualStrings("", result.stderr);
+        in_work.* = std.mem.eql(u8, result.stdout, "/work -");
+        if (!in_work.*) try t.expectEqualStrings("/ -", result.stdout);
+    }
+};
+
+test "a replaced process starts in the directory asked for under some seeds alone, and the trace says which" {
+    var seen: [2]u32 = @splat(0);
+    for (0..32) |seed| {
+        const sim = try Sim.init(t.allocator, .{ .seed = seed, .watchdog = null, .trace = .all });
+        defer sim.deinit();
+        try sim.fs().mkdir("work");
+        try sim.fs().write("lock", "");
+        try sim.programs().register("trusting", trusting, .{});
+        try sim.programs().register("replacement", replacement, .{});
+        var in_work: bool = undefined;
+        try expect.equal(Sim.Outcome.finished, sim.run(Trusting.run, .{ sim.io(), &in_work }));
+        seen[@intFromBool(in_work)] += 1;
+        var line: [128]u8 = undefined;
+        const said = for (sim.trace().records()) |record| {
+            if (record.event.call == .processReplace) break try std.mem.print(&line, "{f}", .{record.event});
+        } else return error.TestUnexpectedResult;
+        try t.expect(std.mem.endsWith(u8, said, if (in_work) "[cwd taken]" else "[cwd not taken]"));
+    }
+    try t.expect(seen[0] > 0 and seen[1] > 0);
+}
+
 const Holding = struct {
     fn run(io: Io) !void {
         var environ: std.process.Environ.Map = .init(t.allocator);
@@ -365,19 +403,22 @@ const Holding = struct {
         defer t.allocator.free(result.stderr);
         try t.expectEqualStrings("", result.stderr);
         try t.expectEqualStrings("/work first", result.stdout);
-        var child = try std.process.spawn(io, .{ .argv = &.{"astray"}, .stderr = .ignore });
+        var child = try std.process.spawn(io, .{ .argv = &.{"astray"}, .stdout = .ignore, .stderr = .ignore });
         try expect.equal(Sim.Programs.Term{ .exited = 0 }, try child.wait(io));
     }
 };
 
-test "a replaced process keeps its streams alone, starts where it is told, with the environment it started with" {
-    const sim = try Sim.init(t.allocator, .{ .watchdog = null });
-    defer sim.deinit();
-    try sim.fs().mkdir("work");
-    try sim.programs().register("holds", holds, .{sim});
-    try sim.programs().register("replacement", replacement, .{});
-    try sim.programs().register("astray", astray, .{});
-    try expect.equal(Sim.Outcome.finished, sim.run(Holding.run, .{sim.io()}));
+test "a replaced process keeps its streams alone, starts where it was, with the environment it started with" {
+    // Under every seed: it leaves nothing to what `replace` does with `cwd`.
+    for (0..32) |seed| {
+        const sim = try Sim.init(t.allocator, .{ .seed = seed, .watchdog = null });
+        defer sim.deinit();
+        try sim.fs().mkdir("work");
+        try sim.programs().register("holds", holds, .{sim});
+        try sim.programs().register("replacement", replacement, .{});
+        try sim.programs().register("astray", astray, .{});
+        try expect.equal(Sim.Outcome.finished, sim.run(Holding.run, .{sim.io()}));
+    }
 }
 
 const Dialing = struct {

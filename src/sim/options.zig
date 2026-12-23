@@ -196,7 +196,20 @@ pub const Event = struct {
     pub fn format(e: Event, w: *Io.Writer) Io.Writer.Error!void {
         try w.print("{t} task {d} node {d} -> {x}", .{ e.call, e.task.raw(), e.node.raw(), e.outcome });
         if (e.decision) |d| try w.print(" [drew {x}]", .{d});
+        if (e.call == .processReplace) switch (e.outcome) {
+            replaced.in_cwd => try w.writeAll(" [cwd taken]"),
+            replaced.in_place => try w.writeAll(" [cwd not taken]"),
+            else => {},
+        };
     }
+};
+
+/// What a `processReplace` that started its program returned, as its record
+/// has it: whether `options.cwd`, when it names a directory, was taken.
+pub const replaced = struct {
+    pub const no_cwd: u64 = 0;
+    pub const in_cwd: u64 = 1;
+    pub const in_place: u64 = 2;
 };
 
 /// A task the run ended with: where it came from and what it waited on.

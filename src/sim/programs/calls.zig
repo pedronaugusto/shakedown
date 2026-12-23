@@ -23,6 +23,7 @@ const Pipes = @import("Pipes.zig");
 const Disk = @import("../fs/Model.zig");
 const NodeId = @import("../net/Model.zig").NodeId;
 const Routing = @import("../routing.zig").Routing;
+const replaced = @import("../options.zig").replaced;
 const io_call = @import("../../io_call.zig");
 const IoCall = io_call.IoCall;
 
@@ -690,6 +691,12 @@ fn setCurrent(c: *Core, to: std.process.Child.Cwd) !void {
 /// every task the process had, the caller included, ends where it stands,
 /// and what it had open but its streams is closed, as an exec closes it.
 /// From the test's own process there is nothing to replace.
+///
+/// Zig 0.17's std starts the program in `options.cwd` on macOS alone; on the
+/// other systems it leaves it where the process was. A `cwd` that names a
+/// directory is therefore taken or not, as the seed says, and the call's
+/// record in the trace says which. A program that sets its own working
+/// directory first, and replaces itself with `.inherit`, is right on both.
 fn replace(c: *Core, e: Core.Call, options: std.process.ReplaceOptions) std.process.ReplaceError {
     const p = c.processOf() orelse return error.OperationUnsupported;
     const t = e.task orelse return error.OperationUnsupported;
@@ -708,7 +715,8 @@ fn replace(c: *Core, e: Core.Call, options: std.process.ReplaceOptions) std.proc
     // program changed of its own since.
     environ.putAll(options.environ_map orelse &p.inherited) catch return error.SystemResources;
     const disk = c.disk(p.node);
-    const cwd = if (disk) |d| resolveCwd(c, d.model, options.cwd, p.pid) catch |err| return switch (mapSpawn(err)) {
+    const how = if (disk == null or options.cwd == .inherit) replaced.no_cwd else if (c.draw(1) == 0) replaced.in_cwd else replaced.in_place;
+    const cwd = if (disk) |d| resolveCwd(c, d.model, if (how == replaced.in_place) .inherit else options.cwd, p.pid) catch |err| return switch (mapSpawn(err)) {
         error.OutOfMemory => error.OutOfMemory,
         error.SystemResources => error.SystemResources,
         error.FileNotFound => error.FileNotFound,
@@ -760,7 +768,7 @@ fn replace(c: *Core, e: Core.Call, options: std.process.ReplaceOptions) std.proc
     }
     c.network.closeOwned(p.pid);
     c.wakeIo();
-    c.record(.processReplace, e, 0);
+    c.record(.processReplace, e, how);
     c.retire(t);
 }
 
