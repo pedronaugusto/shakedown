@@ -120,6 +120,9 @@ pub const Handle = struct {
     /// The simulated process that opened it, closed when it ends; 0 for
     /// the test's own.
     owner: u32 = 0,
+    /// The handle it is a copy of, or its own id: copies share an offset
+    /// and a lock, as descriptors of one open file do.
+    opened: u32,
 };
 
 pub fn init(gpa: Allocator, source: *Source, options: Options) !*Model {
@@ -208,9 +211,26 @@ pub fn directory(fs: *Model, dir: Io.Dir) Error!u32 {
 pub fn openHandle(fs: *Model, inode: u32, read_access: bool, write_access: bool, path_only: bool, iterate: bool) !Io.File { // std's Io vtable returns this simulated handle to the code under test, which owns it as it owns a file the system opened
     if (fs.next_handle >= 0x1000_0000) return error.OutOfMemory;
     const id = fs.next_handle;
-    try fs.handles.append(fs.gpa, .{ .id = id, .inode = inode, .read = read_access, .write = write_access, .path_only = path_only, .iterate = iterate });
+    try fs.handles.append(fs.gpa, .{ .id = id, .inode = inode, .read = read_access, .write = write_access, .path_only = path_only, .iterate = iterate, .opened = id });
     fs.next_handle += 1;
     return .{ .handle = encode(id), .flags = .{ .nonblocking = false } };
+}
+/// `owner`'s own copy of an open handle, as an inherited descriptor is.
+pub fn dup(fs: *Model, raw: Io.File.Handle, owner: u32) Error!Io.File.Handle {
+    var copy = (try fs.handle(raw)).*;
+    if (fs.next_handle >= 0x1000_0000) return error.OutOfMemory;
+    copy.id = fs.next_handle;
+    copy.owner = owner;
+    try fs.handles.append(fs.gpa, copy);
+    fs.next_handle += 1;
+    return encode(copy.id);
+}
+/// Moves the offset of a handle, and of its copies.
+pub fn seek(fs: *Model, raw: Io.File.Handle, offset: u64) Error!void {
+    const opened = (try fs.handle(raw)).opened;
+    for (fs.handles.items) |*h| if (h.opened == opened) {
+        h.offset = offset;
+    };
 }
 /// Marks the handle as opened by simulated process `owner`.
 pub fn setOwner(fs: *Model, raw: Io.File.Handle, owner: u32) void {
@@ -218,12 +238,14 @@ pub fn setOwner(fs: *Model, raw: Io.File.Handle, owner: u32) void {
     h.owner = owner;
 }
 
-/// Closes every handle simulated process `owner` opened, its locks with it.
-pub fn closeOwned(fs: *Model, owner: u32) void {
+/// Closes every handle simulated process `owner` opened but those in `keep`,
+/// its locks with it.
+pub fn closeOwned(fs: *Model, owner: u32, keep: []const Io.File.Handle) void {
     if (owner == 0) return;
     var i: usize = 0;
     while (i < fs.handles.items.len) {
-        if (fs.handles.items[i].owner == owner) {
+        const h = fs.handles.items[i];
+        if (h.owner == owner and std.mem.findScalar(Io.File.Handle, keep, encode(h.id)) == null) {
             _ = fs.handles.swapRemove(i);
         } else i += 1;
     }
@@ -1664,16 +1686,20 @@ pub fn dump(fs: *const Model, w: *Io.Writer) Io.Writer.Error!void {
 /// Releases the lock `raw` holds; false for a handle the model does not
 /// hold, which has none to release.
 pub fn unlock(fs: *Model, raw: Io.File.Handle) bool {
-    const h = fs.held(raw) orelse return false;
-    h.lock = .none;
+    const opened = (fs.held(raw) orelse return false).opened;
+    for (fs.handles.items) |*h| if (h.opened == opened) {
+        h.lock = .none;
+    };
     return true;
 }
 pub fn tryLock(fs: *Model, raw: Io.File.Handle, lock: Io.File.Lock) Error!bool {
-    const h = try fs.handle(raw);
-    for (fs.handles.items) |other| if (other.id != h.id and other.inode == h.inode and other.lock != .none and lock != .none) {
+    const wanted = (try fs.handle(raw)).*;
+    for (fs.handles.items) |other| if (other.opened != wanted.opened and other.inode == wanted.inode and other.lock != .none and lock != .none) {
         if (lock == .exclusive or other.lock == .exclusive) return false;
     };
-    h.lock = lock;
+    for (fs.handles.items) |*h| if (h.opened == wanted.opened) {
+        h.lock = lock;
+    };
     return true;
 }
 /// A canonical path relative to the simulated root.

@@ -52,8 +52,8 @@ pub const Term = std.process.Child.Term;
 pub const Stream = struct {
     file: Io.File,
     /// Whether the process owns the handle: its pipe ends, its null device,
-    /// its copy of a pipe end it was handed. Any other file it was handed
-    /// (`StdIo.file`, `.inherit`) stays its parent's.
+    /// its copy of a file it was handed (`StdIo.file`, `.inherit`). A real
+    /// stream of the test's own stays the test's.
     owned: bool,
     open: bool = true,
 };
@@ -86,7 +86,10 @@ pub const Process = struct {
 
 gpa: Allocator,
 options: Options,
-programs: std.ArrayList(Program) = .empty,
+/// Each at an address of its own, which a process keeps.
+programs: std.ArrayList(*Program) = .empty,
+/// Those a later registration replaced: a process may still run one.
+replaced: std.ArrayList(*Program) = .empty,
 /// Live processes, and ended ones not yet waited for.
 processes: std.ArrayList(*Process) = .empty,
 pipes: Pipes,
@@ -104,11 +107,14 @@ pub fn init(gpa: Allocator, options: Options) error{OutOfMemory}!Model {
 pub fn deinit(m: *Model) void {
     for (m.processes.items) |p| m.destroy(p);
     m.processes.deinit(m.gpa);
-    for (m.programs.items) |program| {
-        m.gpa.free(program.name);
-        m.gpa.free(program.context);
+    for ([_]*std.ArrayList(*Program){ &m.programs, &m.replaced }) |list| {
+        for (list.items) |program| {
+            m.gpa.free(program.name);
+            m.gpa.free(program.context);
+            m.gpa.destroy(program);
+        }
+        list.deinit(m.gpa);
     }
-    m.programs.deinit(m.gpa);
     m.pipes.deinit();
     m.environ.deinit();
     m.* = undefined;
@@ -125,25 +131,28 @@ fn destroy(m: *Model, p: *Process) void {
 
 pub fn register(m: *Model, name: []const u8, entry: Entry, context: []const u8) error{OutOfMemory}!void {
     try m.programs.ensureUnusedCapacity(m.gpa, 1);
+    try m.replaced.ensureUnusedCapacity(m.gpa, 1);
+    const made = try m.gpa.create(Program);
+    errdefer m.gpa.destroy(made);
     const owned_name = try m.gpa.dupe(u8, name);
     errdefer m.gpa.free(owned_name);
     const owned_context = try m.gpa.alignedAlloc(u8, .fromByteUnits(context_align), context.len);
     @memcpy(owned_context, context);
+    made.* = .{ .name = owned_name, .entry = entry, .context = owned_context };
     // A later registration of a name replaces the earlier one.
-    for (m.programs.items) |*program| if (std.mem.eql(u8, program.name, name)) {
-        m.gpa.free(program.name);
-        m.gpa.free(program.context);
-        program.* = .{ .name = owned_name, .entry = entry, .context = owned_context };
+    for (m.programs.items) |*program| if (std.mem.eql(u8, program.*.name, name)) {
+        m.replaced.appendAssumeCapacity(program.*);
+        program.* = made;
         return;
     };
-    m.programs.appendAssumeCapacity(.{ .name = owned_name, .entry = entry, .context = owned_context });
+    m.programs.appendAssumeCapacity(made);
 }
 
 /// The program `path` names, as a spawn resolves it.
 pub fn find(m: *const Model, path: []const u8) ?*const Program {
-    for (m.programs.items) |*program| if (std.mem.eql(u8, program.name, path)) return program;
+    for (m.programs.items) |program| if (std.mem.eql(u8, program.name, path)) return program;
     const base = basename(path);
-    for (m.programs.items) |*program| {
+    for (m.programs.items) |program| {
         if (std.mem.findAny(u8, program.name, separators) != null) continue;
         if (std.mem.eql(u8, program.name, base)) return program;
     }
@@ -211,7 +220,7 @@ pub const closed_file: Io.File = .{ .handle = if (builtin.target.os.tag == .wind
 /// Gives back what an ended process held of its own: its heap and arena,
 /// its pipe ends. Its tasks, files and sockets are the simulation's to end.
 pub fn release(m: *Model, p: *Process) void {
-    m.pipes.closeOwned(p.pid);
+    m.pipes.closeOwned(p.pid, &.{});
     for (&p.stdio) |*s| s.open = false;
     p.cwd = null;
     p.heap.deinit();

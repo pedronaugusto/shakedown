@@ -64,6 +64,8 @@ gpa: Allocator,
 capacity: usize,
 /// Every end ever issued, by id; an end's id is its index.
 ends: std.ArrayList(End) = .empty,
+/// The ids of the open ones, in order.
+opened: std.ArrayList(u32) = .empty,
 pipes: std.ArrayList(Pipe) = .empty,
 /// Every terminal's window size, by id.
 terminals: std.ArrayList(Size) = .empty,
@@ -73,6 +75,10 @@ change: u32 = 0,
 /// The most ends one simulation issues.
 pub const max_ends = 1 << 19;
 
+/// The longest write that other writers never come into the middle of: what
+/// POSIX promises of a pipe on every system (`PIPE_BUF` is no less).
+pub const atomic = 512;
+
 pub fn init(gpa: Allocator, capacity: usize) Pipes {
     return .{ .gpa = gpa, .capacity = @max(capacity, 1) };
 }
@@ -81,24 +87,38 @@ pub fn deinit(p: *Pipes) void {
     for (p.pipes.items) |pipe| p.gpa.free(pipe.bytes);
     p.pipes.deinit(p.gpa);
     p.ends.deinit(p.gpa);
+    p.opened.deinit(p.gpa);
     p.terminals.deinit(p.gpa);
     p.* = undefined;
+}
+
+/// Room for `n` more ends.
+fn reserve(p: *Pipes, n: usize) CreateError!void {
+    if (p.ends.items.len + n > max_ends) return error.SystemResources;
+    try p.ends.ensureUnusedCapacity(p.gpa, n);
+    try p.opened.ensureUnusedCapacity(p.gpa, n);
+}
+
+/// The id of a new end, which there is room for.
+fn issue(p: *Pipes, new: End) u32 {
+    const end_id: u32 = @intCast(p.ends.items.len);
+    p.ends.appendAssumeCapacity(new);
+    p.opened.appendAssumeCapacity(end_id);
+    return end_id;
 }
 
 pub const CreateError = error{ OutOfMemory, SystemResources };
 
 /// A new pipe: its read end and its write end.
 pub fn create(p: *Pipes, owner_read: u32, owner_write: u32) CreateError![2]Io.File.Handle {
-    if (p.ends.items.len + 2 > max_ends) return error.SystemResources;
-    try p.ends.ensureUnusedCapacity(p.gpa, 2);
+    try p.reserve(2);
     try p.pipes.ensureUnusedCapacity(p.gpa, 1);
     const bytes = try p.gpa.alloc(u8, p.capacity);
     const index: u32 = @intCast(p.pipes.items.len);
     p.pipes.appendAssumeCapacity(.{ .bytes = bytes });
-    const read_id: u32 = @intCast(p.ends.items.len);
-    p.ends.appendAssumeCapacity(.{ .pipe = index, .kind = .read, .owner = owner_read });
-    p.ends.appendAssumeCapacity(.{ .pipe = index, .kind = .write, .owner = owner_write });
-    return .{ encode(read_id), encode(read_id + 1) };
+    const read_id = p.issue(.{ .pipe = index, .kind = .read, .owner = owner_read });
+    const write_id = p.issue(.{ .pipe = index, .kind = .write, .owner = owner_write });
+    return .{ encode(read_id), encode(write_id) };
 }
 
 /// A terminal's two ends, `owner`'s: its master and its slave.
@@ -106,9 +126,8 @@ pub const Terminal = struct { master: Io.File.Handle, slave: Io.File.Handle };
 
 /// A new terminal of window `size`.
 pub fn terminal(p: *Pipes, owner: u32, size: Size) CreateError!Terminal {
-    if (p.ends.items.len + 2 > max_ends) return error.SystemResources;
+    try p.reserve(2);
     try p.terminals.ensureUnusedCapacity(p.gpa, 1);
-    try p.ends.ensureUnusedCapacity(p.gpa, 2);
     try p.pipes.ensureUnusedCapacity(p.gpa, 2);
     const input_bytes = try p.gpa.alloc(u8, p.capacity);
     errdefer p.gpa.free(input_bytes);
@@ -119,21 +138,19 @@ pub fn terminal(p: *Pipes, owner: u32, size: Size) CreateError!Terminal {
     const output = input + 1;
     const t: u32 = @intCast(p.terminals.items.len);
     p.terminals.appendAssumeCapacity(size);
-    const master: u32 = @intCast(p.ends.items.len);
-    p.ends.appendAssumeCapacity(.{ .pipe = output, .write_pipe = input, .kind = .duplex, .owner = owner, .terminal = t });
-    p.ends.appendAssumeCapacity(.{ .pipe = input, .write_pipe = output, .kind = .duplex, .owner = owner, .terminal = t, .slave = true });
-    return .{ .master = encode(master), .slave = encode(master + 1) };
+    const master = p.issue(.{ .pipe = output, .write_pipe = input, .kind = .duplex, .owner = owner, .terminal = t });
+    const slave = p.issue(.{ .pipe = input, .write_pipe = output, .kind = .duplex, .owner = owner, .terminal = t, .slave = true });
+    return .{ .master = encode(master), .slave = encode(slave) };
 }
 
 /// Another copy of an open end, `owner`'s: the side it is on stays open
 /// until every copy is closed.
 pub fn dup(p: *Pipes, handle: Io.File.Handle, owner: u32) (CreateError || HandleError)!Io.File.Handle {
     const original = (try p.end(handle)).*;
-    if (p.ends.items.len + 1 > max_ends) return error.SystemResources;
-    const end_id: u32 = @intCast(p.ends.items.len);
+    try p.reserve(1);
     var copy = original;
     copy.owner = owner;
-    try p.ends.append(p.gpa, copy);
+    const end_id = p.issue(copy);
     switch (original.kind) {
         .read => p.pipes.items[original.pipe].readers += 1,
         .write => p.pipes.items[original.pipe].writers += 1,
@@ -166,10 +183,8 @@ pub fn setWindowSize(p: *Pipes, handle: Io.File.Handle, size: Size) error{ BadHa
 
 /// A null device end: reads end at once, writes vanish.
 pub fn nullDevice(p: *Pipes, owner: u32) CreateError!Io.File.Handle {
-    if (p.ends.items.len + 1 > max_ends) return error.SystemResources;
-    const end_id: u32 = @intCast(p.ends.items.len);
-    try p.ends.append(p.gpa, .{ .pipe = 0, .kind = .null_device, .owner = owner });
-    return encode(end_id);
+    try p.reserve(1);
+    return encode(p.issue(.{ .pipe = 0, .kind = .null_device, .owner = owner }));
 }
 
 /// Whether `handle` is one of this model's ends, open or not.
@@ -198,21 +213,43 @@ fn openEnd(p: *Pipes, handle: Io.File.Handle) ?*End {
 pub fn close(p: *Pipes, handle: Io.File.Handle) void {
     const e = p.openEnd(handle) orelse return;
     e.open = false;
+    const at = std.sort.binarySearch(u32, p.opened.items, decode(handle).?, struct {
+        fn order(wanted: u32, item: u32) std.math.Order {
+            return std.math.order(wanted, item);
+        }
+    }.order).?;
+    _ = p.opened.orderedRemove(at);
     switch (e.kind) {
-        .read => p.pipes.items[e.pipe].readers -= 1,
-        .write => p.pipes.items[e.pipe].writers -= 1,
+        .read => p.left(e.pipe, .readers),
+        .write => p.left(e.pipe, .writers),
         .duplex => {
-            p.pipes.items[e.pipe].readers -= 1;
-            p.pipes.items[e.write_pipe].writers -= 1;
+            p.left(e.pipe, .readers);
+            p.left(e.write_pipe, .writers);
         },
         .null_device => {},
     }
     p.change +%= 1;
 }
 
-/// Closes every open end `owner` opened.
-pub fn closeOwned(p: *Pipes, owner: u32) void {
-    for (p.ends.items, 0..) |e, end_id| if (e.open and e.owner == owner) p.close(encode(@intCast(end_id)));
+/// One end fewer on a side of a pipe; after the last on both, nothing can
+/// reach its bytes.
+fn left(p: *Pipes, index: u32, comptime side: enum { readers, writers }) void {
+    const pipe = &p.pipes.items[index];
+    @field(pipe, @tagName(side)) -= 1;
+    if (pipe.readers != 0 or pipe.writers != 0) return;
+    p.gpa.free(pipe.bytes);
+    pipe.* = .{ .bytes = &.{}, .readers = 0, .writers = 0 };
+}
+
+/// Closes every open end `owner` opened but those in `keep`.
+pub fn closeOwned(p: *Pipes, owner: u32, keep: []const Io.File.Handle) void {
+    var i: usize = p.opened.items.len;
+    while (i > 0) {
+        i -= 1;
+        const end_id = p.opened.items[i];
+        if (p.ends.items[end_id].owner != owner or std.mem.findScalar(Io.File.Handle, keep, encode(end_id)) != null) continue;
+        p.close(encode(end_id));
+    }
 }
 
 pub const ReadError = error{ BadHandle, NotOpenForReading, EndOfStream };
@@ -252,7 +289,8 @@ pub fn read(p: *Pipes, handle: Io.File.Handle, data: []const []u8) ReadError!?us
 pub const WriteError = error{ BadHandle, NotOpenForWriting, BrokenPipe };
 
 /// As many bytes of `header`, then `data` with its last slice `splat`
-/// times, as the pipe has room for; null when it has none.
+/// times, as the pipe has room for; null when it has none, or a pipe has not
+/// room for all of a write of at most `atomic` bytes that it could hold.
 pub fn write(p: *Pipes, handle: Io.File.Handle, header: []const u8, data: []const []const u8, splat: usize) WriteError!?usize {
     const e = try p.end(handle);
     var total: usize = header.len;
@@ -269,6 +307,7 @@ pub fn write(p: *Pipes, handle: Io.File.Handle, header: []const u8, data: []cons
     if (pipe.readers == 0) return error.BrokenPipe;
     if (total == 0) return 0;
     if (pipe.len == pipe.bytes.len) return null;
+    if (e.kind == .write and total <= @min(atomic, pipe.bytes.len) and total > pipe.bytes.len - pipe.len) return null;
     var n: usize = 0;
     n += put(pipe, header);
     if (data.len > 0 and n == header.len) {
@@ -342,7 +381,7 @@ test "bytes cross a pipe in order, and a closed writer ends the stream" {
     defer p.deinit();
     const ends = try p.create(0, 0);
     try expect.equal(@as(?usize, 5), try p.write(ends[1], "ab", &.{ "c", "de" }, 1));
-    try expect.equal(@as(?usize, 3), try p.write(ends[1], "", &.{"xy"}, 2));
+    try expect.equal(@as(?usize, 3), try p.write(ends[1], "", &.{"xyx"}, 1));
     try expect.equal(@as(?usize, null), try p.write(ends[1], "z", &.{}, 1));
     var a: [3]u8 = undefined;
     var b: [10]u8 = undefined;
@@ -363,7 +402,7 @@ test "a closed reader breaks the pipe, and handles never decode as another's" {
     try expect.equal(@as(?usize, 3), try p.write(null_end, "abc", &.{}, 1));
     var b: [4]u8 = undefined;
     try expect.failure(error.EndOfStream, p.read(null_end, &.{&b}));
-    p.closeOwned(7);
+    p.closeOwned(7, &.{});
     try expect.failure(error.BadHandle, p.write(ends[1], "a", &.{}, 1));
     const again = try p.create(0, 0);
     p.close(again[0]);
@@ -381,7 +420,7 @@ test "a copy of an end keeps its side open, and a terminal crosses both ways" {
     var b: [4]u8 = undefined;
     try expect.equal(@as(?usize, null), try p.read(ends[0], &.{&b}));
     try expect.equal(@as(?usize, 2), try p.write(copy, "hi", &.{}, 1));
-    p.closeOwned(3);
+    p.closeOwned(3, &.{});
     try expect.equal(@as(?usize, 2), try p.read(ends[0], &.{&b}));
     try expect.failure(error.EndOfStream, p.read(ends[0], &.{&b}));
 
@@ -400,6 +439,38 @@ test "a copy of an end keeps its side open, and a terminal crosses both ways" {
     _ = try p.dup(t.slave, 5);
     p.close(t.slave);
     try expect.equal(@as(?usize, null), try p.read(t.master, &.{&b}));
-    p.closeOwned(5);
+    p.closeOwned(5, &.{});
     try expect.failure(error.EndOfStream, p.read(t.master, &.{&b}));
+}
+
+test "a short write waits for room for all of it, and a long one takes what there is" {
+    var p: Pipes = .init(std.testing.allocator, 4096);
+    defer p.deinit();
+    const ends = try p.create(0, 0);
+    var bytes: [4000]u8 = @splat('a');
+    try expect.equal(@as(?usize, 4000), try p.write(ends[1], &bytes, &.{}, 1));
+    try expect.equal(@as(?usize, null), try p.write(ends[1], "", &.{"record--"}, 25));
+    try expect.equal(@as(?usize, 96), try p.write(ends[1], bytes[0..600], &.{}, 1));
+    _ = try p.read(ends[0], &.{bytes[0..200]});
+    try expect.equal(@as(?usize, 200), try p.write(ends[1], "", &.{"record--"}, 25));
+    // One longer than the pipe is waited for in parts, or it never ends.
+    var small: Pipes = .init(std.testing.allocator, 4);
+    defer small.deinit();
+    const few = try small.create(0, 0);
+    try expect.equal(@as(?usize, 4), try small.write(few[1], "longer", &.{}, 1));
+}
+
+test "a pipe with both sides closed keeps no bytes" {
+    var counting: std.testing.FailingAllocator = .init(std.testing.allocator, .{});
+    var p: Pipes = .init(counting.allocator(), 64 * 1024);
+    defer p.deinit();
+    for (0..1000) |i| {
+        const ends = try p.create(1, 2);
+        const copy = try p.dup(ends[1], 3);
+        p.closeOwned(1, &.{});
+        p.close(ends[1]);
+        if (i % 2 == 0) p.close(copy) else p.closeOwned(3, &.{});
+        try std.testing.expect(p.opened.items.len == 0);
+    }
+    try std.testing.expect(counting.allocated_bytes - counting.freed_bytes < 1 << 20);
 }

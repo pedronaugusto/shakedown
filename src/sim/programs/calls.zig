@@ -21,6 +21,7 @@ const Processes = @import("Model.zig");
 const Process = Processes.Process;
 const Pipes = @import("Pipes.zig");
 const Disk = @import("../fs/Model.zig");
+const NodeId = @import("../net/Model.zig").NodeId;
 const Routing = @import("../routing.zig").Routing;
 const io_call = @import("../../io_call.zig");
 const IoCall = io_call.IoCall;
@@ -166,14 +167,17 @@ pub fn operationDigest(op: Io.Operation, result: Io.Operation.Result) u64 {
     return h.final();
 }
 
-/// Closes a file of the simulation's, whichever model holds it.
+/// Closes a file of the simulation's, whichever model holds it. One that is
+/// closed already ends the run, as the close slot has it.
 fn closeAny(c: *Core, file: Io.File) void {
     if (Pipes.owns(file.handle)) {
+        _ = c.processes.pipes.end(file.handle) catch c.doubleClose();
         c.processes.pipes.close(file.handle);
         c.wakeIo();
         return;
     }
     if (c.disk(c.nodeId())) |disk| {
+        _ = disk.model.handle(file.handle) catch c.doubleClose();
         disk.model.close(file.handle);
         c.wakeLocks(disk.model);
     }
@@ -419,8 +423,8 @@ fn spawn(c: *Core, e: Core.Call, options: std.process.SpawnOptions, ret: usize) 
     const p = try m.make(program, e.node, options.argv, path, environ);
     c.touch(Core.Object.process(p.pid), true);
     errdefer {
-        m.pipes.closeOwned(p.pid);
-        if (c.disk(e.node)) |disk| disk.model.closeOwned(p.pid);
+        m.pipes.closeOwned(p.pid, &.{});
+        if (c.disk(e.node)) |disk| disk.model.closeOwned(p.pid, &.{});
         m.reap(p);
     }
     const parent_owner = c.ownerOf();
@@ -428,8 +432,8 @@ fn spawn(c: *Core, e: Core.Call, options: std.process.SpawnOptions, ret: usize) 
     errdefer for (parent_ends) |end| if (end) |f| m.pipes.close(f.handle);
     for ([_]std.process.SpawnOptions.StdIo{ options.stdin, options.stdout, options.stderr }, 0..) |which, i| {
         p.stdio[i] = switch (which) {
-            .inherit => handed(m, translate(c, standardFile(i)), p.pid) catch |err| return mapSpawn(err),
-            .file => |f| handed(m, translate(c, f), p.pid) catch |err| return mapSpawn(err),
+            .inherit => handed(c, e.node, translate(c, standardFile(i)), p.pid) catch |err| return mapSpawn(err),
+            .file => |f| handed(c, e.node, translate(c, f), p.pid) catch |err| return mapSpawn(err),
             .ignore => .{ .file = pipeFile(try m.pipes.nullDevice(p.pid)), .owned = true },
             .close => .{ .file = Processes.closed_file, .owned = false, .open = false },
             .pipe => blk: {
@@ -462,12 +466,15 @@ fn spawn(c: *Core, e: Core.Call, options: std.process.SpawnOptions, ret: usize) 
     };
 }
 
-/// A file handed to a child: a pipe end becomes the child's own copy, as an
-/// inherited descriptor is, so the parent closing its end leaves the
-/// child's open; any other stays the parent's.
-fn handed(m: *Processes, file: Io.File, pid: u32) (Pipes.CreateError || Pipes.HandleError)!Processes.Stream {
-    if (!Pipes.owns(file.handle)) return .{ .file = file, .owned = false };
-    return .{ .file = pipeFile(try m.pipes.dup(file.handle, pid)), .owned = true };
+/// A file handed to a child becomes the child's own copy, as an inherited
+/// descriptor is, so the parent closing its own leaves the child's open. A
+/// handle that is none of the simulation's is handed as it is.
+fn handed(c: *Core, node: NodeId, file: Io.File, pid: u32) (Pipes.CreateError || Pipes.HandleError || Disk.Error)!Processes.Stream {
+    if (Pipes.owns(file.handle)) return .{ .file = pipeFile(try c.processes.pipes.dup(file.handle, pid)), .owned = true };
+    if (c.disk(node)) |disk| if (disk.model.held(file.handle) != null) {
+        return .{ .file = .{ .handle = try disk.model.dup(file.handle, pid), .flags = file.flags }, .owned = true };
+    };
+    return .{ .file = file, .owned = false };
 }
 
 const Namespace = struct { context: Core.Context, outer: ?Routing = null };
@@ -680,7 +687,8 @@ fn setCurrent(c: *Core, to: std.process.Child.Cwd) !void {
 
 /// `processReplace` from a simulated process: another program takes its
 /// place under the same id and streams, on a fresh task, with a fresh heap;
-/// every task the process had, the caller included, ends where it stands.
+/// every task the process had, the caller included, ends where it stands,
+/// and what it had open but its streams is closed, as an exec closes it.
 /// From the test's own process there is nothing to replace.
 fn replace(c: *Core, e: Core.Call, options: std.process.ReplaceOptions) std.process.ReplaceError {
     const p = c.processOf() orelse return error.OperationUnsupported;
@@ -696,7 +704,21 @@ fn replace(c: *Core, e: Core.Call, options: std.process.ReplaceOptions) std.proc
         environ.deinit();
         image.deinit();
     };
-    environ.putAll(options.environ_map orelse &p.environ) catch return error.SystemResources;
+    // Without a map, the environment the process started with, whatever the
+    // program changed of its own since.
+    environ.putAll(options.environ_map orelse &p.inherited) catch return error.SystemResources;
+    const disk = c.disk(p.node);
+    const cwd = if (disk) |d| resolveCwd(c, d.model, options.cwd, p.pid) catch |err| return switch (mapSpawn(err)) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.SystemResources => error.SystemResources,
+        error.FileNotFound => error.FileNotFound,
+        error.NotDir => error.NotDir,
+        error.AccessDenied => error.AccessDenied,
+        error.NameTooLong => error.NameTooLong,
+        error.BadPathName => error.BadPathName,
+        else => error.Unexpected,
+    } else null;
+    defer if (!adopted) if (cwd) |dir| disk.?.model.close(dir.handle);
     const old = p.image;
     p.image = image;
     Processes.setImage(p, options.argv, path) catch {
@@ -717,6 +739,7 @@ fn replace(c: *Core, e: Core.Call, options: std.process.ReplaceOptions) std.proc
     p.inherited.deinit();
     p.inherited = p.environ.clone(c.processes.gpa) catch .init(c.processes.gpa);
     p.program = program;
+    p.cwd = cwd;
     p.heap.deinit();
     p.heap = .init(c.processes.gpa);
     _ = p.arena.reset(.free_all);
@@ -725,6 +748,18 @@ fn replace(c: *Core, e: Core.Call, options: std.process.ReplaceOptions) std.proc
     fresh.io_context = t.io_context;
     fresh.spawned_at = t.spawned_at;
     for (c.tasks.items) |other| if (other.process == p and other != t and other != fresh) c.drop(other);
+    var keep: [4]Io.File.Handle = @splat(Processes.closed_file.handle);
+    for (keep[0..3], p.stdio) |*k, s| if (s.open) {
+        k.* = s.file.handle;
+    };
+    if (cwd) |dir| keep[3] = dir.handle;
+    c.processes.pipes.closeOwned(p.pid, &keep);
+    if (disk) |d| {
+        d.model.closeOwned(p.pid, &keep);
+        c.wakeLocks(d.model);
+    }
+    c.network.closeOwned(p.pid);
+    c.wakeIo();
     c.record(.processReplace, e, 0);
     c.retire(t);
 }

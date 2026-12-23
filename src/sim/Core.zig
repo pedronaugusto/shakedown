@@ -454,7 +454,7 @@ pub fn endProcess(c: *Core, p: *Process, term: Processes.Term) void {
     for (c.tasks.items) |t| if (t.process == p and t != c.current) c.drop(t);
     c.processes.release(p);
     if (c.disk(p.node)) |d| {
-        d.model.closeOwned(p.pid);
+        d.model.closeOwned(p.pid, &.{});
         c.wakeLocks(d.model);
     }
     c.network.closeOwned(p.pid);

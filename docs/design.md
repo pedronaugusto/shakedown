@@ -632,8 +632,9 @@ running one (`Core.drop`: out of the run queue, the futex queue and the timers,
 never resumed, nothing unwound), and gives back what the process owned. Every
 handle the disk, the network and the pipes issue records the process that
 opened it (0 for the test's own), so an end closes exactly the process's own,
-locks included; a handle a process was given (`StdIo.file`, `.inherit`) stays
-its giver's.
+locks included. A handle a process was given (`StdIo.file`, `.inherit`) is a
+copy of its own (`Pipes.dup`, `fs/Model.dup`); copies of a file's handle are of
+one `opened` handle, whose offset and lock they share.
 
 A task's `io_context` names the namespace of the call it makes: node, process
 and, through the process, its working directory. File slots whose first

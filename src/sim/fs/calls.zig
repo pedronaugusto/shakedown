@@ -222,7 +222,7 @@ pub fn perform(fs: *Fs, op: Io.Operation) ?Io.Operation.Result {
         .file_read_streaming => |r| {
             const h = fs.handle(r.file.handle) catch |err| return .{ .file_read_streaming = mapped(Io.Operation.FileReadStreaming.Error, err) };
             const n = readVector(fs, r.file, r.data, h.offset) catch |err| return .{ .file_read_streaming = mapped(Io.Operation.FileReadStreaming.Error, err) };
-            h.offset += n;
+            fs.seek(r.file.handle, h.offset + n) catch |err| return .{ .file_read_streaming = mapped(Io.Operation.FileReadStreaming.Error, err) };
             var capacity: usize = 0;
             for (r.data) |b| capacity += b.len;
             return .{ .file_read_streaming = if (n == 0 and capacity != 0) error.EndOfStream else n };
@@ -432,10 +432,10 @@ const slots = struct {
         const h = try fs.handle(file.handle);
         const pos = @as(i128, h.offset) + by;
         if (pos < 0 or pos > std.math.maxInt(u64)) return error.Unseekable;
-        h.offset = @intCast(pos);
+        try fs.seek(file.handle, @intCast(pos));
     }
     pub fn fileSeekTo(_: *Core, fs: *Fs, file: Io.File, offset: u64) !void {
-        (try fs.handle(file.handle)).offset = offset;
+        try fs.seek(file.handle, offset);
     }
     pub fn fileSync(_: *Core, fs: *Fs, file: Io.File) !void {
         return fs.flush(file.handle, .full);
@@ -513,7 +513,7 @@ const slots = struct {
         const h = try writable(fs, file);
         const offset = h.offset;
         const n = try copyFile(fs, file, header, reader, limit, offset);
-        (try fs.handle(file.handle)).offset += n;
+        try fs.seek(file.handle, offset + n);
         return n;
     }
     pub fn fileWriteFilePositional(_: *Core, fs: *Fs, file: Io.File, header: []const u8, reader: *Io.File.Reader, limit: Io.Limit, offset: u64) !usize {

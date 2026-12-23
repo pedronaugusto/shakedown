@@ -21,6 +21,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- `std.process.replace` on a simulation closes what the process had open but its standard streams: its files with their locks, its sockets, its pipe ends. It starts the new program in `options.cwd`, and without an `environ_map` it passes on the environment the process started with.
+- `Child.wait` and `Child.kill` on a simulation end the run as `double_close` where the parent has closed a stream of the child's by hand and left it in the `Child`.
+- A file on the simulated disk handed to a child (`StdIo.file`, `.inherit`) is the child's own copy, which stays open when the parent closes its own. The copies share an offset and a lock.
+- A program registered during a run, new or in place of another, leaves the processes already spawned with the program they were spawned from.
+- A write of at most 512 bytes to a simulated pipe waits until all of it fits, so writers that share a pipe do not come into the middle of it. A pipe with every end closed keeps no buffer, and a process's end no longer looks at every end ever made.
 - `crashStates` and `everyCrash` end where many pending effects touch one name or one sector, as after six unsynced saves through one temporary name: what they cost follows the trees a crash can leave, not the orders of the effects. A search that is cut short for its length sets the new `CrashStateIterator.bounded`, and `everyCrash` counts the point as `bounded`.
 - One vectored write to a simulated file is one write of the disk, whatever its buffers and however often its pattern repeats: one draw of each write fault, and no crash state tears it inside a sector. It takes at most a mebibyte of a repeated pattern at once.
 - Bytes damaged on the simulated disk stay damaged when a write already handed to the device under them is made durable, by the sync of another file or by a crash that keeps it.

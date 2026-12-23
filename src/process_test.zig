@@ -325,6 +325,118 @@ test "a process replaces its image with another program under the same streams" 
     try expect.equal(Sim.Outcome.finished, sim.run(Replacing.run, .{sim.io()}));
 }
 
+/// Opens a lock, a pipe's write end and a socket, then replaces itself with
+/// what its arguments name, in `work`.
+fn holds(sim: *Sim, init: std.process.Init) !void {
+    const io = init.io;
+    _ = try Io.Dir.cwd().createFile(io, "/lock", .{ .lock = .exclusive });
+    _ = try sim.programs().pipe();
+    const address: Io.net.IpAddress = .{ .ip4 = .loopback(80) };
+    _ = try address.listen(io, .{});
+    try init.environ_map.put("NAME", "changed");
+    return std.process.replace(io, .{ .argv = &.{"replacement"}, .cwd = .{ .path = "work" } });
+}
+
+/// Says where it is and what `NAME` is, once it has the lock and the port.
+fn replacement(init: std.process.Init) !void {
+    const io = init.io;
+    const lock = try Io.Dir.cwd().openFile(io, "/lock", .{ .lock = .exclusive, .lock_nonblocking = true });
+    defer lock.close(io);
+    const address: Io.net.IpAddress = .{ .ip4 = .loopback(80) };
+    var server = try address.listen(io, .{});
+    defer server.deinit(io);
+    var path: [64]u8 = undefined;
+    const n = try std.process.currentPath(io, &path);
+    var line: [128]u8 = undefined;
+    try Io.File.stdout().writeStreamingAll(io, try std.mem.print(&line, "{s} {s}", .{ path[0..n], init.environ_map.get("NAME") orelse "-" }));
+}
+
+fn astray(init: std.process.Init) !void {
+    if (std.process.replace(init.io, .{ .argv = &.{"replacement"}, .cwd = .{ .path = "missing" } }) != error.FileNotFound) return error.Unreported;
+}
+
+const Holding = struct {
+    fn run(io: Io) !void {
+        var environ: std.process.Environ.Map = .init(t.allocator);
+        defer environ.deinit();
+        try environ.put("NAME", "first");
+        const result = try std.process.run(t.allocator, io, .{ .argv = &.{"holds"}, .environ_map = &environ });
+        defer t.allocator.free(result.stdout);
+        defer t.allocator.free(result.stderr);
+        try t.expectEqualStrings("", result.stderr);
+        try t.expectEqualStrings("/work first", result.stdout);
+        var child = try std.process.spawn(io, .{ .argv = &.{"astray"}, .stderr = .ignore });
+        try expect.equal(Sim.Programs.Term{ .exited = 0 }, try child.wait(io));
+    }
+};
+
+test "a replaced process keeps its streams alone, starts where it is told, with the environment it started with" {
+    const sim = try Sim.init(t.allocator, .{ .watchdog = null });
+    defer sim.deinit();
+    try sim.fs().mkdir("work");
+    try sim.programs().register("holds", holds, .{sim});
+    try sim.programs().register("replacement", replacement, .{});
+    try sim.programs().register("astray", astray, .{});
+    try expect.equal(Sim.Outcome.finished, sim.run(Holding.run, .{sim.io()}));
+}
+
+const Logging = struct {
+    fn run(io: Io) !void {
+        const log = try Io.Dir.cwd().createFile(io, "log", .{});
+        try log.writeStreamingAll(io, "log: ");
+        var child = try std.process.spawn(io, .{ .argv = &.{ "echo", "hello" }, .stdout = .{ .file = log } });
+        log.close(io);
+        try expect.equal(Sim.Programs.Term{ .exited = 0 }, try child.wait(io));
+    }
+
+    fn twice(io: Io) !void {
+        var child = try std.process.spawn(io, .{ .argv = &.{"upper"}, .stdin = .pipe, .stdout = .ignore, .stderr = .ignore });
+        child.stdin.?.close(io);
+        _ = try child.wait(io);
+    }
+};
+
+test "a file handed to a child stays open there when the parent closes its own, at the offset they share" {
+    const sim = try Sim.init(t.allocator, .{ .watchdog = null });
+    defer sim.deinit();
+    try sim.programs().register("echo", echo, .{});
+    try expect.equal(Sim.Outcome.finished, sim.run(Logging.run, .{sim.io()}));
+    const log = try sim.fs().read(t.allocator, "log");
+    defer t.allocator.free(log);
+    try t.expectEqualStrings("log: hello\n", log);
+}
+
+test "a wait for a child whose pipe was closed by hand is a double close" {
+    const sim = try Sim.init(t.allocator, .{ .watchdog = null });
+    defer sim.deinit();
+    try sim.programs().register("upper", upper, .{});
+    try t.expect(sim.run(Logging.twice, .{sim.io()}) == .double_close);
+}
+
+const Registering = struct {
+    fn run(io: Io, sim: *Sim) !void {
+        var child = try std.process.spawn(io, .{ .argv = &.{ "echo", "still" }, .stdout = .pipe });
+        defer child.kill(io);
+        var name: [2]u8 = "p0".*;
+        for (0..8) |i| {
+            name[1] = '0' + @as(u8, @intCast(i));
+            try sim.programs().register(&name, failing, .{});
+        }
+        try sim.programs().register("echo", failing, .{});
+        var buffer: [16]u8 = undefined;
+        var r = child.stdout.?.reader(io, &buffer);
+        try t.expectEqualStrings("still", try r.interface.takeDelimiterExclusive('\n'));
+        try expect.equal(Sim.Programs.Term{ .exited = 0 }, try child.wait(io));
+    }
+};
+
+test "a process runs the program it was spawned from, whatever is registered since" {
+    const sim = try Sim.init(t.allocator, .{ .watchdog = null });
+    defer sim.deinit();
+    try sim.programs().register("echo", echo, .{});
+    try expect.equal(Sim.Outcome.finished, sim.run(Registering.run, .{ sim.io(), sim }));
+}
+
 /// Spawns `echo` itself and passes on what it printed.
 fn nest(init: std.process.Init) !void {
     const result = try std.process.run(init.gpa, init.io, .{ .argv = &.{ "echo", "nested" } });

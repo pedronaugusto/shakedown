@@ -882,8 +882,13 @@ so a raw `kill` or `read` on one fails. `std.process.exit`, `fatal` and `abort`
 end the real process, the test with it, and `std.debug.print` and `std.log`
 write to the real stderr: a simulated program returns from `main`.
 
-A handed pipe end (`.file`, `.inherit`) is the child's own copy, as an inherited
-descriptor is: a pipe's side stays open while any copy is. A package whose own
+A handed file (`.file`, `.inherit`) is the child's own copy, as an inherited
+descriptor is: a pipe's side stays open while any copy is, and the copies of a
+file on the disk share its offset and its lock. A pipe write of at most 512
+bytes waits until all of it fits, so writers that share a pipe never come into
+the middle of one. `std.process.replace` closes everything the process had open
+but its standard streams, and starts the new program in `cwd` with the
+environment given, or the one the process started with. A package whose own
 calls start, signal and wait for processes past `std.process` finds the
 simulation from its `Io` (`Sim.programsOf`) and makes them there:
 `terminal(size)` is a master and a slave, one file each over two pipes, the
