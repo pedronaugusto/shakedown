@@ -6,6 +6,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Breaking
+
+- `Sim.Fs.CrashStateIterator` keeps its search in other fields: `Sim.Fs.CrashStateIterator.chosen_at`, `Sim.Fs.CrashStateIterator.used`, `Sim.Fs.CrashStateIterator.order`, `Sim.Fs.CrashStateIterator.kept`, `Sim.Fs.CrashStateIterator.depth`, `Sim.Fs.CrashStateIterator.started` and `Sim.Fs.CrashStateIterator.done` are gone. Code that takes one from `crashStates` and calls `next` and `deinit` is unchanged.
+
 ### Added
 
 - `EveryFaultReport.last` counts the crash states of the last point that `everyCrash` recovers again though an earlier point recovered them under the same promise.
@@ -17,6 +21,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- `crashStates` and `everyCrash` end where many pending effects touch one name or one sector, as after six unsynced saves through one temporary name: what they cost follows the trees a crash can leave, not the orders of the effects. A search that is cut short for its length sets the new `CrashStateIterator.bounded`, and `everyCrash` counts the point as `bounded`.
 - One vectored write to a simulated file is one write of the disk, whatever its buffers and however often its pattern repeats: one draw of each write fault, and no crash state tears it inside a sector. It takes at most a mebibyte of a repeated pattern at once.
 - Bytes damaged on the simulated disk stay damaged when a write already handed to the device under them is made durable, by the sync of another file or by a crash that keeps it.
 - A bad sector of the simulated disk reads again after a crash only if the write over it, or the cut before it, was durable.

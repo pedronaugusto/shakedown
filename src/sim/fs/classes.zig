@@ -173,6 +173,7 @@ pub fn ClassedStates(comptime Ctx: type) type {
                 }
                 try outcomes.append(a, snap);
             }
+            if (it.bounded) self.bounded = true;
             return outcomes.items;
         }
 

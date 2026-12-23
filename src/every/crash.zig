@@ -11,6 +11,8 @@ const Untraced = @import("../alloc/Untraced.zig");
 pub const EveryCrashOptions = struct {
     sim: Sim.Options = .{},
     /// Bound exploration at each crash point; reaching it is reported explicitly.
+    /// So is a point that tries 65,536 ways to leave the disk, or sixteen for
+    /// each state it may have if those are more, and has not come to the end.
     max_states: u32 = 256,
     max_steps: u64 = 100_000,
     /// Filled with the crash point, recovery error and trace on failure.
@@ -408,7 +410,10 @@ fn States(comptime Ctx: type) type {
             s.states.deinit();
         }
         fn next(s: *@This()) error{OutOfMemory}!?struct { snap: Sim.Fs.Snapshot, digest: u128 } {
-            const snap = try s.states.next() orelse return null;
+            const snap = try s.states.next() orelse {
+                s.bounded = s.states.bounded;
+                return null;
+            };
             errdefer snap.deinit();
             return .{ .snap = snap, .digest = try snap.digest(s.images) };
         }
