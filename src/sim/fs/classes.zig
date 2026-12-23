@@ -8,7 +8,7 @@
 //! are one group, with whatever a barrier ties to them: its outcomes are the
 //! trees. Each other group is a file's bytes or its metadata, or several
 //! files' where a barrier orders them. `CrashStateIterator` finds each
-//! group's outcomes, every order that can differ included; in each tree the
+//! group's outcomes, every subset the barriers allow; in each tree the
 //! outcomes whose bytes are of one class at the path they are found at are
 //! merged, and the product is taken of what is left.
 const std = @import("std");

@@ -85,7 +85,7 @@ covered yet, and a crash before a sync loses what was never promised.
 
 A sync that lies returns success and does only what `writeout` does. What it
 covered reaches the device's volatile cache, so an OS crash keeps it. Power
-loss may keep any subset of it, in any order the barriers allow, until a later
+loss may keep any subset of it the barriers allow, until a later
 honest `data` or `full` sync on the disk persists it, as a device flush
 drains its cache. That is the bound of the lie: exactly the effects pending
 when the sync was made, and no longer than the next honest sync. Barriers
@@ -103,14 +103,22 @@ faults draw over sectors whose writes have been handed to the device, which
 a lying sync and an honest one leave alike. So every run of a point makes
 the calls the clean run made, and the prefix check holds.
 
+A crash state is a subset of the pending effects, with all a barrier puts before
+one it has, applied in the order they were issued. So of two that change one
+place the later stands. An older one never lands last on a disk: a cache holds
+one version of a sector, a page under writeback is not written again until that
+ends, an inode has one size, and a journal replays its transactions in order. A
+state with the older change alone is the one where the later is lost, and a
+barrier that both were written out before allows no such state.
+
 `everyCrash` recovers every state a crash may leave, and their number is a
-product: a file with five pending effects on one sector has dozens of contents,
+product: a file with five pending effects on one sector may have 32 contents,
 beside each content of every other file. Where a context says that some of those
 contents come to the same (`class`), the product is taken over the classes. The
 pending effects are divided into groups that neither conflict with nor wait for
 each other: the names, with whatever a barrier or ordered metadata ties to them,
 and each file's bytes and metadata. The outcomes of a group are found as the
-states of the whole disk are, by every subset in every order that can differ, so
+states of the whole disk are, by every subset the barriers allow, so
 what a file may hold is never guessed at. Then, in each tree the names may leave,
 a group's outcomes that are of one class at the path the file has there are
 merged, and the product is taken. Merging before the product is what makes the

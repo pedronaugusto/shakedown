@@ -57,8 +57,8 @@ fn drawn(fs: *Model, random: std.Random) !void {
 fn tiesRoot(fs: *const Model) bool {
     const pending = fs.root.pending.items;
     for (pending) |times| {
-        if (!times.ordered or times.op.effect != .metadata or times.op.effect.metadata.inode != 0) continue;
-        for (pending) |name| if (name.op.effect == .entries and times.op.serial <= name.op.before) return true;
+        if (times.ordered == 0 or times.op.effect != .metadata or times.op.effect.metadata.inode != 0) continue;
+        for (pending) |name| if (name.op.effect == .entries and times.ordered <= name.op.before) return true;
     }
     return false;
 }

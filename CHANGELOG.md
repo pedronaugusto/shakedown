@@ -21,6 +21,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- The crash states of the simulated disk apply what a crash keeps in the order it was issued, so of two changes to one sector, one file's length and bytes, its metadata or one name the later stands. They also put the older last, which no disk does: a file created with `truncate`, written, put behind a barrier and then named could be found empty. A sweep has fewer states for the same operation, and under a limit it reaches later ones it did not reach before.
 - Over std's Threaded, a cancel a task re-armed and the cancel protection it set end with the task. They stayed with its pool thread, so the next task there was cancelled though nothing cancelled it.
 - An await on a batch with a stalled operation goes to the base for the operations the base holds as pending (std's Threaded on Windows, Uring). It waited out its timeout, or for ever.
 - `everyFault` on a simulation calls `tearDown` after a run the simulation ended: a deadlock, a time limit, a stuck task, a call it does not model.
@@ -38,9 +39,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A file on the simulated disk handed to a child (`StdIo.file`, `.inherit`) is the child's own copy, which stays open when the parent closes its own. The copies share an offset and a lock.
 - A program registered during a run, new or in place of another, leaves the processes already spawned with the program they were spawned from.
 - A write of at most 512 bytes to a simulated pipe waits until all of it fits, so writers that share a pipe do not come into the middle of it. A pipe with every end closed keeps no buffer, and a process's end no longer looks at every end ever made.
-- `crashStates` and `everyCrash` end where many pending effects touch one name or one sector, as after six unsynced saves through one temporary name: what they cost follows the trees a crash can leave, not the orders of the effects. A search that is cut short for its length sets the new `CrashStateIterator.bounded`, and `everyCrash` counts the point as `bounded`.
+- `crashStates` and `everyCrash` end where many pending effects touch one name or one sector, as after six unsynced saves through one temporary name: what they cost follows the trees a crash can leave, not the subsets of the effects. A search that is cut short for its length sets the new `CrashStateIterator.bounded`, and `everyCrash` counts the point as `bounded`.
 - One vectored write to a simulated file is one write of the disk, whatever its buffers and however often its pattern repeats: one draw of each write fault, and no crash state tears it inside a sector. It takes at most a mebibyte of a repeated pattern at once.
-- Bytes damaged on the simulated disk stay damaged when a write already handed to the device under them is made durable, by the sync of another file or by a crash that keeps it So do damaged zeros that a length change, or a write past them, grew the file by.
+- Bytes damaged on the simulated disk stay damaged when a write already handed to the device under them is made durable, by the sync of another file or by a crash that keeps it. So do damaged zeros that a length change, or a write past them, grew the file by.
 - A bad sector of the simulated disk reads again after a crash only if the write over it, or the cut before it, was durable.
 - `crashStates` gives the state in which a rename that changes only the case of a name was kept.
 - A barrier on the simulated disk orders no effect that was written out only after an earlier barrier behind what that one ordered, so `crashStates` gives the states in which the later of the two alone was kept.

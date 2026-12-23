@@ -677,14 +677,16 @@ slots on Windows; the shared conformance checks accept that contract while
 checking hard-link identity wherever the operation succeeds.
 
 `fs.crash(.lose_all)` keeps only synced effects; `.keep_all` keeps all pending
-effects; `.random` draws sectors, subsets and order from the simulation's source.
+effects; `.random` draws the effects and sectors it keeps from the simulation's source.
 `.os_crash` retains completed writeouts without promising power-loss durability.
-Crashes invalidate handles and locks. Under `.strict`, pending sectors and entry
-operations may persist in any order; `.ordered_metadata` requires a publication's
+Crashes invalidate handles and locks. Under `.strict`, a crash may lose any pending
+sector or entry operation that no barrier puts before one it keeps; of two it
+keeps that change the same sector, the same file's length and bytes, its metadata
+or the same name, the later stands. `.ordered_metadata` requires a publication's
 earlier data first. A rename is indivisible except a Windows rename across
 directories, whose two name changes can persist separately. `crashStates(limit)`
 returns distinct persisted snapshots, in increasing retained-effect count, with
-all allowed sectors and orders. Release each snapshot and the iterator with
+all allowed subsets and sectors. Release each snapshot and the iterator with
 `deinit`. Crash materialization and iteration can return `OutOfMemory`.
 
 `everyCrash(gpa, ctx, options)` calls `ctx.setUp(sim)` and `ctx.run(io)`, stops at

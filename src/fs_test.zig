@@ -52,7 +52,7 @@ test "Fs snapshots share pages, restore faults, and invalidate handles" {
     page[0] = 'a';
 }
 
-test "Fs sector subsets and write reordering are all reachable" {
+test "Fs every subset of pending sectors and of overlapping writes is reachable" {
     const sim = try Sim.init(t.allocator, .{ .fs = .{ .sector = 1 }, .watchdog = null });
     defer sim.deinit();
     const fs = sim.fs();
@@ -74,18 +74,18 @@ test "Fs sector subsets and write reordering are all reachable" {
     }
     try expect.equal(4, count);
     try expect.equal(15, mask);
-    // Both orders of two overlapping writes are explored, including an older
-    // pending write overwriting the later one after a crash.
+    // Of two overlapping writes neither, either or both are kept: the older
+    // is found where the later one is lost.
     const second = try Sim.init(t.allocator, .{ .fs = .{ .sector = 1 }, .watchdog = null });
     defer second.deinit();
     try second.fs().write("file", "0");
     const inode = try second.fs().model.resolve(0, "file", true);
     _ = try second.fs().model.put(inode, 0, "1");
     _ = try second.fs().model.put(inode, 0, "2");
-    var reordered = try second.fs().crashStates(16);
-    defer reordered.deinit();
+    var overlapping = try second.fs().crashStates(16);
+    defer overlapping.deinit();
     var values: u8 = 0;
-    while (try reordered.next()) |snap| {
+    while (try overlapping.next()) |snap| {
         defer snap.deinit();
         second.fs().restore(snap);
         const b = try second.fs().read(t.allocator, "file");

@@ -1,8 +1,9 @@
 //! A simulated disk: inode images, a directory tree and pending persistence effects.
 //! Snapshots retain a tree version in O(1); file contents share immutable 4 KiB
-//! pages. Power loss may retain any pending sector in any order, subject to
-//! barriers and optional data-before-metadata ordering. A name replacement is
-//! one indivisible effect, except a Windows rename across directories.
+//! pages. Power loss may lose any pending sector, name or metadata change that
+//! no barrier, nor the optional data-before-metadata ordering, puts before one it
+//! keeps. Of two changes it keeps to one place the later stands. A name replacement
+//! is one indivisible effect, except a Windows rename across directories.
 const std = @import("std");
 const expect = @import("../../expect.zig");
 const builtin = @import("builtin");
@@ -79,7 +80,7 @@ pub const Faults = struct {
     /// A sync that lies: a `data` or `full` sync returns success and does
     /// only what `writeout` does. What it covers reaches the device's
     /// volatile cache, so an OS crash keeps it, but power loss may keep any
-    /// subset of it in any order the barriers allow (`crashStates`), until
+    /// subset of it the barriers allow (`crashStates`), until
     /// a later honest `data` or `full` sync on the disk persists it, as a
     /// device flush drains the cache. Barriers stay honoured. Drawn once
     /// per sync; `EveryCrashOptions.lying_syncs` explores lies instead.
@@ -1190,27 +1191,14 @@ pub fn crash(fs: *Model, policy: CrashPolicy) !void {
     } else if (policy == .random) {
         var iter = try fs.crashStates(std.math.maxInt(u32));
         defer iter.deinit();
-        // Draw a subset and its application order directly; every draw is on Source.
-        const order = try fs.gpa.alloc(Unit, iter.units.len);
-        defer fs.gpa.free(order);
-        var len: usize = 0;
-        for (iter.units) |u| if (fs.source.below(1) != 0) {
-            order[len] = u;
-            len += 1;
-        };
-        var i = len;
-        while (i > 1) {
-            i -= 1;
-            std.mem.swap(Unit, &order[i], &order[fs.source.belowIndex(i)]);
-        }
-        var applied: usize = 0;
-        for (0..len) |k| {
-            const u = order[k];
-            order[applied] = u;
-            if (!iter.allowed(order[0 .. applied + 1], u)) continue;
-            const r = fs.root.pending.items[u.record];
-            try fs.apply(r.op, u.sector);
-            applied += 1;
+        // Each unit is kept or lost, a draw apiece; what a lost one had to
+        // come before is lost with it.
+        var kept: std.bit_set.Dynamic = try .initEmpty(fs.gpa, iter.units.len);
+        defer kept.deinit(fs.gpa);
+        for (iter.units, 0..) |u, i| {
+            if (fs.source.below(1) == 0 or !iter.ready(kept, i)) continue;
+            try fs.apply(iter.before.root.pending.items[u.record].op, u.sector);
+            kept.set(i);
         }
     }
     try fs.crashed();
@@ -1440,17 +1428,19 @@ pub fn restore(fs: *Model, snap: Snapshot) void {
     fs.handles.clearRetainingCapacity();
 }
 pub const Unit = struct { record: usize, sector: ?u64 };
-/// Bounded exploration: increasing number of retained effects, all subsets and
-/// all orders within each subset, including individual sectors of pending writes.
+/// Bounded exploration: increasing number of retained effects, every subset
+/// the barriers allow, individual sectors of pending writes included.
 /// Identical persisted trees reached by distinct histories are returned once.
 ///
-/// Two units that touch different things (other sectors, files, names)
-/// leave the same tree in either order, so of the orders that differ only
-/// there one is tried: a unit is added last only where no later-issued one
-/// could be last in its place. And what some units leave is gone on from only
-/// if no fewer of them leave the same: whatever the others could still make
-/// of it, they make of that. The states are those of every order; the cost
-/// is that of the trees that differ, not of the orders.
+/// What is kept reaches the tree in the order it was issued, so of two
+/// changes to one place, the same sector, the same file's length and its
+/// bytes, its metadata or the same name, the later stands. No disk leaves the
+/// earlier: a cache holds one version of a sector, a page is not written back
+/// twice at once, and a journal replays in order.
+///
+/// What some units leave is gone on from only if no earlier subset leaves the
+/// same and can go on as far: whatever could still be made of it is made of
+/// that. The cost is that of the trees that differ, not of the subsets.
 pub const CrashStateIterator = struct {
     fs: *Model,
     before: Snapshot,
@@ -1462,63 +1452,52 @@ pub const CrashStateIterator = struct {
     tried: u64 = 0,
     /// Whether it ended at `most`, with states it did not look for.
     bounded: bool = false,
-    /// The sequences to go on from, by length; `at` is gone on from now, and
+    /// The subsets to go on from, by size; `at` is gone on from now, and
     /// `unit` is the next to add to it.
-    sequences: std.ArrayList(Sequence) = .empty,
+    subsets: std.ArrayList(Subset) = .empty,
     at: usize = 0,
     unit: usize = 0,
-    /// Every tree found, and the last sequence that leaves it.
+    /// Every tree found, and the last subset that leaves it.
     seen: std.ArrayList(Snapshot) = .empty,
     newest: std.ArrayList(usize) = .empty,
 
-    const Sequence = struct {
-        /// Indices into `units`, as they reach the disk.
-        order: []const u32,
-        has: std.DynamicBitSetUnmanaged,
+    const Subset = struct {
+        /// Of `units`, which are in the order they were issued.
+        has: std.bit_set.Dynamic,
+        /// The first unit past the last it has.
+        from: usize,
         /// The index in `seen` of what it leaves.
         tree: usize,
-        /// Another sequence that leaves the same.
+        /// Another subset that leaves the same.
         other: ?usize,
-
-        fn deinit(s: *Sequence, gpa: Allocator) void {
-            gpa.free(s.order);
-            s.has.deinit(gpa);
-        }
     };
     pub fn deinit(it: *CrashStateIterator) void {
         for (it.seen.items) |snap| snap.deinit();
         it.seen.deinit(it.fs.gpa);
         it.newest.deinit(it.fs.gpa);
-        for (it.sequences.items) |*s| s.deinit(it.fs.gpa);
-        it.sequences.deinit(it.fs.gpa);
+        for (it.subsets.items) |*s| s.has.deinit(it.fs.gpa);
+        it.subsets.deinit(it.fs.gpa);
         it.before.deinit();
         it.fs.gpa.free(it.units);
         it.* = undefined;
     }
-    /// Whether unit `c` may be added to `s`: what it waits for is there, and
-    /// this is the order tried of those that leave the same.
-    fn extends(it: *const CrashStateIterator, s: Sequence, c: usize) bool {
-        if (s.has.isSet(c)) return false;
-        for (it.units, 0..) |needed, i| if (!s.has.isSet(i) and it.requires(it.units[c], needed)) return false;
-        for (s.order, 1..) |v, after| {
-            if (v < c or it.conflicts(it.units[v], it.units[c])) continue;
-            for (s.order[after..]) |w| {
-                if (it.conflicts(it.units[v], it.units[w]) or it.requires(it.units[w], it.units[v])) break;
-            } else return false;
-        }
+    /// Whether all that unit `c` waits for is in `has`.
+    fn ready(it: *const CrashStateIterator, has: std.bit_set.Dynamic, c: usize) bool {
+        for (it.units[0..c], 0..) |needed, i| if (!has.isSet(i) and it.requires(it.units[c], needed)) return false;
         return true;
     }
-    /// Whether a sequence that leaves tree `tree` too is of some of the units
-    /// in `has`, none of the others being one a unit left out waits for.
-    fn fewer(it: *const CrashStateIterator, tree: usize, has: std.DynamicBitSetUnmanaged) bool {
+    /// Whether a subset kept before leaves tree `tree` too and can be added
+    /// every unit that `has` can, from unit `from` on: none waits for one that
+    /// it lacks and `has` has.
+    fn covered(it: *const CrashStateIterator, tree: usize, has: std.bit_set.Dynamic, from: usize) bool {
         var next_: ?usize = it.newest.items[tree];
         search: while (next_) |i| {
-            const s = it.sequences.items[i];
+            const s = it.subsets.items[i];
             next_ = s.other;
-            if (!s.has.subsetOf(has)) continue;
-            for (it.units, 0..) |more, m| {
+            if (s.from > from) continue;
+            for (it.units[0..from], 0..) |more, m| {
                 if (!has.isSet(m) or s.has.isSet(m)) continue;
-                for (it.units, 0..) |waits, w| if (!has.isSet(w) and it.requires(waits, more)) continue :search;
+                for (it.units[from..]) |waits| if (it.requires(waits, more)) continue :search;
             }
             return true;
         }
@@ -1536,38 +1515,31 @@ pub const CrashStateIterator = struct {
         try it.fs.crashed();
         return it.fs.snapshot();
     }
-    /// Keeps the sequence of `from` and then `unit`, or the empty one, if it
-    /// is to be gone on from. The state it leaves, where that is new.
+    /// Keeps the subset of `from` and `unit`, or the empty one, if it is to be
+    /// gone on from. The state it leaves, where that is new.
     fn take(it: *CrashStateIterator, from: ?usize, unit: usize) error{OutOfMemory}!?Snapshot {
         const gpa = it.fs.gpa;
-        const kept: []const u32 = if (from) |f| it.sequences.items[f].order else &.{};
-        const order = try gpa.alloc(u32, kept.len + @intFromBool(from != null));
-        errdefer gpa.free(order);
-        @memcpy(order[0..kept.len], kept);
-        var has = if (from) |f| try it.sequences.items[f].has.clone(gpa) else try std.DynamicBitSetUnmanaged.initEmpty(gpa, it.units.len);
+        var has = if (from) |f| try it.subsets.items[f].has.clone(gpa) else try std.bit_set.Dynamic.initEmpty(gpa, it.units.len);
         errdefer has.deinit(gpa);
-        if (from != null) {
-            order[kept.len] = @intCast(unit);
-            has.set(unit);
-        }
-        try it.sequences.ensureUnusedCapacity(gpa, 1);
+        if (from != null) has.set(unit);
+        const past = if (from != null) unit + 1 else 0;
+        try it.subsets.ensureUnusedCapacity(gpa, 1);
         try it.seen.ensureUnusedCapacity(gpa, 1);
         try it.newest.ensureUnusedCapacity(gpa, 1);
-        const snap = try it.crashedWith(if (from) |f| it.sequences.items[f].tree else 0, if (from == null) null else it.units[unit]);
+        const snap = try it.crashedWith(if (from) |f| it.subsets.items[f].tree else 0, if (from == null) null else it.units[unit]);
         const tree = for (it.seen.items, 0..) |other, i| {
             if (sameStorage(it.fs, snap.root, other.root)) break i;
         } else it.seen.items.len;
         const new = tree == it.seen.items.len;
         if (!new) {
             snap.deinit();
-            if (it.fewer(tree, has)) {
-                gpa.free(order);
+            if (it.covered(tree, has, past)) {
                 has.deinit(gpa);
                 return null;
             }
         }
-        it.sequences.appendAssumeCapacity(.{ .order = order, .has = has, .tree = tree, .other = if (new) null else it.newest.items[tree] });
-        const index = it.sequences.items.len - 1;
+        it.subsets.appendAssumeCapacity(.{ .has = has, .from = past, .tree = tree, .other = if (new) null else it.newest.items[tree] });
+        const index = it.subsets.items.len - 1;
         if (!new) {
             it.newest.items[tree] = index;
             return null;
@@ -1577,9 +1549,9 @@ pub const CrashStateIterator = struct {
         snap.root.refs += 1;
         return snap;
     }
-    /// Whether applying `a` and `b` in either order can leave different
-    /// trees: the same sector, the same file's length or metadata, or the
-    /// same name. Names are compared without case, which only adds orders.
+    /// Whether `a` and `b` change one place, where the later of the two
+    /// stands: the same sector, the same file's length or metadata, or the
+    /// same name. Names are compared without case, which only adds pairs.
     pub fn conflicts(it: *const CrashStateIterator, a: Unit, b: Unit) bool {
         const records = it.before.root.pending.items;
         const x = records[a.record].op.effect;
@@ -1624,50 +1596,31 @@ pub const CrashStateIterator = struct {
             else => false,
         };
     }
-    fn allowed(it: *const CrashStateIterator, chosen: []const Unit, unit: Unit) bool {
-        for (it.units) |needed| {
-            if (!it.requires(unit, needed)) continue;
-            var found = false;
-            for (chosen) |candidate| if (candidate.record == needed.record and candidate.sector == needed.sector) {
-                found = true;
-                break;
-            };
-            if (!found) return false;
-            // A barrier constrains order as well as the persisted subset.
-            for (chosen) |candidate| {
-                if (candidate.record == needed.record and candidate.sector == needed.sector) break;
-                if (candidate.record == unit.record and candidate.sector == unit.sector) return false;
-            }
-        }
-        return true;
-    }
     pub fn next(it: *CrashStateIterator) error{OutOfMemory}!?Snapshot {
         if (it.emitted >= it.limit or it.bounded) return null;
-        if (it.sequences.items.len == 0) {
+        if (it.subsets.items.len == 0) {
             const snap = try it.take(null, 0);
             it.emitted += 1;
             return snap;
         }
-        while (it.at < it.sequences.items.len) {
-            if (it.unit == it.units.len) {
+        while (it.at < it.subsets.items.len) {
+            const subset = it.subsets.items[it.at];
+            const c = @max(it.unit, subset.from);
+            if (c >= it.units.len) {
                 it.at += 1;
                 it.unit = 0;
                 continue;
             }
-            const c = it.unit;
-            if (it.extends(it.sequences.items[it.at], c)) {
-                if (it.tried == it.most) {
-                    it.bounded = true;
-                    return null;
-                }
-                const snap = try it.take(it.at, c);
-                it.tried += 1;
-                it.unit += 1;
-                if (snap == null) continue;
-                it.emitted += 1;
-                return snap;
+            it.unit = c + 1;
+            if (!it.ready(subset.has, c)) continue;
+            if (it.tried == it.most) {
+                it.bounded = true;
+                return null;
             }
-            it.unit += 1;
+            it.tried += 1;
+            const snap = try it.take(it.at, c) orelse continue;
+            it.emitted += 1;
+            return snap;
         }
         return null;
     }
@@ -1705,8 +1658,9 @@ pub fn crashStates(fs: *Model, limit: u32) error{OutOfMemory}!CrashStateIterator
     return fs.crashStatesOf(owned, limit);
 }
 /// The states some of the pending units leave, the others lost. Takes `units`,
-/// allocated with the model's allocator. No unit left out may be one that a
-/// unit in it conflicts with or requires.
+/// allocated with the model's allocator and in the order `crashStates` has
+/// them. No unit left out may be one that a unit in it conflicts with or
+/// requires.
 pub fn crashStatesOf(fs: *Model, units: []Unit, limit: u32) error{OutOfMemory}!CrashStateIterator {
     errdefer fs.gpa.free(units);
     return .{ .fs = fs, .before = try fs.snapshot(), .units = units, .limit = limit, .most = @max(1 << 16, 16 * @as(u64, limit)) };
@@ -1972,7 +1926,7 @@ test "a barrier orders what was written out before it, and nothing since the one
     try std.testing.expect(c_alone);
 }
 
-test "the crash states of saves through one name are found by their trees, not by their orders" {
+test "the crash states of saves through one name are found by their trees, not by their subsets" {
     var source: Source = try .init(std.testing.allocator, .{ .prng = 0 });
     defer source.deinit();
     const fs = try Model.init(std.testing.allocator, &source, .{});
@@ -1988,10 +1942,12 @@ test "the crash states of saves through one name are found by their trees, not b
     try expect.equal(@as(usize, 12), it.units.len);
     var count: u32 = 0;
     while (try it.next()) |snap| : (count += 1) snap.deinit();
-    // Either name is absent or one of the six files.
-    try expect.equal(@as(u32, 49), count);
+    // `dest` is absent or any of the six files, and `temp` is absent or one
+    // of those made since that one was renamed: 7 + 6 + 5 + 4 + 3 + 2 + 1.
+    try expect.equal(@as(u32, 28), count);
     try std.testing.expect(!it.bounded);
-    try std.testing.expect(it.tried < 20_000);
+    // Of 4096 subsets.
+    try std.testing.expect(it.tried < 400);
 }
 
 test "a search for crash states that does not end says so" {
@@ -2010,60 +1966,69 @@ test "a search for crash states that does not end says so" {
     try std.testing.expect(it.bounded);
 }
 
-/// Every subset in every order, the states `CrashStateIterator` must reach.
-fn everyOrderCount(fs: *Model) !u32 {
+/// Adds to `seen` what every subset the barriers allow leaves, each applied
+/// whole in the order issued: the states `CrashStateIterator` must reach.
+fn everySubset(fs: *Model, seen: *std.ArrayList(Snapshot)) !void {
     var it = try fs.crashStates(std.math.maxInt(u32));
     defer it.deinit();
-    const n = it.units.len;
-    var count: u32 = 0;
-    var seen: std.ArrayList(Snapshot) = .empty;
-    defer {
-        for (seen.items) |snap| snap.deinit();
-        seen.deinit(fs.gpa);
-    }
-    // Each subset by its bits, each order of it by Heap's algorithm.
-    const order = try fs.gpa.alloc(Unit, n);
-    defer fs.gpa.free(order);
-    var mask: u32 = 0;
-    while (mask < (@as(u32, 1) << @intCast(n))) : (mask += 1) {
-        var k: usize = 0;
-        for (it.units, 0..) |u, i| if (mask & (@as(u32, 1) << @intCast(i)) != 0) {
-            order[k] = u;
-            k += 1;
-        };
-        var c: [16]usize = @splat(0);
-        var i: usize = 0;
-        while (true) {
-            if (try tryOrder(fs, &it, order[0..k], &seen)) count += 1;
-            while (i < k and c[i] >= i) {
-                c[i] = 0;
-                i += 1;
-            }
-            if (i >= k) break;
-            if (i % 2 == 0) std.mem.swap(Unit, &order[0], &order[i]) else std.mem.swap(Unit, &order[c[i]], &order[i]);
-            c[i] += 1;
-            i = 0;
-        }
-    }
-    return count;
-}
-
-/// Whether applying `chosen` in order is legal and reaches a state not seen.
-fn tryOrder(fs: *Model, it: *CrashStateIterator, chosen: []const Unit, seen: *std.ArrayList(Snapshot)) !bool {
-    for (chosen) |u| if (!it.allowed(chosen, u)) return false;
     const saved = try fs.snapshot();
     defer saved.deinit();
-    fs.restoreStorage(it.before);
     defer fs.restoreStorage(saved);
-    try fs.unique();
-    for (chosen) |u| try fs.apply(it.before.root.pending.items[u.record].op, u.sector);
-    try fs.crashed();
-    for (seen.items) |snap| if (fs.sameStorage(fs.root, snap.root)) return false;
-    try seen.append(fs.gpa, try fs.snapshot());
-    return true;
+    subsets: for (0..@as(usize, 1) << @intCast(it.units.len)) |mask| {
+        const has: std.bit_set.Integer(16) = .{ .mask = @intCast(mask) };
+        for (it.units, 0..) |u, i| if (has.isSet(i)) {
+            for (it.units, 0..) |needed, j| if (!has.isSet(j) and it.requires(u, needed)) continue :subsets;
+        };
+        fs.restoreStorage(it.before);
+        try fs.unique();
+        for (it.units, 0..) |u, i| if (has.isSet(i)) try fs.apply(it.before.root.pending.items[u.record].op, u.sector);
+        try fs.crashed();
+        for (seen.items) |snap| {
+            if (fs.sameStorage(fs.root, snap.root)) break;
+        } else {
+            try seen.ensureUnusedCapacity(fs.gpa, 1);
+            seen.appendAssumeCapacity(try fs.snapshot());
+        }
+    }
 }
 
-test "crash states in conflicting orders only are the states of every order" {
+test "of two changes a crash keeps to one place the later stands" {
+    for ([_]bool{ true, false }) |ordered| {
+        var source: Source = try .init(std.testing.allocator, .{ .prng = 0 });
+        defer source.deinit();
+        const fs = try Model.init(std.testing.allocator, &source, .{});
+        defer fs.deinit();
+        const id = try fs.openOrCreate(0, "temp", .default_file, true);
+        try fs.setLength(id, 0);
+        _ = try fs.put(id, 0, "twenty bytes of data");
+        try fs.flushInode(id, if (ordered) .barrier else .writeout);
+        try fs.link(id, 0, "named");
+        const before = try fs.snapshot();
+        defer before.deinit();
+        var it = try fs.crashStates(256);
+        defer it.deinit();
+        var empty: u32 = 0;
+        var whole: u32 = 0;
+        while (try it.next()) |snap| {
+            defer snap.deinit();
+            const at = fs.find(snap.root.entries.items, 0, "named") orelse continue;
+            const size = snap.root.nodes.items[snap.root.entries.items[at].inode].live.size;
+            if (size == 0) empty += 1 else whole += 1;
+        }
+        try std.testing.expect(whole > 0);
+        // Without the barrier the bytes may be lost, and the name not.
+        try expect.equal(!ordered, empty > 0);
+        // Nor does a drawn crash put the length last.
+        if (ordered) for (0..512) |_| {
+            fs.restoreStorage(before);
+            try fs.crash(.random);
+            const found = fs.resolve(0, "named", true) catch continue;
+            try expect.equal(@as(u64, 20), fs.root.nodes.items[found].live.size);
+        };
+    }
+}
+
+test "the crash states are those of every subset the barriers allow, applied in the order issued" {
     const gpa = std.testing.allocator;
     var seed: u64 = 0;
     while (seed < 80) : (seed += 1) {
@@ -2076,13 +2041,13 @@ test "crash states in conflicting orders only are the states of every order" {
         try fs.write("a", "old");
         try fs.mkdir("d");
         const files = [_][]const u8{ "a", "b", "d/c" };
-        // A few random calls, barriers among them, while the units stay few:
-        // at most six, so every order (6! = 720) is cheap to enumerate.
+        // A few random calls, barriers among them, while the units stay few
+        // enough to try every subset.
         var steps: u32 = 0;
-        while (steps < 6) : (steps += 1) {
+        while (steps < 9) : (steps += 1) {
             var units: usize = 0;
             for (fs.root.pending.items) |r| units += if (r.op.effect == .write) 2 else 1;
-            if (units >= 5) break;
+            if (units >= 7) break;
             const name = files[random.uintLessThan(usize, files.len)];
             switch (random.uintLessThan(u8, 5)) {
                 0 => {
@@ -2103,11 +2068,23 @@ test "crash states in conflicting orders only are the states of every order" {
         }
         var it = try fs.crashStates(std.math.maxInt(u32));
         defer it.deinit();
-        var canonical: u32 = 0;
-        while (try it.next()) |snap| {
-            snap.deinit();
-            canonical += 1;
+        var found: std.ArrayList(Snapshot) = .empty;
+        var wanted: std.ArrayList(Snapshot) = .empty;
+        defer for ([_]*std.ArrayList(Snapshot){ &found, &wanted }) |states| {
+            for (states.items) |snap| snap.deinit();
+            states.deinit(gpa);
+        };
+        while (true) {
+            try found.ensureUnusedCapacity(gpa, 1);
+            found.appendAssumeCapacity(try it.next() orelse break);
         }
-        try expect.equal(try everyOrderCount(fs), canonical);
+        try everySubset(fs, &wanted);
+        // The same trees, not only as many.
+        try expect.equal(wanted.items.len, found.items.len);
+        for (wanted.items) |want| {
+            for (found.items) |snap| {
+                if (fs.sameStorage(want.root, snap.root)) break;
+            } else return error.StateNotReached;
+        }
     }
 }
