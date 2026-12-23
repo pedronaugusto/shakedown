@@ -28,7 +28,7 @@ fn forwarder(comptime name: []const u8) @FieldType(Io.VTable, name) {
     // for the first.
     if (comptime std.mem.eql(u8, name, "futexWake")) return &struct {
         fn f(u: ?*anyopaque, ptr: *const u32, max_waiters: u32) void {
-            if (asking.answer(ptr, Routing.of(u).state.context)) return;
+            if (asking.answer(ptr, Core.simulation(Routing.of(u).state.context))) return;
             const b = Forward.base(u);
             b.vtable.futexWake(b.userdata, ptr, max_waiters);
         }

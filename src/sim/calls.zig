@@ -283,7 +283,7 @@ const slots = struct {
     }
 
     pub fn futexWake(userdata: ?*anyopaque, ptr: *const u32, max_waiters: u32) void {
-        if (asking.answer(ptr, userdata.?)) return;
+        if (asking.answer(ptr, Core.simulation(@ptrCast(@alignCast(userdata.?))))) return; // safe: each simulation Io owns a stable Context
         const c = Core.of(userdata);
         const e = c.enter(@returnAddress(), true);
         c.touch(Core.Object.futex(@intFromPtr(ptr)), true); // safe: the address only identifies the futex

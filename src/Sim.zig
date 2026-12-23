@@ -27,7 +27,6 @@ const Hook = @import("io_call.zig").Hook;
 const Trace = @import("trace.zig").Trace;
 const Core = @import("sim/Core.zig");
 const nanoseconds = @import("nanoseconds.zig");
-const ids = @import("ids.zig");
 const calls = @import("sim/calls.zig");
 const asking = @import("asking.zig");
 const Region = @import("sim/Region.zig");
@@ -113,10 +112,6 @@ pub fn init(gpa: Allocator, options: Options) InitError!*Sim {
         errdefer fio.deinit();
         fio.tasks.on_crash = if (options.fs != null) crashOf else null;
         try fio.setPlan(options.faults);
-        // A cancel the fault part lands is held for the simulation's task.
-        fio.tasks.id = taskOf;
-        fio.tasks.blocked = blockedOf;
-        fio.tasks.protect = protectOf;
         s.fio = fio;
         s.core.fault_io = fio.io();
         s.fault_outer = .init(fio.io(), .{ .context = &s.core.context });
@@ -143,26 +138,6 @@ fn crashOf(base: Io) void {
         return;
     };
     if (c.current) |t| c.abandon(t, .finished);
-}
-
-/// `FaultIo`'s key for the calling task is its own `u64`, 0 for none, over
-/// any base `Io`: this simulation's key is the task's id.
-fn taskOf(base: Io) u64 {
-    const c = Core.of(base.userdata);
-    return if (c.current) |t| t.id.raw() else ids.outside.raw();
-}
-
-fn blockedOf(base: Io) bool {
-    const c = Core.of(base.userdata);
-    return if (c.current) |t| t.protection == .blocked else false;
-}
-
-/// Nothing to set for the fault part's bookkeeping: a simulated task's
-/// cancel is the simulation's, which no allocator's stack capture reaches
-/// (std's unwinder waits on its debug `Io`), and a call through the base
-/// would be one of the task's, taking a step and leaving a record.
-fn protectOf(_: Io, _: Io.CancelProtection) Io.CancelProtection {
-    return .unblocked;
 }
 
 /// Ends the simulation. Tasks still waiting are dropped where they stand,
@@ -468,7 +443,7 @@ pub fn socketsOf(any: Io) ?Sockets {
 /// The context of the simulation `any` is an `Io` of, itself or beneath
 /// whatever wraps it, or null where there is none.
 fn contextOf(any: Io) ?*Core.Context {
-    return @ptrCast(@alignCast(asking.ask(any) orelse return null)); // safe: `calls` and `Routing` answer with a Context, and nothing else answers
+    return @ptrCast(@alignCast((asking.ask(any) orelse return null).context)); // safe: `Core.simulation` hands out a Context, and nothing else answers
 }
 
 /// The simulated disk `io` works on, when `io` is a simulation's

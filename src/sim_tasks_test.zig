@@ -4,7 +4,9 @@ const std = @import("std");
 const expect = @import("expect.zig");
 const Io = std.Io;
 const t = std.testing;
-const Sim = @import("shakedown.zig").Sim;
+const shakedown = @import("shakedown.zig");
+const Sim = shakedown.Sim;
+const FaultIo = shakedown.FaultIo;
 
 const quiet: Sim.Options = .{ .schedule = .fifo, .watchdog = null, .spurious_wake_per_million = 0 };
 
@@ -221,4 +223,73 @@ test "a node killed between steps takes a process that was chosen to run next, a
         try expect.equal(Sim.Outcome.finished, outcome);
         try t.expect(killed);
     }
+}
+
+/// Two tasks that each block their cancels, the second while the first sleeps.
+const Apart = struct {
+    first_was: ?Io.CancelProtection = null,
+    second_was: ?Io.CancelProtection = null,
+
+    fn first(a: *Apart, io: Io) Io.Cancelable!void {
+        a.first_was = io.swapCancelProtection(.blocked);
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+
+    fn second(a: *Apart, io: Io) void {
+        a.second_was = io.swapCancelProtection(.blocked);
+    }
+
+    fn root(a: *Apart, io: Io) !void {
+        var one = try io.concurrent(first, .{ a, io });
+        var two = try io.concurrent(second, .{ a, io });
+        two.await(io);
+        try one.await(io);
+    }
+};
+
+test "a FaultIo laid over a simulation keeps the cancel protection of each simulated task apart, and takes no step of its own" {
+    var steps: [2]u64 = undefined;
+    for (&steps, [_]bool{ false, true }) |*made, laid| {
+        const sim = try Sim.init(t.allocator, quiet);
+        defer sim.deinit();
+        const fio = try FaultIo.init(t.allocator, sim.io(), .{});
+        defer fio.deinit();
+        var a: Apart = .{};
+        try expect.equal(Sim.Outcome.finished, sim.run(Apart.root, .{ &a, if (laid) fio.io() else sim.io() }));
+        try expect.equal(@as(?Io.CancelProtection, .unblocked), a.first_was);
+        try expect.equal(@as(?Io.CancelProtection, .unblocked), a.second_was);
+        made.* = sim.steps();
+    }
+    try expect.equal(steps[0], steps[1]);
+}
+
+/// Starts tasks through a `FaultIo` of its own, as a seam does.
+const Seamed = struct {
+    fio: ?*FaultIo = null,
+
+    fn nothing() void {}
+
+    pub fn setUp(s: *Seamed, sim: *Sim) !void {
+        s.fio = try FaultIo.init(t.allocator, sim.io(), .{});
+    }
+    pub fn run(s: *Seamed, _: Io) !void {
+        const io = s.fio.?.io();
+        for (0..2) |_| {
+            var task = try io.concurrent(nothing, .{});
+            task.await(io);
+        }
+        try Io.Dir.cwd().writeFile(io, .{ .sub_path = "f", .data = "x" });
+    }
+    pub fn tearDown(s: *Seamed) void {
+        if (s.fio) |f| f.deinit();
+        s.fio = null;
+    }
+    pub fn recover(_: *Seamed, _: Io, _: std.mem.Allocator) !void {}
+    pub fn check(_: *Seamed, _: Io, _: std.mem.Allocator) !void {}
+};
+
+test "a run cut where it starts a task through a FaultIo leaves nothing for the runs after it" {
+    var s: Seamed = .{};
+    const report = try shakedown.everyCrash(t.allocator, &s, .{ .sim = .{ .watchdog = null } });
+    try t.expect(report.steps > 4);
 }

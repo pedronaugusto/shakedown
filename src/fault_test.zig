@@ -988,6 +988,69 @@ test "a cancel a task re-armed and the protection it set end with the task, not 
     try expect.equal(first, second);
 }
 
+/// A base with one thread, which runs a task it was asked to start while it
+/// starts the next, or at an await.
+const Later = struct {
+    tasks: [2]Task = undefined,
+    count: usize = 0,
+
+    const Over = shakedown.Layer(@This(), .{ .concurrent = concurrent, .await = awaitTask });
+    const Task = struct {
+        context: [2048]u8 align(16),
+        result: [16]u8 align(16),
+        start: *const fn (context: *const anyopaque, result: *anyopaque) void,
+        ran: bool,
+    };
+
+    fn concurrent(userdata: ?*anyopaque, _: usize, _: std.mem.Alignment, context: []const u8, _: std.mem.Alignment, start: *const fn (context: *const anyopaque, result: *anyopaque) void) Io.ConcurrentError!*Io.AnyFuture {
+        const l = &Over.of(userdata).state;
+        l.runAll();
+        const task = &l.tasks[l.count];
+        l.count += 1;
+        task.start = start;
+        task.ran = false;
+        @memcpy(task.context[0..context.len], context);
+        return @ptrCast(task);
+    }
+    fn awaitTask(userdata: ?*anyopaque, future: *Io.AnyFuture, result: []u8, _: std.mem.Alignment) void {
+        Over.of(userdata).state.runAll();
+        const task: *const Task = @ptrCast(@alignCast(future)); // safe: `concurrent` returned a Task
+        @memcpy(result, task.result[0..result.len]);
+    }
+    fn runAll(l: *Later) void {
+        for (l.tasks[0..l.count]) |*task| if (!task.ran) {
+            task.ran = true;
+            task.start(&task.context, &task.result);
+        };
+    }
+};
+
+test "a task that begins while another is being started on its thread is a task of its own" {
+    var base: Later.Over = .init(testing.io, .{});
+    const fio = try FaultIo.init(testing.allocator, base.io(), .{ .plan = &.{
+        .{ .at = .{ .nth = .{ .call = .sleep, .n = 1 } }, .fault = .cancel },
+    } });
+    defer fio.deinit();
+    const io = fio.io();
+    const Task = struct {
+        fn rearms(on: Io) bool {
+            on.sleep(.fromNanoseconds(1), .awake) catch {
+                on.recancel();
+                return true;
+            };
+            return false;
+        }
+        fn nothing() void {}
+    };
+    var one = try io.concurrent(Task.rearms, .{io});
+    var two = try io.concurrent(Task.nothing, .{});
+    // The first has run, and the cancel it re-armed ended with it.
+    try testing.expect(base.state.tasks[0].ran);
+    try io.checkCancel();
+    two.await(io);
+    try testing.expect(one.await(io));
+}
+
 test "an operation still pending at a second await is not counted again, and one called off is forgotten" {
     if (builtin.target.os.tag == .windows) return error.SkipZigTest; // a pipe read is not a pollable batch operation there
     var tmp = testing.tmpDir(.{});

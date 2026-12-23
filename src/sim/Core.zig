@@ -20,6 +20,7 @@ const aegis = @import("aegis");
 const wide = @import("../wide.zig");
 const Source = @import("../Source.zig");
 const ids = @import("../ids.zig");
+const asking = @import("../asking.zig");
 const Trace = @import("../trace.zig").Trace;
 const IoCall = @import("../io_call.zig").IoCall;
 const Hook = @import("../io_call.zig").Hook;
@@ -399,6 +400,22 @@ pub fn deinit(c: *Core) void {
         fs.model.deinit();
     }
     c.* = undefined;
+}
+
+/// What a simulation says of itself to who asks through `ctx` (`asking.zig`).
+pub fn simulation(ctx: *Context) asking.Simulation {
+    return .{ .context = ctx, .task = numberOfCaller, .blocked = callerBlocked };
+}
+
+/// The calling task's id; `outside`'s where none is running.
+fn numberOfCaller(context: *anyopaque) u64 {
+    const ctx: *const Context = @ptrCast(@alignCast(context)); // safe: `simulation` hands this out with a Context
+    return if (ctx.core.current) |t| t.id.raw() else ids.outside.raw();
+}
+
+fn callerBlocked(context: *anyopaque) bool {
+    const ctx: *const Context = @ptrCast(@alignCast(context)); // safe: `simulation` hands this out with a Context
+    return if (ctx.core.current) |t| t.protection == .blocked else false;
 }
 
 pub fn of(userdata: ?*anyopaque) *Core {

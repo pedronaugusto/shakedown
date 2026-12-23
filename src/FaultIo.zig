@@ -20,8 +20,8 @@
 //!
 //! A cancel `FaultIo` lands is held for its task, as a base holds its own,
 //! so `recancel` re-arms it for the task's next cancelation point. A task
-//! is the thread it runs on, as on std's `Threaded`, unless the base knows
-//! its tasks, as a `Sim` does.
+//! is the thread it runs on, as on std's `Threaded`; over a simulation,
+//! whatever wraps it, it is the simulation's own.
 //!
 //! `FaultIo` is safe to use from several tasks at once. Decisions and
 //! records are taken under a lock, never across the forwarded call. A
@@ -66,7 +66,11 @@ watching: Watching = .{},
 /// lock at a cancelation point.
 rearmed: aegis.Atomic(Rearmed) = .init(.fromRaw(0)),
 /// Private: the calling task, and whether its cancel protection is
-/// blocked. A simulation sets its own.
+/// blocked. Over a simulation, `init` takes them from it. Over any other
+/// base a task goes by its thread, so where a base runs several on one
+/// thread they share what a cancel landed here or a protection set here
+/// says; and a task the base runs at once on the thread that starts it,
+/// before that call returns, counts as part of the task that started it.
 tasks: Tasks = .{},
 /// Private: how many batches have a state, read without the lock.
 batch_count: aegis.Atomic(BatchCount) = .init(.fromRaw(0)),
@@ -140,6 +144,13 @@ const Locked = struct {
     batches: std.AutoHashMapUnmanaged(*Io.Batch, *Batched) = .empty,
     spare_batches: std.ArrayList(*Batched) = .empty,
     batch_states: usize = 0,
+    /// The calls that start a task the base has not returned from, and how
+    /// many there have been.
+    starts: std.ArrayList(Start) = .empty,
+    started: u64 = 0,
+
+    /// One of them, by its number, and the thread that made it.
+    const Start = struct { call: u64, thread: u64 };
 
     /// `handle` was opened by `path`.
     fn setPath(s: *Locked, gpa: Allocator, handle: i64, path: []const u8) error{OutOfMemory}!void {
@@ -159,6 +170,7 @@ const Locked = struct {
         s.shims.deinit(gpa);
         s.cancels.deinit(gpa);
         s.protections.deinit(gpa);
+        s.starts.deinit(gpa);
         var it = s.batches.valueIterator();
         while (it.next()) |b| b.*.destroy(gpa);
         s.batches.deinit(gpa);
@@ -207,6 +219,9 @@ pub fn init(gpa: Allocator, base: Io, options: Options) InitError!*FaultIo {
         }),
     };
     errdefer f.locked.teardown().deinit(gpa);
+    // A simulation's tasks share a thread, and a call through the base
+    // would be one of the task's, taking a step and leaving a record.
+    if (asking.ask(base) != null) f.tasks = .{ .id = simulatedTask, .blocked = simulatedBlocked, .protect = leaveProtection };
     try f.setPlan(options.plan);
     return f;
 }
@@ -1144,10 +1159,6 @@ fn spawns(comptime name: []const u8) bool {
     return false;
 }
 
-/// The calling thread is in the base's call that starts a task: one that
-/// starts now runs at once, as part of the task that asked for it.
-threadlocal var starting: bool = false;
-
 /// Starts a task that leaves nothing of its own with its thread. The base's
 /// next task there is another, and a base clears its own cancelation then.
 /// Only where a task is its thread; a base that names its tasks never gives
@@ -1161,6 +1172,7 @@ fn spawn(f: *FaultIo, comptime name: []const u8, args: anytype) Return(name) {
         f: *FaultIo,
         start: Start,
         offset: usize,
+        call: u64,
 
         fn parts(raw: *const anyopaque) struct { *const @This(), *const anyopaque } {
             const h: *const @This() = @ptrCast(@alignCast(raw)); // safe: `spawn` gave the base a header, at its alignment, ahead of the context
@@ -1169,18 +1181,14 @@ fn spawn(f: *FaultIo, comptime name: []const u8, args: anytype) Return(name) {
         }
         fn run(raw: *const anyopaque) void {
             const h, const own = parts(raw);
-            const inline_ = starting;
-            starting = false;
-            defer starting = inline_;
-            defer if (!inline_) h.f.ended();
+            const own_task = !h.f.startsInline(h.call);
+            defer if (own_task) h.f.ended();
             h.start(own);
         }
         fn runInto(raw: *const anyopaque, result: *anyopaque) void {
             const h, const own = parts(raw);
-            const inline_ = starting;
-            starting = false;
-            defer starting = inline_;
-            defer if (!inline_) h.f.ended();
+            const own_task = !h.f.startsInline(h.call);
+            defer if (own_task) h.f.ended();
             h.start(own, result);
         }
     };
@@ -1191,29 +1199,46 @@ fn spawn(f: *FaultIo, comptime name: []const u8, args: anytype) Return(name) {
     // there either starts as it is.
     var room: [1024]u8 align(16) = undefined;
     const len = offset + context.len;
-    const held: ?[]u8 = if (len <= room.len and whole.compare(.lte, .@"16")) null else blk: {
+    var held: ?[]u8 = null;
+    const call = begin: {
         var lock = f.acquire();
         defer lock.deinit(f.base);
-        const raw = f.gpa.rawAlloc(len, whole, @returnAddress()) orelse return @call(.auto, @field(f.base.vtable, name), .{f.base.userdata} ++ args);
-        break :blk raw[0..len];
-    };
-    defer if (held) |bytes| {
+        const s = lock.value();
+        s.starts.ensureUnusedCapacity(f.gpa, 1) catch break :begin null;
+        if (len > room.len or whole.compare(.gt, .@"16")) held = (f.gpa.rawAlloc(len, whole, @returnAddress()) orelse break :begin null)[0..len];
+        s.started += 1;
+        s.starts.appendAssumeCapacity(.{ .call = s.started, .thread = threadOf(f.base) });
+        break :begin s.started;
+    } orelse return @call(.auto, @field(f.base.vtable, name), .{f.base.userdata} ++ args);
+    defer {
         var lock = f.acquire();
         defer lock.deinit(f.base);
-        f.gpa.rawFree(bytes, whole, @returnAddress());
-    };
+        const starts = &lock.value().starts;
+        for (starts.items, 0..) |s, i| if (s.call == call) {
+            _ = starts.swapRemove(i);
+            break;
+        };
+        if (held) |bytes| f.gpa.rawFree(bytes, whole, @returnAddress());
+    }
     const bytes = held orelse room[0..len];
     const header: *Header = @ptrCast(@alignCast(bytes.ptr)); // safe: both places are aligned for a header
-    header.* = .{ .f = f, .start = args[args.len - 1], .offset = offset };
+    header.* = .{ .f = f, .start = args[args.len - 1], .offset = offset, .call = call };
     @memcpy(bytes[offset..], context);
     var own = args;
     own[context_at] = bytes;
     own[context_at + 1] = whole;
     own[args.len - 1] = if (comptime context_at == 1) Header.run else Header.runInto;
-    const outer = starting;
-    starting = true;
-    defer starting = outer;
     return @call(.auto, @field(f.base.vtable, name), .{f.base.userdata} ++ own);
+}
+
+/// Whether the task that starts now, asked for by `call`, runs at once and
+/// as part of the task that asked for it: on its thread, the base not yet
+/// back from the call.
+fn startsInline(f: *FaultIo, call: u64) bool {
+    var held = f.acquire();
+    defer held.deinit(f.base);
+    for (held.value().starts.items) |s| if (s.call == call) return s.thread == threadOf(f.base);
+    return false;
 }
 
 /// The calling task ends: a cancel it held or re-armed, and the protection
@@ -1261,6 +1286,25 @@ fn cancelable(base: Io) bool {
 
 fn threadOf(_: Io) u64 {
     return std.Thread.getCurrentId();
+}
+
+/// A simulation's calling task. Asked of it at each call: `io` is all these
+/// are given, and what wraps the simulation may be any `Io`.
+fn simulatedTask(base: Io) u64 {
+    const s = asking.ask(base).?; // safe: `init` found one beneath this base
+    return s.task(s.context);
+}
+
+fn simulatedBlocked(base: Io) bool {
+    const s = asking.ask(base).?; // safe: `init` found one beneath this base
+    return s.blocked(s.context);
+}
+
+/// Nothing to set around the bookkeeping: a simulated task's cancel is the
+/// simulation's, which no allocator's stack capture reaches (std's unwinder
+/// waits on its debug `Io`).
+fn leaveProtection(_: Io, _: Io.CancelProtection) Io.CancelProtection {
+    return .unblocked;
 }
 
 fn askBase(base: Io) bool {

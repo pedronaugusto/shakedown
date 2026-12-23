@@ -10,11 +10,20 @@ const Io = std.Io;
 /// Never written, and no wait is on it; a variable, so that its address is
 /// no other's.
 var word: u32 = 0;
-/// The context of the simulation that answered this thread's question.
-threadlocal var answered: ?*anyopaque = null;
+/// What a simulation says of itself: its context, and of the task that calls,
+/// which number it has among the simulation's and whether its cancel
+/// protection is blocked.
+pub const Simulation = struct {
+    context: *anyopaque,
+    task: *const fn (context: *anyopaque) u64,
+    blocked: *const fn (context: *anyopaque) bool,
+};
 
-/// The context of the simulation beneath `io`, as its `answer` gave it.
-pub fn ask(io: Io) ?*anyopaque {
+/// The simulation that answered this thread's question.
+threadlocal var answered: ?Simulation = null;
+
+/// The simulation beneath `io`, as it answered.
+pub fn ask(io: Io) ?Simulation {
     answered = null;
     defer answered = null;
     io.vtable.futexWake(io.userdata, &word, 1);
@@ -26,9 +35,9 @@ pub fn asked(ptr: *const u32) bool {
     return ptr == &word;
 }
 
-/// Answers a wake that is the question, for `context`: false for any other.
-pub fn answer(ptr: *const u32, context: *anyopaque) bool {
+/// Answers a wake that is the question, for `simulation`: false for any other.
+pub fn answer(ptr: *const u32, simulation: Simulation) bool {
     if (!asked(ptr)) return false;
-    answered = context;
+    answered = simulation;
     return true;
 }
