@@ -109,7 +109,9 @@ place the later stands. An older one never lands last on a disk: a cache holds
 one version of a sector, a page under writeback is not written again until that
 ends, an inode has one size, and a journal replays its transactions in order. A
 state with the older change alone is the one where the later is lost, and a
-barrier that both were written out before allows no such state.
+barrier that both were written out before allows no such state. A sync holds to
+the same: a name it made durable is not taken back by an earlier change of it
+that waits for another directory's sync.
 
 `everyCrash` recovers every state a crash may leave, and their number is a
 product: a file with five pending effects on one sector may have 32 contents,

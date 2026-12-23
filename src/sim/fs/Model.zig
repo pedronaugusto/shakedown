@@ -989,6 +989,7 @@ pub fn flushInode(fs: *Model, id: u32, kind: Flush) !void {
         try fs.persistPrerequisites(r.op);
         if (own_content) try fs.heal(r.op, 0, std.math.maxInt(u64)) else try fs.apply(r.op, null);
         r.synced = true;
+        try fs.supersede(r.op);
     }
     const n = &fs.root.nodes.items[id];
     n.disk.release(fs.gpa);
@@ -1014,6 +1015,38 @@ fn lies(fs: *Model) bool {
     const drawn = fs.source.chance(fs.options.faults.sync_lie_per_million);
     const forced = if (fs.lie_from) |from| ordinal >= from else false;
     return drawn or forced;
+}
+/// The names `op` changed are durable as it left them: an earlier change of
+/// one, pending since it is another directory's too, no longer says anything
+/// of it.
+fn supersede(fs: *Model, op: *const state.Op) !void {
+    if (op.effect != .entries) return;
+    const later = op.effect.entries;
+    for (fs.root.pending.items) |*earlier| {
+        if (earlier.synced or earlier.op.serial >= op.serial or earlier.op.effect != .entries) continue;
+        const e = earlier.op.effect.entries;
+        var left: @TypeOf(e) = .{ .changes = undefined, .len = 0, .data_inode = null };
+        for (e.changes[0..e.len]) |c| {
+            const over = for (later.changes[0..later.len]) |l| {
+                if (l.parent == c.parent and fs.sameName(l.name.bytes, c.name.bytes)) break true;
+            } else false;
+            if (over) continue;
+            left.changes[left.len] = c;
+            left.len += 1;
+            if (c.inode != null) left.data_inode = e.data_inode;
+        }
+        if (left.len == e.len) continue;
+        if (left.len == 0) {
+            earlier.synced = true;
+            continue;
+        }
+        // Snapshots share the record.
+        const own = try fs.gpa.create(state.Op);
+        own.* = .{ .serial = earlier.op.serial, .before = earlier.op.before, .effect = .{ .entries = left } };
+        for (left.changes[0..left.len]) |c| _ = c.name.retain();
+        earlier.op.release(fs.gpa);
+        earlier.op = own;
+    }
 }
 // Ordered metadata cannot become durable ahead of the data it publishes,
 // including when a directory sync forces it instead of a crash choosing it.
@@ -2026,6 +2059,40 @@ test "of two changes a crash keeps to one place the later stands" {
             try expect.equal(@as(u64, 20), fs.root.nodes.items[found].live.size);
         };
     }
+}
+
+test "a name a sync made durable is not taken back by an earlier change of it" {
+    var source: Source = try .init(std.testing.allocator, .{ .prng = 0 });
+    defer source.deinit();
+    const fs = try Model.init(std.testing.allocator, &source, .{});
+    defer fs.deinit();
+    for ([_][]const u8{ "from/a", "other/b" }) |path| try fs.write(path, "x");
+    try fs.mkdir("to");
+    const a = try fs.resolve(0, "from/a", true);
+    const b = try fs.resolve(0, "other/b", true);
+    try fs.rename(0, "other/b", 0, "to/name", false);
+    try fs.rename(0, "from/a", 0, "to/name", false);
+    const before = try fs.snapshot();
+    defer before.deinit();
+    // The second rename is `from`'s too, and the first is not.
+    try fs.flushInode(try fs.resolve(0, "from", true), .full);
+    var it = try fs.crashStates(64);
+    defer it.deinit();
+    var kept: [2]bool = @splat(false);
+    while (try it.next()) |snap| {
+        defer snap.deinit();
+        fs.restoreStorage(snap);
+        try expect.equal(a, try fs.resolve(0, "to/name", true));
+        // What the first did to `other` a crash may still keep or lose.
+        const left = fs.resolve(0, "other/b", true) catch null;
+        if (left) |id| try expect.equal(b, id);
+        kept[@intFromBool(left == null)] = true;
+    }
+    try std.testing.expect(kept[0] and kept[1]);
+    // The record before the sync is a snapshot's still.
+    fs.restoreStorage(before);
+    try fs.crash(.keep_all);
+    try expect.equal(a, try fs.resolve(0, "to/name", true));
 }
 
 test "the crash states are those of every subset the barriers allow, applied in the order issued" {

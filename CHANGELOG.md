@@ -22,6 +22,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Fixed
 
 - The crash states of the simulated disk apply what a crash keeps in the order it was issued, so of two changes to one sector, one file's length and bytes, its metadata or one name the later stands. They also put the older last, which no disk does: a file created with `truncate`, written, put behind a barrier and then named could be found empty. A sweep has fewer states for the same operation, and under a limit it reaches later ones it did not reach before.
+- A name that a sync of one directory made durable is not taken back after a crash by an earlier change of it that another directory's sync was still to persist.
 - Over std's Threaded, a cancel a task re-armed and the cancel protection it set end with the task. They stayed with its pool thread, so the next task there was cancelled though nothing cancelled it.
 - An await on a batch with a stalled operation goes to the base for the operations the base holds as pending (std's Threaded on Windows, Uring). It waited out its timeout, or for ever.
 - `everyFault` on a simulation calls `tearDown` after a run the simulation ended: a deadlock, a time limit, a stuck task, a call it does not model.
