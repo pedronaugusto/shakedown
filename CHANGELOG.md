@@ -24,6 +24,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `alloc.Quarantine` and `Sim.allocator` give a freed block's pages back on FreeBSD, NetBSD, OpenBSD, DragonFly and illumos too, where they kept their contents, in memory or in swap, until `deinit`.
 - `explore` with shared memory, the default, tries the choices below every order its preemption bound allows. A task that had been tried first at a choice was taken for searched when it came later, which a step that only blocks does not undo, so those runs were cut short of their choices and the search was called complete. A search may make more runs than it did.
 - `explore` returns `Nondeterministic` for a run that ends before the choice it was made to change, and for one offered another number of alternatives at a choice of more than `max_branch`. Both passed as a complete search.
+- A simulated file's streaming write moves the offset of every copy of its handle, as a read and a seek do: two children given one log in turn, or a parent that writes after one, wrote over each other.
 
 ## [0.9.0] - 2026-12-23
 

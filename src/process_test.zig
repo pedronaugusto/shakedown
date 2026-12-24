@@ -461,6 +461,17 @@ const Logging = struct {
         try expect.equal(Sim.Programs.Term{ .exited = 0 }, try child.wait(io));
     }
 
+    /// Two children in turn write to a log that stays open here.
+    fn appends(io: Io) !void {
+        const log = try Io.Dir.cwd().createFile(io, "log", .{});
+        defer log.close(io);
+        for ([_][]const u8{ "one", "two" }) |word| {
+            var child = try std.process.spawn(io, .{ .argv = &.{ "echo", word }, .stdout = .{ .file = log } });
+            try expect.equal(Sim.Programs.Term{ .exited = 0 }, try child.wait(io));
+        }
+        try log.writeStreamingAll(io, "end\n");
+    }
+
     fn twice(io: Io) !void {
         var child = try std.process.spawn(io, .{ .argv = &.{"upper"}, .stdin = .pipe, .stdout = .ignore, .stderr = .ignore });
         child.stdin.?.close(io);
@@ -476,6 +487,16 @@ test "a file handed to a child stays open there when the parent closes its own, 
     const log = try sim.fs().read(t.allocator, "log");
     defer t.allocator.free(log);
     try t.expectEqualStrings("log: hello\n", log);
+}
+
+test "what a child writes to a file moves the offset its parent and the next child go on from" {
+    const sim = try Sim.init(t.allocator, .{ .watchdog = null });
+    defer sim.deinit();
+    try sim.programs().register("echo", echo, .{});
+    try expect.equal(Sim.Outcome.finished, sim.run(Logging.appends, .{sim.io()}));
+    const log = try sim.fs().read(t.allocator, "log");
+    defer t.allocator.free(log);
+    try t.expectEqualStrings("one\ntwo\nend\n", log);
 }
 
 test "a wait for a child whose pipe was closed by hand is a double close" {

@@ -230,7 +230,7 @@ pub fn perform(fs: *Fs, op: Io.Operation) ?Io.Operation.Result {
         .file_write_streaming => |w| {
             const h = fs.handle(w.file.handle) catch |err| return .{ .file_write_streaming = mapped(Io.Operation.FileWriteStreaming.Error, err) };
             const n = writeVector(fs, w.file, w.header, w.data, w.splat, h.offset) catch |err| return .{ .file_write_streaming = mapped(Io.Operation.FileWriteStreaming.Error, err) };
-            h.offset += n;
+            fs.seek(w.file.handle, h.offset + n) catch |err| return .{ .file_write_streaming = mapped(Io.Operation.FileWriteStreaming.Error, err) };
             return .{ .file_write_streaming = n };
         },
         else => return null,
