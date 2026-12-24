@@ -578,6 +578,35 @@ test "a wait for a child that waits for its parent is a deadlock that names both
     try expect.equal(@as(usize, 2), reports.len);
 }
 
+fn leavesAWokenTask(event: *Io.Event, init: std.process.Init) !void {
+    const Waiter = struct {
+        fn wait(io: Io, e: *Io.Event) void {
+            e.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(60), .clock = .awake } }) catch {}; // the process ends first
+        }
+    };
+    _ = try init.io.concurrent(Waiter.wait, .{ init.io, event });
+    try init.io.sleep(.fromMilliseconds(1), .awake);
+    event.set(init.io);
+}
+
+const AfterLeaving = struct {
+    fn run(io: Io, never: *Io.Event) !void {
+        var child = try std.process.spawn(io, .{ .argv = &.{"leaves"} });
+        _ = try child.wait(io);
+        try never.wait(io);
+    }
+};
+
+test "a task a process leaves woken but not yet run takes its timeout with it" {
+    const sim = try Sim.init(t.allocator, .{ .watchdog = null, .schedule = .fifo, .max_time = .fromSeconds(10) });
+    defer sim.deinit();
+    var event: Io.Event = .unset;
+    var never: Io.Event = .unset;
+    try sim.programs().register("leaves", leavesAWokenTask, .{&event});
+    // Its timeout lies past `max_time`: were it still kept, the run would go on to it.
+    try t.expect(sim.run(AfterLeaving.run, .{ sim.io(), &never }) == .deadlock);
+}
+
 fn writeAfterClose(init: std.process.Init) !void {
     // Waits until the reader has gone, then writes into the broken pipe.
     try init.io.sleep(.fromSeconds(1), .awake);

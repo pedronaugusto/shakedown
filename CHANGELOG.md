@@ -46,6 +46,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A lost answer (`IoFault.fail_after`) on `groupConcurrent` is refused when it is set (`FaultNotApplicable`), as one on `concurrent` is: the task had started, and its caller, told it had not, ran the work a second time.
 - `shakedown-fuzz` keeps the whole name of a failing test that has an apostrophe in it. It cut the name there, so the finding was filed under the wrong name, where another could write over it, and its replay could run other tests.
 - `gen.float` and `gen.any` draw an `f16`, `f80`, `f128` or `c_longdouble`, and `gen.int` an `i1`: they did not compile for these.
+- A task that a simulated process leaves behind woken but not yet run takes its timeout with it. The run went on to that time, or ended as `time_limit` where it is a `deadlock`.
 
 ## [0.9.0] - 2026-12-23
 

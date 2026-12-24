@@ -1008,12 +1008,11 @@ pub fn drop(c: *Core, t: *Task) void {
         .done => return c.release(t),
         .running => unreachable, // unreachable: only the current task runs
         .ready => c.unready(t),
-        .parked => {
-            if (t.timer_armed) c.disarm(t);
-            if (t.futex_linked) c.unlink(t);
-        },
-        .deferred => {},
+        .parked, .deferred => {},
     }
+    // One woken and yet to run has both still: it lets go of them as it resumes.
+    if (t.timer_armed) c.disarm(t);
+    if (t.futex_linked) c.unlink(t);
     t.step(.abandon);
     c.live -= 1;
 }
