@@ -24,7 +24,7 @@ pub const Link = struct {
     buffer: u32 = 256 * 1024,
 };
 pub const Options = struct { default_link: Link = .{}, max_packets: u32 = 1024 };
-pub const Error = error{ OutOfMemory, SystemResources, AddressInUse, AddressUnavailable, ConnectionRefused, ConnectionResetByPeer, ConnectionTimedOut, SocketUnconnected, MessageOversize, UnsupportedSocketMode, InvalidLink, AccessDenied };
+pub const Error = error{ OutOfMemory, SystemResources, AddressInUse, AddressUnavailable, ConnectionRefused, ConnectionResetByPeer, ConnectionTimedOut, NetworkUnreachable, SocketUnconnected, MessageOversize, UnsupportedSocketMode, InvalidLink, AccessDenied };
 const State = struct { value: Link, held: bool = false, partitioned: bool = false, available: i64 = 0 };
 pub const Socket = struct {
     handle: Handle,
@@ -203,10 +203,25 @@ fn wildcard(a: Address) bool {
         .ip6 => |v| std.mem.allEqual(u8, &v.bytes, 0),
     };
 }
+fn loopback(a: Address) bool {
+    return sameIp(a, .{ .ip4 = .loopback(0) }) or sameIp(a, .{ .ip6 = .loopback(0) });
+}
 fn route(m: *Model, caller: NodeId, address_: Address) ?NodeId {
-    if (sameIp(address_, .{ .ip4 = .loopback(0) }) or sameIp(address_, .{ .ip6 = .loopback(0) })) return caller;
+    if (loopback(address_)) return caller;
     for (m.addresses.items) |a| if (sameIp(a.address, address_)) return a.node;
     return null;
+}
+/// The address, its port 0, that what `node` sends to `to` comes from where
+/// its socket names none: a loopback address's own, as a kernel has it, else
+/// the node's first of the same family. Null where it has none.
+fn sourceTo(m: *Model, node: NodeId, to: Address) ?Address {
+    const found: Address = if (loopback(to)) to else for (m.addresses.items) |a| {
+        if (a.node == node and std.meta.activeTag(a.address) == std.meta.activeTag(to)) break a.address;
+    } else return null;
+    return switch (found) {
+        .ip4 => |a| .{ .ip4 = .{ .bytes = a.bytes, .port = 0 } },
+        .ip6 => |a| .{ .ip6 = .{ .bytes = a.bytes, .port = 0 } },
+    };
 }
 pub fn validate(value: Link) error{InvalidLink}!void {
     if (value.loss_per_million > 1000000 or value.duplicate_per_million > 1000000 or value.reorder_per_million > 1000000 or value.buffer == 0 or value.bandwidth == 0) return error.InvalidLink;
@@ -467,14 +482,7 @@ pub fn pair(m: *Model, a: NodeId, b: NodeId, local: bool) Error![2]*Socket {
 }
 pub fn connect(m: *Model, node: NodeId, addr: Address) Error!*Socket {
     const destination = m.route(node, addr) orelse return error.ConnectionRefused;
-    // A connection to a loopback address comes from that loopback address,
-    // as a kernel's does, not from the node's own.
-    const source: ?Address = if (sameIp(addr, .{ .ip4 = .loopback(0) }))
-        .{ .ip4 = .loopback(0) }
-    else if (sameIp(addr, .{ .ip6 = .loopback(0) }))
-        .{ .ip6 = .loopback(0) }
-    else
-        null;
+    const source = m.sourceTo(node, addr) orelse return error.NetworkUnreachable;
     return m.connectFrom(node, destination, .{ .address = addr }, source, false);
 }
 /// A stream connect from `local`, bound first as a kernel binds a socket
@@ -490,7 +498,7 @@ pub fn connectBound(m: *Model, node: NodeId, addr: Address, local: Address, reus
     const destination = m.route(node, addr) orelse return error.ConnectionRefused;
     var source = local;
     if (wildcard(local)) {
-        source = if (sameIp(addr, .{ .ip4 = .loopback(0) })) .{ .ip4 = .loopback(0) } else if (sameIp(addr, .{ .ip6 = .loopback(0) })) .{ .ip6 = .loopback(0) } else m.address(node);
+        source = m.sourceTo(node, addr) orelse return error.NetworkUnreachable;
         source.setPort(local.getPort());
     }
     if (source.getPort() == 0) {
@@ -630,8 +638,8 @@ const Gathered = struct {
         return n;
     }
 };
-/// Sends the first `len` bytes of `gathered`.
-fn enqueue(m: *Model, sender: *Socket, receiver: *Socket, gathered: Gathered, len: usize, kind: @FieldType(Packet, "kind")) Error!void {
+/// Sends the first `len` bytes of `gathered`, as from `source`.
+fn enqueue(m: *Model, sender: *Socket, receiver: *Socket, source: Address, gathered: Gathered, len: usize, kind: @FieldType(Packet, "kind")) Error!void {
     const p = try m.packet();
     errdefer m.recycle(p);
     const state = m.links.getPtr(key(sender.node, receiver.node)).?;
@@ -657,11 +665,7 @@ fn enqueue(m: *Model, sender: *Socket, receiver: *Socket, gathered: Gathered, le
         receiver.last_delivery = at;
         receiver.reserved += len;
     }
-    p.* = .{ .from = sender.handle, .to = receiver.handle, .source = blk: {
-        var source = if (wildcard(sender.address)) m.address(sender.node) else sender.address;
-        source.setPort(sender.address.getPort());
-        break :blk source;
-    }, .a = sender.node, .b = receiver.node, .kind = kind, .at = at, .born = born, .delivery = at, .lost = again >= expiry, .seq = m.sequence, .len = len, .data = p.data };
+    p.* = .{ .from = sender.handle, .to = receiver.handle, .source = source, .a = sender.node, .b = receiver.node, .kind = kind, .at = at, .born = born, .delivery = at, .lost = again >= expiry, .seq = m.sequence, .len = len, .data = p.data };
     _ = gathered.fill(p.data[0..len]);
     if (!sender.local and (state.held or state.partitioned)) m.adjust(p);
     try m.queue.push(m.gpa, p); // packet reserved the capacity
@@ -700,7 +704,7 @@ pub fn writeVector(m: *Model, s: *Socket, header: []const u8, data: []const []co
     const available = capacity -| (to.len + to.reserved);
     if (available == 0 and wanted != 0) return null;
     const n = @min(wanted, available);
-    if (n != 0) m.enqueue(s, to, gathered, n, .stream) catch |err| switch (err) {
+    if (n != 0) m.enqueue(s, to, s.address, gathered, n, .stream) catch |err| switch (err) {
         error.SystemResources => if (to.reserved != 0) return null else return err,
         else => return err,
     };
@@ -728,25 +732,30 @@ pub fn read(m: *Model, s: *Socket, out: []u8) Error!?usize {
 pub fn send(m: *Model, s: *Socket, addr: Address, bytes: []const u8) Error!void {
     if (s.kind != .datagram or s.send_closed) return error.SocketUnconnected;
     if (bytes.len > 65535) return error.MessageOversize;
-    if (addr == .ip4 and std.mem.allEqual(u8, &addr.ip4.bytes, 255)) {
-        if (!s.allow_broadcast) return error.AccessDenied;
+    const broadcast = addr == .ip4 and std.mem.allEqual(u8, &addr.ip4.bytes, 255);
+    if (broadcast and !s.allow_broadcast) return error.AccessDenied;
+    // UDP has no delivery guarantee: what no address of the node can send,
+    // and what nobody receives, is lost.
+    var source = if (wildcard(s.address)) m.sourceTo(s.node, addr) orelse return else s.address;
+    source.setPort(s.address.getPort());
+    if (broadcast) {
         // Allocation order is stable across OS handle widths; hash-table order is not.
         for (m.owned.items) |receiver| {
             if (m.sockets.get(receiver.handle) != receiver or receiver.kind != .datagram or receiver.address != .ip4 or receiver.address.getPort() != addr.getPort()) continue;
-            try m.sendTo(s, receiver, bytes);
+            try m.sendTo(s, receiver, source, bytes);
         }
         return;
     }
-    const destination = m.route(s.node, addr) orelse return; // UDP has no delivery guarantee
+    const destination = m.route(s.node, addr) orelse return;
     const receiver = m.bound(destination, addr, .datagram) orelse return;
-    try m.sendTo(s, receiver, bytes);
+    try m.sendTo(s, receiver, source, bytes);
 }
-fn sendTo(m: *Model, sender: *Socket, receiver: *Socket, bytes: []const u8) Error!void {
+fn sendTo(m: *Model, sender: *Socket, receiver: *Socket, source: Address, bytes: []const u8) Error!void {
     const l = m.links.getPtr(key(sender.node, receiver.node)).?.value;
     if (m.chance(l.loss_per_million)) return;
-    try m.enqueue(sender, receiver, .{ .header = bytes }, bytes.len, .datagram);
+    try m.enqueue(sender, receiver, source, .{ .header = bytes }, bytes.len, .datagram);
     if (m.chance(l.duplicate_per_million)) {
-        m.enqueue(sender, receiver, .{ .header = bytes }, bytes.len, .datagram) catch |err| switch (err) {
+        m.enqueue(sender, receiver, source, .{ .header = bytes }, bytes.len, .datagram) catch |err| switch (err) {
             error.SystemResources => {}, // every packet in flight: the duplicate is not sent
             else => return err,
         };

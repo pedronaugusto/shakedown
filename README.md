@@ -789,7 +789,10 @@ registration is explicit with `sim.net().dns("service.test", node)`. Hand
 TCP, UDP, Unix sockets and stream socket pairs use no kernel network resources.
 A Unix socket's path is a file on the calling node's disk, which stays when its
 listener closes: listening there again is `AddressInUse` until it is deleted.
-Unix paths and loopback addresses belong to the calling node. IPv4 and IPv6
+Unix paths and loopback addresses belong to the calling node. What is sent from
+no address in particular comes from the loopback address it goes to, else from
+the node's first address of the destination's family; a node with none of that
+family fails a connect with `NetworkUnreachable`. IPv4 and IPv6
 bindings are separate; requesting a dual-stack UDP binding returns
 `OptionUnsupported`. Interface queries return `InterfaceNotFound`.
 

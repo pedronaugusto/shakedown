@@ -407,6 +407,62 @@ test "Sim.socketsOf shares a bound port only where both binds share it, and neve
     try finished(sim.run(Work.run, .{sim.io()}));
 }
 
+test "Net what a socket bound to every address sends comes from the address its destination is reached from" {
+    const sim = try Sim.init(t.allocator, .{ .watchdog = null });
+    defer sim.deinit();
+    const plain = try sim.node("plain", .{});
+    const near = try sim.node("near", .{ .addresses = &.{ try .parse("10.8.0.1", 0), try .parse("fd00::1", 0) } });
+    const far = try sim.node("far", .{ .addresses = &.{ try .parse("10.8.0.2", 0), try .parse("fd00::2", 0) } });
+    const Work = struct {
+        fn receive(io: Io, socket: Io.net.Socket, buf: []u8) !Io.net.IncomingMessage {
+            var messages = [_]Io.net.IncomingMessage{.init};
+            const err, const count = (try io.operateTimeout(.{ .net_receive = .{ .socket_handle = socket.handle, .message_buffer = &messages, .data_buffer = buf, .flags = .{} } }, timeout(std.time.ns_per_s))).net_receive;
+            if (err) |e| return e;
+            try expect.equal(1, count);
+            return messages[0];
+        }
+        /// The server, bound to `on`, is asked at `to`, and answers where the
+        /// question came from: an address of `client`'s.
+        fn echo(asking: Io, answering: Io, on: []const u8, to: []const u8, any: []const u8, client: []const u8) !void {
+            const server = try (try Io.net.IpAddress.parse(on, 9000)).bind(answering, .{ .mode = .dgram });
+            defer server.close(answering);
+            const asker = try (try Io.net.IpAddress.parse(any, 0)).bind(asking, .{ .mode = .dgram });
+            defer asker.close(asking);
+            const asked = try Io.net.IpAddress.parse(to, 9000);
+            try asker.send(asking, &asked, "q");
+            var buf: [1]u8 = undefined;
+            const question = try receive(answering, server, &buf);
+            try t.expect(question.from.eql(&try .parse(client, asker.address.getPort())));
+            try server.send(answering, &question.from, "a");
+            // From where it asked, as a resolver checks.
+            try t.expect((try receive(asking, asker, &buf)).from.eql(&asked));
+        }
+        fn run(lone: Io, left: Io, right: Io) !void {
+            try echo(lone, lone, "::1", "::1", "::", "::1");
+            try echo(lone, lone, "0.0.0.0", "127.0.0.1", "0.0.0.0", "127.0.0.1");
+            try echo(left, right, "::", "fd00::2", "::", "fd00::1");
+            try echo(left, right, "0.0.0.0", "10.8.0.2", "0.0.0.0", "10.8.0.1");
+
+            const six = try Io.net.IpAddress.parse("fd00::2", 80);
+            var listener = try six.listen(right, .{});
+            defer listener.deinit(right);
+            for ([_]bool{ false, true }) |bound| {
+                const socket = if (bound)
+                    try Sim.socketsOf(left).?.connect(&six, .{ .local = try .parse("::", 5000) })
+                else
+                    (try six.connect(left, .{ .mode = .stream })).socket;
+                defer socket.close(left);
+                const accepted = try listener.accept(right);
+                defer accepted.close(right);
+                try t.expect(accepted.socket.address.eql(&try .parse("fd00::1", socket.address.getPort())));
+            }
+            // A node with no address of the family has no way there.
+            try expect.failure(error.NetworkUnreachable, six.connect(lone, .{ .mode = .stream }));
+        }
+    };
+    try finished(sim.run(Work.run, .{ plain.io(), near.io(), far.io() }));
+}
+
 test "Sim.socketsOf's bound connect ends at its timeout where the handshake does not come back" {
     const sim = try Sim.init(t.allocator, .{ .watchdog = null, .schedule = .fifo });
     defer sim.deinit();
