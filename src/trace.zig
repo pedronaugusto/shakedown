@@ -184,9 +184,9 @@ pub fn Trace(comptime Event: type) type {
             return t.entries.items;
         }
 
-        /// The kept records, oldest first: every one for `.all`, the newest
-        /// n for `.last`, none for `.off`. Under one task this is step
-        /// order; tasks on a threaded base append as their calls return.
+        /// The kept records, oldest first: every one for `.all`, the newest n
+        /// for `.last` and `.window`, none for `.off`. Under one task this is
+        /// step order; tasks on a threaded base append as their calls return.
         pub fn records(t: *const Self) []const Record {
             return switch (t.mode) {
                 .off => &.{},
