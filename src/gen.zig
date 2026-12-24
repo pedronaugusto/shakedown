@@ -44,6 +44,7 @@ fn Unsigned(comptime bits: u16) type {
 /// minimum.
 fn signed(comptime T: type, raw: Unsigned(@typeInfo(T).int.bits)) T {
     if (raw == std.math.maxInt(@TypeOf(raw))) return std.math.minInt(T);
+    if (comptime @typeInfo(T).int.bits == 1) return 0; // an i1 is 0 or -1, its minimum
     if (raw % 2 == 1) return @intCast((raw >> 1) + 1);
     return -@as(T, @intCast(raw >> 1));
 }
@@ -85,13 +86,19 @@ fn fromOffset(comptime T: type, towards: T, up: u64, down: u64, offset: u64) T {
 pub fn float(s: *Source, comptime T: type) T {
     const mark = s.begin();
     defer s.end(mark);
-    const top = std.math.maxInt(u64);
-    const choice = s.integer(top);
     const specials = comptime edgeFloats(T);
-    if (choice > top - @as(u64, specials.len)) return specials[@intCast(top - choice)];
+    // The integers end where the type's do: an f16's at 65504.
+    const exponent = comptime std.math.floatExponentMax(T);
+    const wholes: u64 = comptime if (exponent < 63)
+        2 * ((1 << (exponent + 1)) - (1 << (exponent - std.math.floatFractionalBits(T))))
+    else
+        std.math.maxInt(u64) - specials.len;
+    const top = wholes + specials.len;
+    const choice = s.integer(top);
+    if (choice > wholes) return specials[@intCast(top - choice)];
     const whole: T = @floatFromInt(signed(i64, choice));
     const halvings = s.integer(@min(std.math.floatMantissaBits(T), 63));
-    return whole / std.math.pow(T, 2, @floatFromInt(halvings));
+    return std.math.ldexp(whole, -@as(i32, @intCast(halvings)));
 }
 pub fn boolean(s: *Source) bool {
     return s.below(1) == 1;
@@ -446,6 +453,24 @@ test "signed values come positive first, and every value comes from one choice" 
         seen[@as(u8, @bitCast(v))] = true;
     }
     for (seen) |s| try std.testing.expect(s);
+}
+
+test "every type of integer and float is drawn, its largest and its edges among the choices" {
+    try expect.equal(@as(i1, 0), signed(i1, 0));
+    try expect.equal(@as(i1, -1), signed(i1, 1));
+    inline for (.{ f16, f32, f64, f80, f128, c_longdouble }) |T| {
+        // The third integer, -1, halved twice; then NaN, the last choice.
+        const edges = comptime edgeFloats(T);
+        const last: u64 = if (T == f16) 2 * 65504 + edges.len else std.math.maxInt(u64);
+        var s: Source = try .init(std.testing.allocator, .{ .replay = &.{ 2, 2, last } });
+        defer s.deinit();
+        try std.testing.expect(float(&s, T) == -0.25);
+        try std.testing.expect(std.math.isNan(float(&s, T)));
+        try expect.equal(@as(i1, 0), int(&s, i1));
+    }
+    var s: Source = try .init(std.testing.allocator, .{ .replay = &.{ 2 * 65504 - 1, 0 } });
+    defer s.deinit();
+    try std.testing.expect(float(&s, f16) == std.math.floatMax(f16));
 }
 
 test "a zero tape draws the simplest value of every kind" {
