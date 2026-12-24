@@ -121,7 +121,9 @@ pending effects are divided into groups that neither conflict with nor wait for
 each other: the names, with whatever a barrier or ordered metadata ties to them,
 and each file's bytes and metadata. The outcomes of a group are found as the
 states of the whole disk are, by every subset the barriers allow, so
-what a file may hold is never guessed at. Then, in each tree the names may leave,
+what a file may hold is never guessed at. The trees the names may leave are found
+first, so an outcome is classed as it is found, and only the first of a class at
+every path is held. Then, in each tree,
 a group's outcomes that are of one class at the path the file has there are
 merged, and the product is taken. Merging before the product is what makes the
 sweep possible; merging per file, never per disk, is what keeps a whole older

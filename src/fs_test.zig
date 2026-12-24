@@ -572,9 +572,7 @@ fn digestOf(build: *const fn (*Sim.Fs) anyerror!void) !u128 {
     try build(sim.fs());
     const snap = try sim.fs().snapshot();
     defer snap.deinit();
-    var images: Sim.Fs.ImageDigests = .init(t.allocator);
-    defer images.deinit();
-    return snap.digest(&images);
+    return snap.digest();
 }
 
 test "Fs snapshot digests name a tree, not the history or inode numbers that made it" {

@@ -171,8 +171,6 @@ test "the states of a context that classes no bytes are every state the disk cou
 
         tied += @intFromBool(tiesRoot(fs));
 
-        var images: Model.ImageDigests = .init(gpa);
-        defer images.deinit();
         var wanted: Digests = .empty;
         defer wanted.deinit(gpa);
         var apart: Digests = .empty;
@@ -183,17 +181,17 @@ test "the states of a context that classes no bytes are every state the disk cou
         defer every.deinit();
         while (try every.next()) |snap| {
             defer snap.deinit();
-            const digest = try snap.digest(&images);
+            const digest = try snap.digest();
             try wanted.put(gpa, digest, {});
             try apart.put(gpa, byInode(snap, digest), {});
             linked += @intFromBool(hasLinked(snap));
             var contents = try standing(gpa, snap);
             defer contents.deinit(gpa);
-            try merged.put(gpa, try snap.digestAs(&images, &contents), {});
+            try merged.put(gpa, try snap.digestAs(&contents), {});
         }
 
         const alone: Alone = .{};
-        var states: ClassedStates(*const Alone) = try .init(fs, &alone, &images, std.math.maxInt(u32));
+        var states: ClassedStates(*const Alone) = try .init(fs, &alone, std.math.maxInt(u32));
         defer states.deinit();
         var found = try digests(gpa, &states);
         defer found.deinit(gpa);
@@ -202,7 +200,7 @@ test "the states of a context that classes no bytes are every state the disk cou
         try expect.equal(@as(u64, apart.count()), states.unmerged);
 
         const sorted: Sorted = .{};
-        var classed: ClassedStates(*const Sorted) = try .init(fs, &sorted, &images, std.math.maxInt(u32));
+        var classed: ClassedStates(*const Sorted) = try .init(fs, &sorted, std.math.maxInt(u32));
         defer classed.deinit();
         var kept = try digests(gpa, &classed);
         defer kept.deinit(gpa);
@@ -223,10 +221,8 @@ test "the root's own times are told apart where a barrier ties them to its names
     _ = try fs.openOrCreate(0, "b", .default_file, false);
     try fs.flushInode(0, .barrier);
     _ = try fs.openOrCreate(0, "c", .default_file, false);
-    var images: Model.ImageDigests = .init(gpa);
-    defer images.deinit();
     const alone: Alone = .{};
-    var states: ClassedStates(*const Alone) = try .init(fs, &alone, &images, 64);
+    var states: ClassedStates(*const Alone) = try .init(fs, &alone, 64);
     defer states.deinit();
     var found = try digests(gpa, &states);
     defer found.deinit(gpa);
@@ -254,16 +250,79 @@ test "a file with two paths, or with a sector that cannot be read, is not classe
         try fs.flushInode(0, .full);
         if (damage == .unreadable) try fs.failReads("a", 4, 2);
         _ = try fs.put(try fs.resolve(0, "a", true), 0, "new!");
-        var images: Model.ImageDigests = .init(gpa);
-        defer images.deinit();
         const one: One = .{};
-        var states: ClassedStates(*const One) = try .init(fs, &one, &images, 64);
+        var states: ClassedStates(*const One) = try .init(fs, &one, 64);
         defer states.deinit();
         var found = try digests(gpa, &states);
         defer found.deinit(gpa);
         try expect.equal(@as(u32, if (damage == .none) 1 else 4), found.count());
         try expect.equal(@as(u64, 4), states.unmerged);
     }
+}
+
+/// A disk with one write pending, of so many sectors, whose file is of one
+/// class whatever it holds.
+const Rewritten = struct {
+    fs: *Model = undefined,
+    source: Source = undefined,
+
+    pub fn class(_: *const Rewritten, _: []const u8, _: []const u8) !?u64 {
+        return 0;
+    }
+    fn setUp(s: *Rewritten, gpa: std.mem.Allocator, sectors: u32) !void {
+        s.source = try .init(gpa, .{ .prng = 0 });
+        errdefer s.source.deinit();
+        s.fs = try Model.init(gpa, &s.source, .{});
+        errdefer s.fs.deinit();
+        try s.fs.write("index", "");
+        var bytes: [16 * 512]u8 = undefined;
+        for (&bytes, 0..) |*b, i| b.* = @intCast(1 + i / 512);
+        _ = try s.fs.put(try s.fs.resolve(0, "index", true), 0, bytes[0 .. sectors * 512]);
+    }
+    fn deinit(s: *Rewritten) void {
+        s.fs.deinit();
+        s.source.deinit();
+    }
+};
+
+test "outcomes of one class are not held, however many there are" {
+    const sectors = 12;
+    var counting: shakedown.alloc.Counting = .init(t.allocator);
+    const gpa = counting.allocator();
+    var ctx: Rewritten = .{};
+    try ctx.setUp(gpa, sectors);
+    defer ctx.deinit();
+    var states: ClassedStates(*const Rewritten) = try .init(ctx.fs, &ctx, 257);
+    defer states.deinit();
+    var found = try digests(gpa, &states);
+    defer found.deinit(gpa);
+    try expect.equal(@as(u32, 1), found.count());
+    try expect.equal(@as(u64, 1 << sectors), states.unmerged);
+    // Each has a page of its own: all of them at once are past this.
+    try t.expect(counting.peak_bytes < (1 << sectors) * 4096);
+}
+
+/// As many states as asked for, a power of two: every one that a crash may
+/// leave of one write.
+const Enumerated = struct {
+    ctx: Rewritten = .{},
+
+    pub fn setUp(s: *Enumerated, gpa: std.mem.Allocator, n: usize) !void {
+        try s.ctx.setUp(gpa, std.math.log2_int(usize, n));
+    }
+    pub fn run(s: *Enumerated, _: std.mem.Allocator) !void {
+        var states = try s.ctx.fs.crashStates(std.math.maxInt(u32));
+        defer states.deinit();
+        while (try states.next()) |snap| snap.deinit();
+    }
+    pub fn tearDown(s: *Enumerated, _: std.mem.Allocator) void {
+        s.ctx.deinit();
+    }
+};
+
+test "the states of a crash cost in proportion to their number" {
+    var ctx: Enumerated = .{};
+    _ = try shakedown.expectGrowth(t.allocator, t.io, &ctx, .{ .n = 1 << 9, .samples = 2, .max_doublings = 0 });
 }
 
 /// A log of numbered lines beside an index of it that says how long the log

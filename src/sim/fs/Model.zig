@@ -1251,15 +1251,13 @@ pub const Snapshot = struct {
     /// damage. Inodes no path reaches are left out; after a crash no handle
     /// is left to reach them. Two trees with one digest look the same to
     /// every call a recovery can make. A 128-bit hash, two 64-bit halves.
-    /// An image `images` holds is not hashed again, so the states of one
-    /// crash point, which share every file a state did not change, hash
-    /// each file once.
-    pub fn digest(snap: Snapshot, images: *ImageDigests) error{OutOfMemory}!u128 {
-        return snap.digestAs(images, null);
+    /// Trees that share a file's image hash its bytes once.
+    pub fn digest(snap: Snapshot) error{OutOfMemory}!u128 {
+        return snap.digestAs(null);
     }
 
     /// `digest`, with what `contents` holds for an inode in place of its bytes' digest.
-    pub fn digestAs(snap: Snapshot, images: *ImageDigests, contents: ?*const Contents) error{OutOfMemory}!u128 {
+    pub fn digestAs(snap: Snapshot, contents: ?*const Contents) error{OutOfMemory}!u128 {
         const tree = snap.root;
         const entries = tree.entries.items;
         // Entries by parent, then name: each directory's children are one
@@ -1284,31 +1282,29 @@ pub const Snapshot = struct {
         const order = try snap.gpa.alloc(u32, tree.nodes.items.len);
         defer snap.gpa.free(order);
         @memset(order, std.math.maxInt(u32));
-        var w: Walk = .{ .snap = snap, .images = images, .contents = contents, .sorted = sorted, .first = first, .order = order };
+        var w: Walk = .{ .snap = snap, .contents = contents, .sorted = sorted, .first = first, .order = order };
         order[0] = 0;
-        try w.node(0);
-        try w.directory(0);
+        w.node(0);
+        w.directory(0);
         return w.h.final();
+    }
+
+    /// The bad ranges of `inode` into `h`, in offset order, then where they end.
+    pub fn badRanges(snap: Snapshot, inode: u32, h: *Digest) void {
+        for (snap.root.unreadable.items) |u| if (u.inode == inode) {
+            h.update(std.mem.asBytes(&u.start));
+            h.update(std.mem.asBytes(&u.len));
+        };
+        h.update(&.{0xff});
     }
 
     /// What stands for an inode's bytes in `digestAs`, by inode.
     pub const Contents = std.AutoHashMapUnmanaged(u32, u128);
 
-    pub const Digest = struct {
-        a: std.hash.Wyhash = .init(0x5348_414b_4544_4f57),
-        b: std.hash.Wyhash = .init(0x4352_4153_4853_5441),
-        pub fn update(d: *Digest, bytes: []const u8) void {
-            d.a.update(bytes);
-            d.b.update(bytes);
-        }
-        pub fn final(d: *Digest) u128 {
-            return (@as(u128, d.a.final()) << 64) | d.b.final();
-        }
-    };
+    pub const Digest = Image.Digest;
 
     const Walk = struct {
         snap: Snapshot,
-        images: *ImageDigests,
         contents: ?*const Contents,
         sorted: []const u32,
         first: []const u32,
@@ -1316,7 +1312,7 @@ pub const Snapshot = struct {
         reached: u32 = 1,
         h: Digest = .{},
 
-        fn directory(w: *Walk, dir: u32) error{OutOfMemory}!void {
+        fn directory(w: *Walk, dir: u32) void {
             const entries = w.snap.root.entries.items;
             for (w.sorted[w.first[dir]..w.first[dir + 1]]) |index| {
                 const e = entries[index];
@@ -1331,117 +1327,79 @@ pub const Snapshot = struct {
                 w.h.update(std.mem.asBytes(&w.order[e.inode]));
                 if (!new) continue;
                 const n = w.snap.root.nodes.items[e.inode];
-                try w.node(e.inode);
-                if (n.kind == .directory) try w.directory(e.inode);
+                w.node(e.inode);
+                if (n.kind == .directory) w.directory(e.inode);
             }
             // Where this directory's entries end.
             w.h.update(&.{0xff});
         }
 
-        fn node(w: *Walk, id: u32) error{OutOfMemory}!void {
+        fn node(w: *Walk, id: u32) void {
             const n = w.snap.root.nodes.items[id];
             w.h.update(std.mem.asBytes(&n.kind));
-            std.hash.autoHash(&w.h.a, n.meta);
-            std.hash.autoHash(&w.h.b, n.meta);
-            // Its bad ranges, in offset order, then where they end.
-            for (w.snap.root.unreadable.items) |u| if (u.inode == id) {
-                w.h.update(std.mem.asBytes(&u.start));
-                w.h.update(std.mem.asBytes(&u.len));
-            };
-            w.h.update(&.{0xff});
+            w.h.add(n.meta);
+            w.snap.badRanges(id, &w.h);
             const target = if (n.target) |t| t.bytes else "";
             w.h.update(std.mem.asBytes(&target.len));
             w.h.update(target);
             const stands = if (w.contents) |c| c.get(id) else null;
-            const bytes = stands orelse try w.images.of(n.live);
+            const bytes = stands orelse n.live.digest();
             w.h.update(std.mem.asBytes(&bytes));
         }
     };
 };
 
-/// The digests of the file images one crash point's states hold, for
-/// `Snapshot.digest`. Each image is held until `deinit`, so no other
-/// image can be made at its address while its digest is kept.
-pub const ImageDigests = struct {
-    gpa: Allocator,
-    held: std.AutoHashMapUnmanaged(*Image, u128) = .empty,
-
-    pub fn init(gpa: Allocator) ImageDigests {
-        return .{ .gpa = gpa };
-    }
-
-    pub fn deinit(d: *ImageDigests) void {
-        var it = d.held.keyIterator();
-        while (it.next()) |image| image.*.release(d.gpa);
-        d.held.deinit(d.gpa);
-    }
-
-    pub fn of(d: *ImageDigests, image: *Image) error{OutOfMemory}!u128 {
-        const slot = try d.held.getOrPut(d.gpa, image);
-        if (slot.found_existing) return slot.value_ptr.*;
-        var h: Snapshot.Digest = .{};
-        image.hashInto(&h);
-        slot.value_ptr.* = h.final();
-        _ = image.retain();
-        return slot.value_ptr.*;
-    }
-};
 /// The whole storage state's identity as it stands: each node (kind, live and disk images,
 /// metadata on both sides, target, misdirection, medium), the live and the disk entries in
 /// their order, each pending record (what it persists, its serial and barrier, how far it has
 /// gone), the bad ranges and the counters. `crashStates` reads nothing else, so two models with
 /// one digest give the same crash states: `everyCrash` skips a point whose digest is the
-/// previous point's. Live fields are hashed too, which only skips less. A 128-bit hash; an
-/// image `images` holds is not hashed again.
-pub fn stateDigest(fs: *const Model, images: *ImageDigests) error{OutOfMemory}!u128 {
+/// previous point's. Live fields are hashed too, which only skips less. A 128-bit hash.
+pub fn stateDigest(fs: *const Model) u128 {
     const s = fs.root;
     var h: Snapshot.Digest = .{};
     const H = struct {
-        fn of(d: *Snapshot.Digest, value: anytype) void {
-            std.hash.autoHash(&d.a, value);
-            std.hash.autoHash(&d.b, value);
-        }
         fn bytes(d: *Snapshot.Digest, b: []const u8) void {
-            of(d, b.len);
+            d.add(b.len);
             d.update(b);
         }
         fn entries(d: *Snapshot.Digest, list: []const Entry) void {
-            of(d, list.len);
+            d.add(list.len);
             for (list) |e| {
-                of(d, .{ e.parent, e.inode, e.cookie });
+                d.add(.{ e.parent, e.inode, e.cookie });
                 bytes(d, e.name.bytes);
             }
         }
     };
-    H.of(&h, .{ s.serial, s.barrier, s.cookies, s.nodes.items.len });
+    h.add(.{ s.serial, s.barrier, s.cookies, s.nodes.items.len });
     for (s.nodes.items) |n| {
-        H.of(&h, .{ n.kind, n.meta, n.disk_meta, n.misdirect, n.medium != null, n.target != null });
-        H.of(&h, .{ try images.of(n.live), try images.of(n.disk) });
-        if (n.medium) |m| H.of(&h, try images.of(m));
+        h.add(.{ n.kind, n.meta, n.disk_meta, n.misdirect, n.medium != null, n.target != null });
+        h.add(.{ n.live.digest(), n.disk.digest() });
+        if (n.medium) |m| h.add(m.digest());
         if (n.target) |t| H.bytes(&h, t.bytes);
     }
     H.entries(&h, s.entries.items);
     H.entries(&h, s.disk_entries.items);
-    H.of(&h, s.pending.items.len);
+    h.add(s.pending.items.len);
     for (s.pending.items) |r| {
-        H.of(&h, .{ r.synced, r.written, r.ordered, r.op.serial, r.op.before, std.meta.activeTag(r.op.effect) });
+        h.add(.{ r.synced, r.written, r.ordered, r.op.serial, r.op.before, std.meta.activeTag(r.op.effect) });
         switch (r.op.effect) {
-            .write => |w| H.of(&h, .{ w.inode, w.offset, w.len, try images.of(w.image) }),
-            .length => |l| H.of(&h, .{ l.inode, try images.of(l.image) }),
-            .metadata => |m| H.of(&h, .{ m.inode, m.meta }),
+            .write => |w| h.add(.{ w.inode, w.offset, w.len, w.image.digest() }),
+            .length => |l| h.add(.{ l.inode, l.image.digest() }),
+            .metadata => |m| h.add(.{ m.inode, m.meta }),
             .entries => |e| {
-                H.of(&h, .{ e.len, e.data_inode });
+                h.add(.{ e.len, e.data_inode });
                 for (e.changes[0..e.len]) |c| {
-                    H.of(&h, .{ c.parent, c.inode });
+                    h.add(.{ c.parent, c.inode });
                     H.bytes(&h, c.name.bytes);
                 }
             },
         }
     }
-    H.of(&h, s.unreadable.items.len);
-    for (s.unreadable.items) |u| H.of(&h, .{ u.inode, u.start, u.len });
-    H.of(&h, s.damaged.items.len);
-    for (s.damaged.items) |u| H.of(&h, u);
+    h.add(s.unreadable.items.len);
+    for (s.unreadable.items) |u| h.add(.{ u.inode, u.start, u.len });
+    h.add(s.damaged.items.len);
+    for (s.damaged.items) |u| h.add(u);
     return h.final();
 }
 
@@ -1508,24 +1466,32 @@ const CrashSearch = struct {
     subsets: std.ArrayList(Subset) = .empty,
     at: usize = 0,
     unit: usize = 0,
-    /// Every tree found, and the last subset that leaves it.
-    seen: std.ArrayList(Snapshot) = .empty,
-    newest: std.ArrayList(usize) = .empty,
+    /// Every tree found, and the index of each by its digest.
+    trees: std.ArrayList(Tree) = .empty,
+    known: std.AutoHashMapUnmanaged(u128, usize) = .empty,
 
+    const Tree = struct {
+        /// The last subset that leaves it.
+        newest: usize,
+        /// The subsets that leave it and are still to be gone on from, and the
+        /// tree itself while there are any.
+        waiting: usize = 0,
+        snap: ?Snapshot = null,
+    };
     const Subset = struct {
         /// Of `units`, which are in the order they were issued.
         has: std.bit_set.Dynamic,
         /// The first unit past the last it has.
         from: usize,
-        /// The index in `seen` of what it leaves.
+        /// The index in `trees` of what it leaves.
         tree: usize,
         /// Another subset that leaves the same.
         other: ?usize,
     };
     pub fn deinit(it: *CrashSearch) void {
-        for (it.seen.items) |snap| snap.deinit();
-        it.seen.deinit(it.fs.gpa);
-        it.newest.deinit(it.fs.gpa);
+        for (it.trees.items) |tree| if (tree.snap) |snap| snap.deinit();
+        it.trees.deinit(it.fs.gpa);
+        it.known.deinit(it.fs.gpa);
         for (it.subsets.items) |*s| s.has.deinit(it.fs.gpa);
         it.subsets.deinit(it.fs.gpa);
         it.before.deinit();
@@ -1541,7 +1507,7 @@ const CrashSearch = struct {
     /// every unit that `has` can, from unit `from` on: none waits for one that
     /// it lacks and `has` has.
     fn covered(it: *const CrashSearch, tree: usize, has: std.bit_set.Dynamic, from: usize) bool {
-        var next_: ?usize = it.newest.items[tree];
+        var next_: ?usize = it.trees.items[tree].newest;
         search: while (next_) |i| {
             const s = it.subsets.items[i];
             next_ = s.other;
@@ -1554,12 +1520,12 @@ const CrashSearch = struct {
         }
         return false;
     }
-    /// The disk after a crash that kept `unit` over what `tree` holds; with
+    /// The disk after a crash that kept `unit` over what `base` holds; with
     /// null, after one that kept nothing.
-    fn crashedWith(it: *CrashSearch, tree: usize, unit: ?Unit) error{OutOfMemory}!Snapshot {
+    fn crashedWith(it: *CrashSearch, base: Snapshot, unit: ?Unit) error{OutOfMemory}!Snapshot {
         const saved = try it.fs.snapshot();
         defer saved.deinit();
-        it.fs.restoreStorage(if (unit == null) it.before else it.seen.items[tree]);
+        it.fs.restoreStorage(base);
         defer it.fs.restoreStorage(saved);
         try it.fs.unique();
         if (unit) |u| try it.fs.apply(it.before.root.pending.items[u.record].op, u.sector);
@@ -1575,30 +1541,47 @@ const CrashSearch = struct {
         if (from != null) has.set(unit);
         const past = if (from != null) unit + 1 else 0;
         try it.subsets.ensureUnusedCapacity(gpa, 1);
-        try it.seen.ensureUnusedCapacity(gpa, 1);
-        try it.newest.ensureUnusedCapacity(gpa, 1);
-        const snap = try it.crashedWith(if (from) |f| it.subsets.items[f].tree else 0, if (from == null) null else it.units[unit]);
-        const tree = for (it.seen.items, 0..) |other, i| {
-            if (sameStorage(it.fs, snap.root, other.root)) break i;
-        } else it.seen.items.len;
-        const new = tree == it.seen.items.len;
-        if (!new) {
+        try it.trees.ensureUnusedCapacity(gpa, 1);
+        try it.known.ensureUnusedCapacity(gpa, 1);
+        const snap = if (from) |f| try it.crashedWith(it.trees.items[it.subsets.items[f].tree].snap.?, it.units[unit]) else try it.crashedWith(it.before, null);
+        const slot = it.known.getOrPutAssumeCapacity(storageDigest(snap.root));
+        const new = !slot.found_existing;
+        if (new) {
+            slot.value_ptr.* = it.trees.items.len;
+        } else if (it.covered(slot.value_ptr.*, has, past)) {
             snap.deinit();
-            if (it.covered(tree, has, past)) {
-                has.deinit(gpa);
-                return null;
-            }
-        }
-        it.subsets.appendAssumeCapacity(.{ .has = has, .from = past, .tree = tree, .other = if (new) null else it.newest.items[tree] });
-        const index = it.subsets.items.len - 1;
-        if (!new) {
-            it.newest.items[tree] = index;
+            has.deinit(gpa);
             return null;
         }
-        it.newest.appendAssumeCapacity(index);
-        it.seen.appendAssumeCapacity(snap);
-        snap.root.refs += 1;
-        return snap;
+        const tree = slot.value_ptr.*;
+        const index = it.subsets.items.len;
+        it.subsets.appendAssumeCapacity(.{ .has = has, .from = past, .tree = tree, .other = if (new) null else it.trees.items[tree].newest });
+        if (new) it.trees.appendAssumeCapacity(.{ .newest = index });
+        const t = &it.trees.items[tree];
+        t.newest = index;
+        // One that has the last unit is gone on from no further.
+        if (past < it.units.len) {
+            t.waiting += 1;
+            if (t.snap == null) {
+                snap.root.refs += 1;
+                t.snap = snap;
+            }
+        }
+        if (new) return snap;
+        snap.deinit();
+        return null;
+    }
+    /// The subset `at` has been gone on from by every unit.
+    fn leave(it: *CrashSearch) void {
+        const subset = it.subsets.items[it.at];
+        it.at += 1;
+        it.unit = 0;
+        if (subset.from == it.units.len) return;
+        const t = &it.trees.items[subset.tree];
+        t.waiting -= 1;
+        if (t.waiting != 0) return;
+        t.snap.?.deinit();
+        t.snap = null;
     }
     /// Whether `a` and `b` change one place, where the later of the two
     /// stands: the same sector, the same file's length or metadata, or the
@@ -1658,8 +1641,7 @@ const CrashSearch = struct {
             const subset = it.subsets.items[it.at];
             const c = @max(it.unit, subset.from);
             if (c >= it.units.len) {
-                it.at += 1;
-                it.unit = 0;
+                it.leave();
                 continue;
             }
             it.unit = c + 1;
@@ -1676,6 +1658,27 @@ const CrashSearch = struct {
         return null;
     }
 };
+/// What a crash left, up to what `sameStorage` compares: the entries whatever
+/// their order, each inode's metadata and bytes, and the bad ranges.
+fn storageDigest(s: *const State) u128 {
+    var entries: u128 = 0;
+    for (s.entries.items) |e| {
+        var h: Image.Digest = .{};
+        h.add(.{ e.parent, e.inode });
+        h.update(e.name.bytes);
+        entries +%= h.final();
+    }
+    var h: Image.Digest = .{};
+    h.add(.{ entries, s.entries.items.len, s.nodes.items.len });
+    for (s.nodes.items) |n| {
+        h.add(n.meta);
+        h.add(n.live.digest());
+    }
+    for (s.unreadable.items) |u| h.add(.{ u.inode, u.start, u.len });
+    return h.final();
+}
+/// Whether a crash left the same, compared whole: what the tests hold
+/// `storageDigest` to.
 fn sameStorage(fs: *const Model, one: *const State, other: *const State) bool {
     if (one.entries.items.len != other.entries.items.len or one.nodes.items.len != other.nodes.items.len) return false;
     for (one.entries.items, other.entries.items) |e, o| {

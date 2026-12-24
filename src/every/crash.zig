@@ -338,10 +338,7 @@ const Sweep = struct {
         for (prefix, sweep.baseline[0..prefix.len]) |actual, expected| {
             if (!std.meta.eql(actual.event, expected.event)) return error.Nondeterministic;
         }
-        // The point's states share the files none of them changed.
-        var images: Sim.Fs.ImageDigests = .init(a);
-        defer images.deinit();
-        const storage = try stopped.fs().model.stateDigest(&images);
+        const storage = stopped.fs().model.stateDigest();
         const syncs = stopped.fs().model.syncs;
         const promised: u64 = if (comptime promises(@TypeOf(ctx))) ctx.promised() else 0;
         // The previous point's storage and promise: the same crash states,
@@ -356,7 +353,7 @@ const Sweep = struct {
             sweep.skipped += 1;
             return syncs;
         };
-        var states: States(@TypeOf(ctx)) = try .init(stopped.fs().model, ctx, &images, options.max_states +| 1);
+        var states: States(@TypeOf(ctx)) = try .init(stopped.fs().model, ctx, options.max_states +| 1);
         defer states.deinit();
         var count: u32 = 0;
         var bounded = false;
@@ -420,12 +417,11 @@ fn States(comptime Ctx: type) type {
     if (classes(Ctx)) return ClassedStates(Ctx);
     return struct {
         states: Sim.Fs.CrashStateIterator,
-        images: *Sim.Fs.ImageDigests,
         unmerged: u64 = 0,
         bounded: bool = false,
 
-        fn init(fs: @FieldType(Sim.Fs, "model"), _: Ctx, images: *Sim.Fs.ImageDigests, limit: u32) error{OutOfMemory}!@This() {
-            return .{ .states = try fs.crashStates(limit), .images = images };
+        fn init(fs: @FieldType(Sim.Fs, "model"), _: Ctx, limit: u32) error{OutOfMemory}!@This() {
+            return .{ .states = try fs.crashStates(limit) };
         }
         fn deinit(s: *@This()) void {
             s.states.deinit();
@@ -436,7 +432,7 @@ fn States(comptime Ctx: type) type {
                 return null;
             };
             errdefer snap.deinit();
-            return .{ .snap = snap, .digest = try snap.digest(s.images) };
+            return .{ .snap = snap, .digest = try snap.digest() };
         }
     };
 }

@@ -40,6 +40,26 @@ refs: usize = 1,
 size: u64,
 root: Link = .empty,
 depth: u4 = 0,
+/// What `digest` found, for the next time it is asked.
+known: ?u128 = null,
+
+/// A 128-bit hash, two 64-bit halves.
+pub const Digest = struct {
+    a: std.hash.Wyhash = .init(0x5348_414b_4544_4f57),
+    b: std.hash.Wyhash = .init(0x4352_4153_4853_5441),
+    pub fn update(d: *Digest, bytes: []const u8) void {
+        d.a.update(bytes);
+        d.b.update(bytes);
+    }
+    /// `value` as `std.hash.autoHash` has it, into both halves.
+    pub fn add(d: *Digest, value: anytype) void {
+        std.hash.autoHash(&d.a, value);
+        std.hash.autoHash(&d.b, value);
+    }
+    pub fn final(d: *Digest) u128 {
+        return (@as(u128, d.a.final()) << 64) | d.b.final();
+    }
+};
 
 pub fn empty(gpa: Allocator) !*Image {
     const image = try gpa.create(Image);
@@ -184,14 +204,20 @@ pub fn edit(image: *const Image, gpa: Allocator, size: u64, offset: u64, bytes: 
     return next;
 }
 
-/// Feed `hasher` the image as `eql` sees it: its size, then each page that
-/// holds a byte other than zero, with its index. Holes and zero pages feed
-/// nothing, so two images `eql` calls equal feed the same.
-pub fn hashInto(image: *const Image, hasher: anytype) void {
-    hasher.update(std.mem.asBytes(&image.size));
-    hashLink(image.root, image.depth, 0, hasher);
+/// The image's identity as `eql` sees it: its size, then each page that
+/// holds a byte other than zero, with its index. Holes and zero pages add
+/// nothing, so two images `eql` calls equal have one digest. Read once: an
+/// image never changes.
+pub fn digest(image: *Image) u128 {
+    if (image.known) |known| return known;
+    var h: Digest = .{};
+    h.update(std.mem.asBytes(&image.size));
+    hashLink(image.root, image.depth, 0, &h);
+    const found = h.final();
+    image.known = found;
+    return found;
 }
-fn hashLink(link: Link, depth: u4, base: u64, hasher: anytype) void {
+fn hashLink(link: Link, depth: u4, base: u64, hasher: *Digest) void {
     switch (link) {
         .empty => {},
         .page => |p| if (!std.mem.allEqual(u8, &p.bytes, 0)) {
