@@ -400,6 +400,24 @@ test "a body whose choices change between runs of one tape is reported" {
     try expect.failure(error.Nondeterministic, explored(Drifting.body, {}, .{}));
 }
 
+test "a run that ends before the choice it was to change, or is offered another number of too many, is reported" {
+    const Once = struct {
+        fn ends(runs: *u32, c: *Case) !void {
+            runs.* += 1;
+            if (runs.* == 1) _ = c.source.below(1);
+        }
+        fn held(runs: *u32, c: *Case) !void {
+            runs.* += 1;
+            _ = c.source.below(1000 + runs.*);
+            _ = c.source.below(1);
+        }
+    };
+    var runs: u32 = 0;
+    try expect.failure(error.Nondeterministic, explored(Once.ends, &runs, .{}));
+    runs = 0;
+    try expect.failure(error.Nondeterministic, explored(Once.held, &runs, .{}));
+}
+
 /// A simulated process and its parent, each with work of its own, meeting
 /// at the pipe: under `per_process`, their own steps are not interleaved.
 const Piped = struct {

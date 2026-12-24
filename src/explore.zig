@@ -118,7 +118,7 @@ pub fn explore(
         search.begin();
         const outcome = try runner.once(.{ .chooser = search.chooser() });
         if (search.oom) return error.OutOfMemory;
-        if (search.diverged) return error.Nondeterministic;
+        if (search.diverged or search.short()) return error.Nondeterministic;
         switch (outcome) {
             .fail => |err| return runner.failed(err, .{ .explored = search.runs }),
             .pass => passed = true,
@@ -160,10 +160,11 @@ const Marks = struct { ids: u32 = 0, options: u32 = 0 };
 /// pick's actors and options live in the search's pools.
 const Point = struct {
     kind: enum { data, pick },
-    /// The largest choice that will be made here: 0 for a choice held at
-    /// its simplest value.
+    /// The largest choice there is here.
     bound: u64,
     chosen: u64,
+    /// Whether it keeps its simplest value: a choice of too many.
+    held: bool = false,
     preemptive: bool = false,
     actors: Range = .{},
     options: Range = .{},
@@ -279,18 +280,25 @@ const Search = struct {
         s.held = 0;
     }
 
+    /// Whether the run ended before the choice it was made to change: the
+    /// one before it, with the same choices up to there, came to it.
+    fn short(s: *const Search) bool {
+        const at = s.branch orelse return false;
+        return s.depth <= at;
+    }
+
     fn choose(ctx: *anyopaque, max: u64) u64 {
         const s = of(ctx);
         if (s.depth < s.path.items.len) {
             const p = &s.path.items[s.depth];
             s.depth += 1;
-            if (p.kind != .data or (p.bound != 0 and p.bound != max) or p.chosen > max) s.diverged = true;
-            if (p.bound == 0 and max > s.options.max_branch) s.held += 1;
+            if (p.kind != .data or p.bound != max) s.diverged = true;
+            if (p.held) s.held += 1;
             return @min(p.chosen, max);
         }
         const held = max > s.options.max_branch;
         if (held) s.held += 1;
-        s.path.append(s.gpa, .{ .kind = .data, .bound = if (held) 0 else max, .chosen = 0, .marks = s.marks() }) catch {
+        s.path.append(s.gpa, .{ .kind = .data, .bound = max, .chosen = 0, .held = held, .marks = s.marks() }) catch {
             s.oom = true;
             return 0;
         };
@@ -529,7 +537,7 @@ const Search = struct {
             const at = s.path.items.len - 1;
             const p = &s.path.items[at];
             switch (p.kind) {
-                .data => if (p.chosen < p.bound and (p.chosen > 0 or s.mayDeviate(at))) {
+                .data => if (!p.held and p.chosen < p.bound and (p.chosen > 0 or s.mayDeviate(at))) {
                     p.chosen += 1;
                     s.branch = at;
                     return true;
