@@ -836,7 +836,8 @@ stalled call, a crashed node, a damaged sector) stays, and links keep their late
 
 Batches probe every submitted operation and retain blocked submissions. A timed
 await returns `Timeout`; `batch.cancel` removes pending work. Canceling a connect
-releases both unaccepted endpoints and its handshake. Closed handles never alias
+releases both endpoints and its handshake, or resets the connection where the
+handshake had come. Closed handles never alias
 reused sockets. Packet buffers and socket storage are pooled; warmed message
 transfer and socket reuse allocate nothing. `Options.net.max_packets` bounds
 shared packet storage (1024 by default); packets hold at most 65536 bytes and

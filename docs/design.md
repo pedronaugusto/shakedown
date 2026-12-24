@@ -18,7 +18,8 @@ TCP preserves byte order and exactly-once delivery, with bounded buffering,
 partial writes and loss-driven retransmission. UDP models loss, duplication,
 reordering, truncation and peek. Sent datagrams survive sender close. Random
 latency and delivery choices use the simulation's `Source`, without host network
-resources. Cancellation releases unaccepted connect endpoints and handshakes;
+resources. Cancellation releases a connect's endpoints and handshake, and
+resets a connection whose handshake had come;
 batch cancellation removes pending submissions without consuming unsent bytes.
 
 The shared packet pool is bounded and warmed message/socket reuse allocates

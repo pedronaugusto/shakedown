@@ -601,6 +601,45 @@ test "Net a task of a killed or crashed node closes what it holds as it unwinds,
     try t.expect(sim.run(Work.run, .{ sim, try sim.node("a", .{}), true, true, &called }) == .double_close);
 }
 
+test "Net a connect whose timeout falls as its handshake arrives leaves the accepted end to its server, reset" {
+    const Work = struct {
+        fn serve(io: Io, server: *Io.net.Server) !void {
+            const stream = try server.accept(io);
+            defer stream.close(io);
+            var b: [1]u8 = undefined;
+            // The reset, or the end where the connect came first and closed.
+            const n = read(io, stream, &b) catch |err| {
+                try expect.equal(error.ConnectionResetByPeer, err);
+                return;
+            };
+            try expect.equal(0, n);
+        }
+        fn run(s: *Sim, a: *Sim.Node, b: *Sim.Node, address: Io.net.IpAddress, gave_up: *u32) !void {
+            var server = try address.listen(b.io(), .{});
+            defer server.deinit(b.io());
+            var serving = try b.io().concurrent(serve, .{ b.io(), &server });
+            // The handshake of the default link takes its latency twice.
+            if (address.connect(a.io(), .{ .mode = .stream, .timeout = timeout(200 * std.time.ns_per_us) })) |stream| {
+                stream.close(a.io());
+            } else |err| {
+                try expect.equal(error.Timeout, err);
+                gave_up.* += 1;
+            }
+            try serving.await(s.io());
+        }
+    };
+    const address = try Io.net.IpAddress.parseIp4("10.6.0.2", 8000);
+    var gave_up: u32 = 0;
+    for (0..48) |seed| {
+        const sim = try Sim.init(t.allocator, .{ .watchdog = null, .seed = seed });
+        defer sim.deinit();
+        const a = try sim.node("a", .{});
+        const b = try sim.node("b", .{ .addresses = &.{address} });
+        try finished(sim.run(Work.run, .{ sim, a, b, address, &gave_up }));
+    }
+    try t.expect(gave_up != 0);
+}
+
 const Replay = struct {
     fn run(io: Io, a: *Sim.Node, b: *Sim.Node, aa: Io.net.IpAddress, ba: Io.net.IpAddress, checksum: *u64) !void {
         _ = io;

@@ -65,21 +65,17 @@ fn socketResult(s: *Model.Socket, address: Io.net.IpAddress) Io.net.Socket {
     return .{ .handle = s.handle, .address = address };
 }
 /// Waits for the handshake of the connection `s` starts, until `timeout`;
-/// one that fails or is given up takes both of its ends down. The socket
-/// comes back with its own endpoint, as a kernel's connect reads it back
-/// (`getsockname`, as `Io.Threaded` does).
+/// one that fails or is given up takes its own end down, and the other with
+/// it where the handshake had not come: once it has, that end is the
+/// listener's to accept, or accepted, and sees a reset. The socket comes back
+/// with its own endpoint, as a kernel's connect reads it back (`getsockname`,
+/// as `Io.Threaded` does).
 fn established(c: *Core, node: NodeId, s: *Model.Socket, timeout: Io.Timeout) !Io.net.Socket {
     const m = &c.network;
     const handle = s.handle;
     // A process that ends meanwhile gives it back as it does the others.
     s.owner = c.ownerOf();
-    errdefer {
-        if (m.sockets.get(handle)) |left| {
-            const peer = left.peer;
-            m.abort(handle);
-            if (peer) |p| m.abort(p);
-        }
-    }
+    errdefer m.abort(handle);
     const deadline = c.deadline(timeout);
     while (true) {
         c.notifyNetwork();
