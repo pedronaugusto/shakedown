@@ -244,13 +244,18 @@ const slots = struct {
         // RFC 6761 §6.3: localhost and its subdomains are the asking node's
         // loopback, answered without a lookup, IPv4's first.
         const loopback = std.mem.eql(u8, name, "localhost") or std.mem.endsWith(u8, name, ".localhost");
-        const node = if (loopback) null else m.names.get(name) orelse return error.UnknownHostName;
+        // An address written out names itself, in its own family alone, as
+        // std's lookup and getaddrinfo have it.
+        const literal: ?Io.net.IpAddress = Io.net.IpAddress.parseIp6(host.bytes, o.port) catch Io.net.IpAddress.parseIp4(host.bytes, o.port) catch null;
+        if (literal) |address| if (o.family) |f| if (std.meta.activeTag(address) != f) return error.UnknownHostName;
+        const node = if (loopback or literal != null) null else m.names.get(name) orelse return error.UnknownHostName;
         var canonical = host;
         if (o.canonical_name_buffer) |buffer| {
             @memcpy(buffer[0..bytes.len], name);
             canonical = try Io.net.HostName.init(buffer[0..bytes.len]);
         }
         try queue.putOne(io, .{ .canonical_name = canonical });
+        if (literal) |address| return queue.putOne(io, .{ .address = address });
         var count: usize = 0;
         if (loopback) {
             for ([_]Io.net.IpAddress{ .{ .ip4 = .loopback(o.port) }, .{ .ip6 = .loopback(o.port) } }) |address| {

@@ -784,7 +784,8 @@ the run with a warning that names its line number.
 
 `sim.node("service", .{ .addresses = &.{address} })` creates an isolated disk and
 socket namespace. Addresses default to distinct `10.x.x.x` IPv4 addresses; DNS
-registration is explicit with `sim.net().dns("service.test", node)`. Hand
+registration is explicit with `sim.net().dns("service.test", node)`, and
+`localhost` and an address written out name themselves. Hand
 `node.io()` to ordinary `std.Io` clients and servers, including `std.http`.
 TCP, UDP, Unix sockets and stream socket pairs use no kernel network resources.
 A Unix socket's path is a file on the calling node's disk, which stays when its

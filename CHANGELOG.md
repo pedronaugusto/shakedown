@@ -42,6 +42,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - What a simulated node sends from a socket bound to every address, or connects without a local address, comes from an address its destination can answer: the loopback address it goes to, for datagrams as for connections, else the node's first address of the destination's family. It was the node's first address whatever the destination, so the answer to a datagram over IPv6 was lost, one asked at 127.0.0.1 was answered from 10.x.x.x, and a server reached over IPv6 saw an IPv4 client. A connect from a node with no address of the destination's family fails with `NetworkUnreachable`.
 - A host name lookup on a simulated network that is canceled before it starts closes its queue, as `HostName.lookup` says it always does. A canceled `HostName.connect` could wait on that queue for ever, and the run ended as a `deadlock`.
 - A file whose `File.Reader` has no buffer can be sent to a simulated stream (`Writer.sendFile`, `sendFileAll`): the simulation answers `Unimplemented`, as `Io.Threaded` does, and std copies through the stream writer's buffer. It hit an assertion in std.
+- A host name that is an IP address written out (`127.0.0.1`, `10.0.0.1`) is looked up as that address on a simulated network, in its own family alone, as on a real system. It was `UnknownHostName`, so `std.http.Client` could not fetch `http://127.0.0.1/`.
 
 ## [0.9.0] - 2026-12-23
 

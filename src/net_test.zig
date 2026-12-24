@@ -261,7 +261,7 @@ test "Net DNS case folding family port unknown names and queue close" {
     try finished(sim.run(Work.run, .{sim.io()}));
 }
 
-test "Net DNS answers localhost and its subdomains with the loopback addresses, the asking node's own" {
+test "Net DNS answers localhost and its subdomains with the loopback addresses, the asking node's own, and an address with itself" {
     const sim = try Sim.init(t.allocator, .{ .watchdog = null });
     defer sim.deinit();
     const Work = struct {
@@ -296,6 +296,14 @@ test "Net DNS answers localhost and its subdomains with the loopback addresses, 
             defer listener.deinit(io);
             const stream = try (try Io.net.HostName.init("localhost")).connect(io, 8080, .{ .mode = .stream });
             stream.close(io);
+            (try listener.accept(io)).close(io);
+            // An address written out is a name of its own, in its family alone.
+            const literal = try addresses(io, "127.0.0.1", null);
+            try t.expect(literal[0].?.eql(&try .parse("127.0.0.1", 8080)));
+            try t.expect(literal[1] == null);
+            try expect.failure(error.UnknownHostName, addresses(io, "127.0.0.1", .ip6));
+            const dialed = try (try Io.net.HostName.init("127.0.0.1")).connect(io, 8080, .{ .mode = .stream });
+            dialed.close(io);
             (try listener.accept(io)).close(io);
             // A name that only ends in the letters is no subdomain.
             var storage: [4]Io.net.HostName.LookupResult = undefined;
