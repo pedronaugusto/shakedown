@@ -11,6 +11,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `Exploration.redundant`: no run is cut short as a repeat any more.
 - `Sim.Fs.ImageDigests`: a file's image keeps its own digest, so `Sim.Fs.Snapshot.digest` takes no argument.
 
+### Changed
+
+- On a simulated disk, iterating `Dir.cwd()` itself fails with `AccessDenied`, as any directory opened without `iterate` does. std calls it illegal, and Linux has no listing for it; it listed the root, whatever the process's working directory was. Open `"."` with `.iterate = true`.
+
 ### Fixed
 
 - `FaultIo` counts and decides an operation tried again after `Io.operateTimeout` or `Socket.receiveTimeout` ran out of time. std leaves the batch of such a call uncanceled and makes the next in its place, which was taken for the same one: a stall planned for the first receive silenced every later one, and a fault planned for the second never came.

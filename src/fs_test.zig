@@ -1333,6 +1333,24 @@ test "Fs a listing that removes what it lists sees every entry once" {
     try t.expect(sim.run(Work.run, .{sim.io()}) == .finished);
 }
 
+test "Fs the working directory's own handle lists nothing: it has to be opened to be iterated" {
+    const Work = struct {
+        fn run(io: Io) !void {
+            const cwd = Io.Dir.cwd();
+            try cwd.writeFile(io, .{ .sub_path = "a", .data = "" });
+            var unopened = cwd.iterate();
+            try expect.failure(error.AccessDenied, unopened.next(io));
+            var dir = try cwd.openDir(io, ".", .{ .iterate = true });
+            defer dir.close(io);
+            var it = dir.iterate();
+            try t.expectEqualStrings("a", (try it.next(io)).?.name);
+        }
+    };
+    const sim = try Sim.init(t.allocator, .{ .watchdog = null });
+    defer sim.deinit();
+    try expect.equal(Sim.Outcome.finished, sim.run(Work.run, .{sim.io()}));
+}
+
 test "Fs the create that makes a read-only file writes it, and later opens for writing are refused" {
     if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const sim = try Sim.init(t.allocator, .{ .watchdog = null });

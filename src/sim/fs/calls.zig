@@ -362,8 +362,11 @@ const slots = struct {
         wakeLocks(c, fs);
     }
     pub fn dirRead(_: *Core, fs: *Fs, r: *Io.Dir.Reader, out: []Io.Dir.Entry) !usize {
-        const id = try fs.directory(r.dir);
-        if (r.dir.handle != Io.Dir.cwd().handle and !(try fs.handle(r.dir.handle)).iterate) return error.AccessDenied;
+        // std says of `Dir.cwd()` that it cannot be iterated.
+        if (r.dir.handle == Io.Dir.cwd().handle) return error.AccessDenied;
+        const h = try fs.handle(r.dir.handle);
+        if (!h.iterate) return error.AccessDenied;
+        const id = h.inode;
         if (r.state == .reset) {
             r.index = 0;
             r.state = .reading;
