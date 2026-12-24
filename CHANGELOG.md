@@ -14,6 +14,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `Clock`: a wake that comes as a timed futex wait returns `Canceled` goes to the next waiter. For a moment after the canceled wait had looked for one it could still be given to it, and was lost.
 - `everyFault` on a simulation holds a run to the calls it began, not only to those that returned. A process killed in a call, as code that starts one does when it fails, or killed in the clean run alone, was called `Nondeterministic`; its call is counted in `EveryFaultReport.excused`.
 - `everyFault` tries every fault at a step, however many `errors`, `lost_answers` and `faultsFor` name. Those past the thirty-second were left out, with the cancel and the short transfers, and nothing said so.
+- `everyCrash` takes the point after `run` returned for the last one where a process was killed in a call too. It took an earlier one, so a constant `promised` could hide a sync that is missing.
 - `everyCrash` fills `diagnostics` when `setUp` or the run itself fails, with the error and the trace; a run that deadlocked, ran out of time or was ended otherwise is named as `everyFault` names it, and so is a recovery, which was `error.CheckFailed`.
 
 ## [0.9.0] - 2026-12-23

@@ -304,7 +304,9 @@ const Sweep = struct {
 
     /// Whether the point `at` is the one after the root returned.
     fn isLast(sweep: *const Sweep, at: usize) bool {
-        return at == sweep.baseline.len;
+        // Not where the records end: a call whose process was killed has a
+        // step and no record.
+        return at == sweep.report.steps;
     }
 
     /// The crash before the call at step `at + 1`, or none after the root returned.

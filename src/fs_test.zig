@@ -406,6 +406,46 @@ test "a constant promise of a check that compares the disk with what returned fa
     }
 }
 
+/// `Inner`, whose run first starts a program and kills it in a call.
+fn AfterKill(comptime Inner: type) type {
+    return struct {
+        inner: Inner = .{},
+
+        fn idle(init: std.process.Init) !void {
+            try init.io.sleep(.fromSeconds(3600), .awake);
+        }
+        pub fn setUp(ctx: *@This(), sim: *Sim) !void {
+            var programs = sim.programs();
+            try programs.register("idle", idle, .{});
+            try ctx.inner.setUp(sim);
+        }
+        pub fn run(ctx: *@This(), io: Io) !void {
+            var child = try std.process.spawn(io, .{ .argv = &.{"idle"}, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
+            try io.sleep(.fromMilliseconds(1), .awake);
+            child.kill(io);
+            try ctx.inner.run(io);
+        }
+        pub fn recover(ctx: *@This(), io: Io, gpa: std.mem.Allocator) !void {
+            try ctx.inner.recover(io, gpa);
+        }
+        pub fn check(ctx: *@This(), io: Io, gpa: std.mem.Allocator) !void {
+            try ctx.inner.check(io, gpa);
+        }
+        pub fn promised(ctx: *const @This()) u64 {
+            return ctx.inner.promised();
+        }
+    };
+}
+
+test "the last crash point is the one after the run returned, where a process was killed in a call too" {
+    var lost: AfterKill(Declaring(Replaced(false, true), true)) = .{};
+    var report: shakedown.EveryFaultReport = .{};
+    defer report.deinit();
+    try expect.failure(error.CheckFailed, shakedown.everyCrash(t.allocator, &lost, .{ .sim = .{ .watchdog = null }, .diagnostics = &report }));
+    try expect.equal(error.PromiseBroken, report.failure.?.err);
+    try t.expect(report.failure.?.injected == null);
+}
+
 test "a crash sweep whose set up or run fails says how, with the trace" {
     const Broken = struct {
         how: enum { set_up, returned, deadlock },
