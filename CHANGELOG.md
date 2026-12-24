@@ -44,6 +44,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A file whose `File.Reader` has no buffer can be sent to a simulated stream (`Writer.sendFile`, `sendFileAll`): the simulation answers `Unimplemented`, as `Io.Threaded` does, and std copies through the stream writer's buffer. It hit an assertion in std.
 - A host name that is an IP address written out (`127.0.0.1`, `10.0.0.1`) is looked up as that address on a simulated network, in its own family alone, as on a real system. It was `UnknownHostName`, so `std.http.Client` could not fetch `http://127.0.0.1/`.
 - A lost answer (`IoFault.fail_after`) on `groupConcurrent` is refused when it is set (`FaultNotApplicable`), as one on `concurrent` is: the task had started, and its caller, told it had not, ran the work a second time.
+- `shakedown-fuzz` keeps the whole name of a failing test that has an apostrophe in it. It cut the name there, so the finding was filed under the wrong name, where another could write over it, and its replay could run other tests.
 
 ## [0.9.0] - 2026-12-23
 

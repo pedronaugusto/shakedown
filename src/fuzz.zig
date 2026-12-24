@@ -36,15 +36,30 @@ pub fn parse(gpa: std.mem.Allocator, output: []const u8) error{OutOfMemory}![]Fi
         if (std.mem.startsWith(u8, line, test_lead)) {
             const p = pending orelse continue;
             const rest = line[test_lead.len..];
-            const close = std.mem.findScalar(u8, rest, '\'') orelse continue;
-            const name = rest[0..close];
-            const marker = ".test.";
-            const filter = if (std.mem.find(u8, name, marker)) |at| name[at + marker.len ..] else name;
-            try found.append(gpa, .{ .filter = filter, .err = p.err, .tape = p.tape });
+            const name = rest[0 .. nameEnd(rest) orelse continue];
+            try found.append(gpa, .{ .filter = filterOf(name), .err = p.err, .tape = p.tape });
             pending = null;
         }
     }
     return found.toOwnedSlice(gpa);
+}
+
+/// Where the test's name that `rest` starts with ends: at the quote before the
+/// build runner's account of the ending, since the name may hold quotes too.
+fn nameEnd(rest: []const u8) ?usize {
+    var end: ?usize = null;
+    for ([_][]const u8{ "' exited with ", "' terminated ", "' stopped with " }) |verb| {
+        const at = std.mem.find(u8, rest, verb) orelse continue;
+        if (end == null or at < end.?) end = at;
+    }
+    return end;
+}
+
+/// A test's name as `-Dtest-filter` selects it, from the runner's, which its
+/// module comes before.
+fn filterOf(name: []const u8) []const u8 {
+    const marker = ".test.";
+    return if (std.mem.find(u8, name, marker)) |at| name[at + marker.len ..] else name;
 }
 
 test "a fuzzer's failure reads back as its test, its error and its tape" {
@@ -61,6 +76,17 @@ test "a fuzzer's failure reads back as its test, its error and its tape" {
     try std.testing.expectEqualStrings("check fuzz", found[0].filter);
     try std.testing.expectEqualStrings("Found", found[0].err);
     try std.testing.expectEqualStrings("309", found[0].tape);
+}
+
+test "a fuzzer's failure keeps the whole name of a test that has an apostrophe in it" {
+    const output =
+        \\shakedown: the fuzzer found error.Found; shrink it with SHAKEDOWN_TAPE=1
+        \\error: test 'm.test.a writer's output parses' exited with code 1; input saved to 'x'
+    ;
+    const found = try parse(std.testing.allocator, output);
+    defer std.testing.allocator.free(found);
+    try expect.equal(@as(usize, 1), found.len);
+    try std.testing.expectEqualStrings("a writer's output parses", found[0].filter);
 }
 
 /// A test the session ended with no property's report: a panic, a signal or
@@ -170,19 +196,11 @@ pub fn crash(output: []const u8) ?Crash {
         const rest = for ([_][]const u8{ "error: test '", "error: '" }) |lead| {
             if (std.mem.startsWith(u8, line, lead)) break line[lead.len..];
         } else continue;
-        // The name ends where the build runner's account of the ending begins.
-        var end: ?usize = null;
-        for ([_][]const u8{ "' exited with ", "' terminated ", "' stopped with " }) |verb| {
-            const at = std.mem.find(u8, rest, verb) orelse continue;
-            if (end == null or at < end.?) end = at;
-        }
-        const close = end orelse continue;
-        const name = rest[0..close];
+        const close = nameEnd(rest) orelse continue;
         const after = rest[close + 2 ..];
         const semi = std.mem.findScalar(u8, after, ';');
-        const marker = ".test.";
         return .{
-            .filter = if (std.mem.find(u8, name, marker)) |at| name[at + marker.len ..] else name,
+            .filter = filterOf(rest[0..close]),
             .term = withoutSuffix(if (semi) |s| after[0..s] else after, " with stderr:"),
             .saved = semi != null and std.mem.find(u8, after[semi.?..], "input saved to") != null,
             .message = panicMessage(output) orelse leakMessage(output),
