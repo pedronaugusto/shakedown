@@ -1331,6 +1331,68 @@ test "Net listeners that share a port listen together, and a connection from it 
     try finished(sim.run(Work.run, .{sim.io()}));
 }
 
+test "Net a port a connection holds is listened on again only where both share it" {
+    const Work = struct {
+        fn run(io: Io, reuse: bool) !void {
+            const at = try Io.net.IpAddress.parse("127.0.0.1", 80);
+            var first = try at.listen(io, .{ .reuse_address = reuse });
+            const client = try at.connect(io, .{ .mode = .stream });
+            defer client.close(io);
+            const peer = try first.accept(io);
+            first.deinit(io);
+            if (reuse) {
+                var second = try at.listen(io, .{ .reuse_address = true });
+                second.deinit(io);
+            }
+            try expect.failure(error.AddressInUse, at.listen(io, .{}));
+            // The connecting end holds its port as well.
+            try expect.failure(error.AddressInUse, client.socket.address.listen(io, .{}));
+            peer.close(io);
+        }
+    };
+    for ([_]bool{ false, true }) |reuse| {
+        const sim = try Sim.init(t.allocator, .{ .watchdog = null });
+        defer sim.deinit();
+        try finished(sim.run(Work.run, .{ sim.io(), reuse }));
+    }
+}
+
+test "Net a listener takes a port that a connect is still on its way to" {
+    var model = Model.init(t.allocator, .{});
+    defer model.deinit();
+    const only = try model.addNode(&.{});
+    var at = model.address(only);
+    at.setPort(80);
+    const client = try model.connect(only, at);
+    const listener = try model.bind(only, at, .listener, false);
+    model.now = 200000;
+    model.pump();
+    try expect.equal(client.peer.?, model.accept(listener).?.handle);
+}
+
+test "Net a connect takes a port no other of its node's connections has" {
+    const sim = try Sim.init(t.allocator, .{ .watchdog = null });
+    defer sim.deinit();
+    const Work = struct {
+        fn run(io: Io) !void {
+            var server = try (try Io.net.IpAddress.parse("127.0.0.1", 80)).listen(io, .{});
+            defer server.deinit(io);
+            const to = server.socket.address;
+            // The first of the ephemeral ports, which a connect would take next.
+            const held = try Sim.socketsOf(io).?.connect(&to, .{ .local = try .parse("127.0.0.1", 49152) });
+            defer held.close(io);
+            const plain = try to.connect(io, .{ .mode = .stream });
+            defer plain.close(io);
+            const one = try server.accept(io);
+            defer one.close(io);
+            const other = try server.accept(io);
+            defer other.close(io);
+            try t.expect(!one.socket.address.eql(&other.socket.address));
+        }
+    };
+    try finished(sim.run(Work.run, .{sim.io()}));
+}
+
 test "Net a Unix socket's path is a file that outlives its listener, and holds no port" {
     const sim = try Sim.init(t.allocator, .{ .watchdog = null });
     defer sim.deinit();

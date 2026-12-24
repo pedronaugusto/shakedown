@@ -440,17 +440,8 @@ pub fn bind(m: *Model, node: NodeId, requested: Address, kind: @FieldType(Socket
     var addr = requested;
     if (!wildcard(addr) and m.route(node, addr) != node) return error.AddressUnavailable;
     if (addr.getPort() == 0) {
-        var attempts: u32 = 0;
-        while (attempts < 16384) : (attempts += 1) {
-            addr.setPort(m.next_port);
-            m.next_port = if (m.next_port == 65535) 49152 else m.next_port + 1;
-            if (m.bound(node, addr, kind) == null) break;
-        }
-        if (attempts == 16384) return error.SystemResources;
-    } else {
-        var it = m.sockets.valueIterator();
-        while (it.next()) |s| if (s.*.kind == kind and s.*.at(node, addr) and !(reuse and s.*.reuse)) return error.AddressInUse;
-    }
+        try m.freePort(node, &addr, kind);
+    } else if (m.portTaken(node, addr, kind, reuse)) return error.AddressInUse;
     const s = try m.socket(node, kind, addr, if (kind == .stream) m.options.default_link.buffer else 0);
     s.reuse = reuse;
     return s;
@@ -487,8 +478,9 @@ pub fn pair(m: *Model, a: NodeId, b: NodeId, local: bool) Error![2]*Socket {
 }
 pub fn connect(m: *Model, node: NodeId, addr: Address) Error!*Socket {
     const destination = m.route(node, addr) orelse return error.ConnectionRefused;
-    const source = m.sourceTo(node, addr) orelse return error.NetworkUnreachable;
-    return m.connectFrom(node, destination, .{ .address = addr }, source, false);
+    var source = m.sourceTo(node, addr) orelse return error.NetworkUnreachable;
+    try m.freePort(node, &source, .stream);
+    return m.connectFrom(node, destination, .{ .address = addr }, source);
 }
 /// A stream connect from `local`, bound first as a kernel binds a socket
 /// before its connect. The bind is refused `AddressUnavailable` for an IP
@@ -499,22 +491,14 @@ pub fn connect(m: *Model, node: NodeId, addr: Address) Error!*Socket {
 /// destination is refused `AddressUnavailable`, as a kernel refuses one.
 pub fn connectBound(m: *Model, node: NodeId, addr: Address, local: Address, reuse: bool) Error!*Socket {
     if (!wildcard(local) and m.route(node, local) != node) return error.AddressUnavailable;
-    if (local.getPort() != 0 and m.portTaken(node, local, reuse)) return error.AddressInUse;
+    if (local.getPort() != 0 and m.portTaken(node, local, .stream, reuse)) return error.AddressInUse;
     const destination = m.route(node, addr) orelse return error.ConnectionRefused;
     var source = local;
     if (wildcard(local)) {
         source = m.sourceTo(node, addr) orelse return error.NetworkUnreachable;
         source.setPort(local.getPort());
     }
-    if (source.getPort() == 0) {
-        var attempts: u32 = 0;
-        while (attempts < 16384) : (attempts += 1) {
-            source.setPort(m.next_port);
-            m.next_port = if (m.next_port == 65535) 49152 else m.next_port + 1;
-            if (!m.portTaken(node, source, false)) break;
-        }
-        if (attempts == 16384) return error.SystemResources;
-    }
+    if (source.getPort() == 0) try m.freePort(node, &source, .stream);
     var it = m.sockets.valueIterator();
     while (it.next()) |item| {
         const s = item.*;
@@ -522,24 +506,38 @@ pub fn connectBound(m: *Model, node: NodeId, addr: Address, local: Address, reus
         const to = s.dialed orelse continue;
         if (to.node == destination and sameIp(to.address, addr) and to.address.getPort() == addr.getPort()) return error.AddressUnavailable;
     }
-    const s = try m.connectFrom(node, destination, .{ .address = addr }, source, true);
+    const s = try m.connectFrom(node, destination, .{ .address = addr }, source);
     s.reuse = reuse;
     return s;
 }
-/// Whether a stream or listener of `node` holds the port of `addr`, past
-/// what sharing it allows: both must share it.
-fn portTaken(m: *Model, node: NodeId, addr: Address, reuse: bool) bool {
+/// Whether a socket of `node` holds the port of `addr` against one of `kind`,
+/// past what sharing it allows: both must share it. Datagrams have ports of
+/// their own; listeners and streams, whichever end they are, have theirs in
+/// common. The far end of a connect still on its way holds nothing yet.
+fn portTaken(m: *Model, node: NodeId, addr: Address, kind: @FieldType(Socket, "kind"), reuse: bool) bool {
     var it = m.sockets.valueIterator();
     while (it.next()) |item| {
         const s = item.*;
-        if (s.kind != .datagram and s.at(node, addr) and !(reuse and s.reuse)) return true;
+        if ((s.kind == .datagram) != (kind == .datagram) or !s.at(node, addr)) continue;
+        if (!s.connected and !s.client) continue;
+        if (!(reuse and s.reuse)) return true;
     }
     return false;
+}
+/// Gives `addr` the next ephemeral port nothing of `node` holds against one
+/// of `kind`.
+fn freePort(m: *Model, node: NodeId, addr: *Address, kind: @FieldType(Socket, "kind")) error{SystemResources}!void {
+    for (0..16384) |_| {
+        addr.setPort(m.next_port);
+        m.next_port = if (m.next_port == 65535) 49152 else m.next_port + 1;
+        if (!m.portTaken(node, addr.*, kind, false)) return;
+    }
+    return error.SystemResources;
 }
 /// A connection to a Unix listener of the same node.
 pub fn connectListener(m: *Model, node: NodeId, listener: *Socket) Error!*Socket {
     if (m.waiting(listener) >= listener.backlog) return error.ConnectionRefused;
-    return m.connectFrom(node, listener.node, .{ .listener = listener }, null, false);
+    return m.connectFrom(node, listener.node, .{ .listener = listener }, null);
 }
 /// How many connections wait for `listener` to accept them.
 fn waiting(m: *Model, listener: *Socket) usize {
@@ -552,7 +550,7 @@ fn waiting(m: *Model, listener: *Socket) usize {
 }
 /// The two ends of a connection and its handshake on the way. At an address
 /// it finds its listener, or none, when it gets there.
-fn connectFrom(m: *Model, node: NodeId, destination: NodeId, to: union(enum) { address: Address, listener: *Socket }, source: ?Address, bound_port: bool) Error!*Socket {
+fn connectFrom(m: *Model, node: NodeId, destination: NodeId, to: union(enum) { address: Address, listener: *Socket }, source: ?Address) Error!*Socket {
     const local = to == .listener;
     const endpoints = try m.pair(node, destination, local);
     errdefer {
@@ -560,10 +558,6 @@ fn connectFrom(m: *Model, node: NodeId, destination: NodeId, to: union(enum) { a
         m.release(endpoints[1].handle, false);
     }
     if (source) |a| endpoints[0].address = a;
-    if (!bound_port and !local) {
-        endpoints[0].address.setPort(m.next_port);
-        m.next_port = if (m.next_port == 65535) 49152 else m.next_port + 1;
-    }
     endpoints[0].client = true;
     endpoints[0].connected = false;
     endpoints[1].connected = false;

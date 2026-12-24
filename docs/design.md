@@ -703,6 +703,11 @@ the answer such code expects.
   lock is had.
 - `std.process.replace` with `cwd`: taken or not (std changes to it on macOS alone).
 
+Some answers follow one system alone, the stricter, so code that holds here holds on the others:
+
+- A port held by a connection, the listener that accepted it closed since, is not listened on again unless both share
+  it (`reuse_address`), as on Linux, macOS and the BSDs. Windows lets it be.
+
 ## What a simulated `Io` cannot reach
 
 `std.Thread.spawn` (it runs outside the simulation, in real time: such tests move to `io.concurrent`); spin
