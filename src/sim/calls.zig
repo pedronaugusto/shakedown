@@ -17,6 +17,7 @@ const Task = Core.Task;
 const fs_calls = @import("fs/calls.zig");
 const net_calls = @import("net/calls.zig");
 const process_calls = @import("programs/calls.zig");
+const Pipes = @import("programs/Pipes.zig");
 const Model = @import("net/Model.zig");
 const io_call = @import("../io_call.zig");
 const aegis = @import("aegis");
@@ -644,12 +645,54 @@ fn attempt(c: *Core, node: Model.NodeId, op: Io.Operation) Io.Cancelable!?Io.Ope
     return try perform(c, op);
 }
 
-/// An operation's digest for the trace: 0 for the file system's, whose
-/// calls trace their own effects.
+/// An operation's digest for the trace: what it was on, what it wrote, and
+/// what came of it.
 fn operationDigest(c: *Core, node: Model.NodeId, op: Io.Operation, result: Io.Operation.Result) u64 {
-    if (net_calls.isNetwork(op) and c.options.net != null) return net_calls.operationDigest(node, op, result);
-    if (process_calls.isPipe(op)) return process_calls.operationDigest(op, result);
-    return 0;
+    if (net_calls.isNetwork(op)) return net_calls.operationDigest(node, op, result);
+    var h: std.hash.Wyhash = .init(0);
+    switch (op) {
+        .file_read_streaming => |r| {
+            fileDigest(c, node, &h, r.file);
+            outcomeDigest(&h, result.file_read_streaming);
+        },
+        .file_write_streaming => |w| {
+            fileDigest(c, node, &h, w.file);
+            h.update(w.header);
+            for (w.data) |bytes| h.update(bytes);
+            number(&h, w.splat);
+            outcomeDigest(&h, result.file_write_streaming);
+        },
+        // Answered on Windows alone (`net_calls.deviceControl`); elsewhere the run has ended.
+        .device_io_control => |d| if (comptime builtin.target.os.tag == .windows) {
+            number(&h, @intFromPtr(d.file.handle)); // safe: a simulated socket's handle encodes its number, never a host address
+            number(&h, @as(u32, @bitCast(d.code)));
+            number(&h, @backingInt(result.device_io_control.u.Status));
+        },
+        .net_read, .net_write, .net_send, .net_receive => unreachable, // unreachable: digested above
+    }
+    return h.final();
+}
+
+fn outcomeDigest(h: *std.hash.Wyhash, outcome: anyerror!usize) void {
+    if (outcome) |n| number(h, n) else |err| h.update(@errorName(err));
+}
+
+/// The file an operation is on, by what names it on every system: a pipe's
+/// end, this process's standard output or error, or a file of the disk's.
+fn fileDigest(c: *Core, node: Model.NodeId, h: *std.hash.Wyhash, file: Io.File) void {
+    if (Pipes.owns(file.handle)) {
+        h.update("pipe");
+        number(h, Pipes.id(file.handle) orelse std.math.maxInt(u64));
+    } else if (standard(file)) {
+        h.update(if (file.handle == Io.File.stdout().handle) "stdout" else "stderr");
+    } else if (c.disk(node)) |disk| {
+        h.update("file");
+        number(h, fs_calls.idOf(disk.model, file.handle));
+    }
+}
+
+fn number(h: *std.hash.Wyhash, value: u64) void {
+    h.update(std.mem.asBytes(&std.mem.nativeToLittle(u64, value)));
 }
 
 /// Probe all submissions, leaving blocked operations available to retry or cancel.
@@ -674,8 +717,7 @@ fn complete(c: *Core, node: Model.NodeId, b: *Io.Batch, batch_digest: *u64) Io.C
             return err;
         };
         if (result) |value| {
-            const op_digest = operationDigest(c, node, op, value);
-            if (op_digest != 0) batch_digest.* = std.hash.int(batch_digest.* ^ op_digest ^ index.toIndex());
+            batch_digest.* = std.hash.int(batch_digest.* ^ operationDigest(c, node, op, value) ^ index.toIndex());
             switch (tail) {
                 .none => b.completed.head = index,
                 else => b.storage[tail.toIndex()].completion.node.next = index,

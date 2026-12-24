@@ -40,6 +40,7 @@ fn traceHash(seed: u64, executor: Sim.Executor) !u64 {
 // The files check makes its scratch directory under .zig-cache/tmp.
 // The cancel-protection check's task waits for its cancel at a sleep once the protection is
 // lifted, where one check missed a cancel asked for after the lift.
+// An operation on a file and a written memory map leave a digest of their bytes and what came of them.
 const goldens = [_]struct { zig: []const u8, digest: u64 }{
     // Event.waitTimeout reads the clock for its deadline before it waits, where 0.17.0's did not.
     .{ .zig = "0.17.1", .digest = 0xfc4fe1deff281ee1 },

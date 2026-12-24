@@ -152,22 +152,6 @@ pub fn perform(c: *Core, op: Io.Operation) ?Io.Operation.Result {
     }
 }
 
-/// A digest of a pipe operation for the trace: the end, and what came of it.
-pub fn operationDigest(op: Io.Operation, result: Io.Operation.Result) u64 {
-    var h: std.hash.Wyhash = .init(0x70697065);
-    const handle, const outcome = switch (op) {
-        .file_read_streaming => |r| .{ r.file.handle, result.file_read_streaming },
-        .file_write_streaming => |w| .{ w.file.handle, result.file_write_streaming },
-        else => unreachable, // unreachable: `isPipe` admits only streaming reads and writes
-    };
-    const end: u64 = Pipes.id(handle) orelse std.math.maxInt(u64);
-    h.update(std.mem.asBytes(&std.mem.nativeToLittle(u64, end)));
-    if (outcome) |n| {
-        h.update(std.mem.asBytes(&std.mem.nativeToLittle(u64, n)));
-    } else |err| h.update(@errorName(err));
-    return h.final();
-}
-
 /// Closes a file of the simulation's, whichever model holds it. One that is
 /// closed already ends the run, as the close slot has it.
 fn closeAny(c: *Core, file: Io.File) void {

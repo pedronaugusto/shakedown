@@ -34,7 +34,7 @@ fn resultDigest(value: anytype) u64 {
 }
 // Paths and write inputs belong in the trace; two runs using different names
 // must not pass a crash sweep's prefix check merely because both opens succeeded.
-fn inputDigest(fs: *Fs, args: anytype) u64 {
+fn inputDigest(comptime name: []const u8, fs: *Fs, args: anytype) u64 {
     var hash: std.hash.Wyhash = .init(0);
     inline for (args) |arg| {
         const T = @TypeOf(arg);
@@ -43,16 +43,27 @@ fn inputDigest(fs: *Fs, args: anytype) u64 {
         } else if (T == []const []const u8) {
             for (arg) |bytes| hash.update(bytes);
         } else if (T == Io.File or T == Io.Dir) {
-            // Trace the portable description id, not the platform's invalid
-            // kernel handle encoding, so the same seed has one golden on every OS.
-            const id: u64 = if (arg.handle == Io.Dir.cwd().handle) 0 else if (fs.handle(arg.handle)) |h| h.id else |_| std.math.maxInt(u64);
+            const id = idOf(fs, arg.handle);
             hash.update(std.mem.asBytes(&id));
+        } else if (T == *Io.File.MemoryMap) {
+            const id = idOf(fs, arg.file.handle);
+            hash.update(std.mem.asBytes(&id));
+            // What a map holds is the program's until it is written.
+            if (comptime std.mem.eql(u8, name, "fileMemoryMapWrite")) hash.update(arg.memory);
         } else switch (@typeInfo(T)) {
             .int, .bool => hash.update(std.mem.asBytes(&arg)),
             else => {},
         }
     }
     return hash.final();
+}
+/// What names an open file or directory in a trace: its number on the
+/// disk, not the platform's invalid kernel handle that encodes it, so the
+/// same seed has one golden on every OS.
+pub fn idOf(fs: *Fs, handle: Io.File.Handle) u64 {
+    if (handle == Io.Dir.cwd().handle) return 0;
+    const h = fs.held(handle) orelse return std.math.maxInt(u64);
+    return h.id;
 }
 /// `args` with `Dir.cwd()` meaning the calling context's working directory,
 /// when it has one: a simulated process's, or a node's that changed it.
@@ -94,7 +105,7 @@ fn invoke(comptime name: []const u8, userdata: ?*anyopaque, args: anytype, ret: 
     fs.at = c.nowHere(.real);
     c.touch(Core.Object.disk(e.node), true);
     const local = workingDirectory(c, args);
-    const input = inputDigest(fs, local);
+    const input = inputDigest(name, fs, local);
     const value = @call(.auto, @field(slots, name), .{ c, fs } ++ local);
     if (comptime @typeInfo(@TypeOf(value)) == .error_union) {
         const payload = value catch |err| {

@@ -465,6 +465,46 @@ test "expectDeterministic fails a body that ends the same way short of its end i
     }
 }
 
+/// Writes one byte that every run changes, the ways a file takes one without
+/// a call of its own for it.
+const Counting = struct {
+    how: enum { streaming, batched, mapped },
+    runs: u8 = 0,
+
+    fn body(s: *Counting, io: Io) !void {
+        s.runs += 1;
+        const file = try Io.Dir.cwd().createFile(io, "count", .{ .read = true });
+        defer file.close(io);
+        const byte = [1]u8{s.runs};
+        switch (s.how) {
+            .streaming => try file.writeStreamingAll(io, &byte),
+            .batched => {
+                var storage: [1]Io.Operation.Storage = undefined;
+                var batch: Io.Batch = .init(&storage);
+                defer batch.cancel(io);
+                _ = batch.add(.{ .file_write_streaming = .{ .file = file, .data = &.{&byte} } });
+                try batch.awaitAsync(io);
+                try expect.equal(@as(usize, 1), try batch.next().?.result.file_write_streaming);
+            },
+            .mapped => {
+                var map = try file.createMemoryMap(io, .{ .len = 1 });
+                defer map.destroy(io);
+                map.memory[0] = byte[0];
+                try map.write(io);
+            },
+        }
+    }
+};
+
+test "expectDeterministic sees the bytes a file is given, however it takes them" {
+    for ([_]@FieldType(Counting, "how"){ .streaming, .batched, .mapped }) |how| {
+        var counting: Counting = .{ .how = how };
+        var report: shakedown.DeterminismReport = undefined;
+        try expect.failure(error.Nondeterministic, shakedown.expectDeterministic(testing.allocator, &counting, Counting.body, .{ .diagnostics = &report }));
+        report.deinit();
+    }
+}
+
 test "expectDeterministic passes one seed's runs, and names where two differ" {
     var steady: Leaky = .{ .leaks = false };
     try shakedown.expectDeterministic(testing.allocator, &steady, Leaky.body, .{});

@@ -25,6 +25,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `explore` with shared memory, the default, tries the choices below every order its preemption bound allows. A task that had been tried first at a choice was taken for searched when it came later, which a step that only blocks does not undo, so those runs were cut short of their choices and the search was called complete. A search may make more runs than it did.
 - `explore` returns `Nondeterministic` for a run that ends before the choice it was made to change, and for one offered another number of alternatives at a choice of more than `max_branch`. Both passed as a complete search.
 - A simulated file's streaming write moves the offset of every copy of its handle, as a read and a seek do: two children given one log in turn, or a parent that writes after one, wrote over each other.
+- `expectDeterministic`, and `everyCrash`'s check that a run repeats the clean one, see what a file is given by a streaming write, alone or in a batch, and by `MemoryMap.write`, the same for a pipe and for standard output, and how a streaming read or write failed. Such a call left the same record whatever its bytes, so a body that wrote others in each run passed. The trace hash of a seed changes with it.
 
 ## [0.9.0] - 2026-12-23
 
