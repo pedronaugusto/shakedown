@@ -1443,6 +1443,37 @@ test "Net what a stream had on its way goes with it whole, whatever else is on i
     try expect.equal(6, others);
 }
 
+test "Net a file whose reader has no buffer is sent through the stream writer's" {
+    const sim = try Sim.init(t.allocator, .{ .watchdog = null });
+    defer sim.deinit();
+    try sim.fs().write("payload", "abcdefgh");
+    const Work = struct {
+        fn run(io: Io) !void {
+            const file = try Io.Dir.cwd().openFile(io, "payload", .{});
+            defer file.close(io);
+            var reader = file.reader(io, &.{});
+            const pair = try Io.net.Socket.createPair(io, .{});
+            defer for (pair) |end| end.close(io);
+            var buffer: [3]u8 = undefined;
+            const outgoing: Io.net.Stream = .{ .socket = pair[0] };
+            var writer = outgoing.writer(io, &buffer);
+            try writer.interface.writeAll("<");
+            try expect.equal(8, try writer.interface.sendFileAll(&reader, .unlimited));
+            try writer.interface.flush();
+            try outgoing.shutdown(io, .send);
+            var bytes: [16]u8 = undefined;
+            var got: usize = 0;
+            while (true) {
+                const n = try read(io, .{ .socket = pair[1] }, bytes[got..]);
+                if (n == 0) break;
+                got += n;
+            }
+            try t.expectEqualStrings("<abcdefgh", bytes[0..got]);
+        }
+    };
+    try finished(sim.run(Work.run, .{sim.io()}));
+}
+
 test "Net file transfer honors headers limits partial writes EOF and cancellation" {
     const sim = try Sim.init(t.allocator, .{ .watchdog = null, .schedule = .fifo, .net = .{ .default_link = .{ .buffer = 2 } } });
     defer sim.deinit();

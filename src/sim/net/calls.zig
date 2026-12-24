@@ -277,6 +277,9 @@ const slots = struct {
     pub fn netWriteFile(c: *Core, node: NodeId, handle: Io.net.Socket.Handle, header: []const u8, file: *Io.File.Reader, limit: Io.Limit) !usize {
         const m = begin(c);
         if (header.len == 0 and limit == .nothing) return 0;
+        // The file's bytes pass through its reader's buffer. Without one the
+        // stream's writer copies them through its own, as on `Io.Threaded`.
+        if (header.len == 0 and file.interface.buffer.len == 0) return error.Unimplemented;
         const bytes = if (header.len != 0) header else limit.sliceConst(try file.interface.peekGreedy(1));
         while (true) {
             const s = try m.get(handle, node);
