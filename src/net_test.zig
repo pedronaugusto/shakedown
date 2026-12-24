@@ -1137,6 +1137,9 @@ test "Net a Unix socket's path is a file that outlives its listener, and holds n
             server.deinit(io);
             try expect.failure(error.ConnectionRefused, address.connect(io));
             try expect.failure(error.AddressInUse, address.listen(io, .{}));
+            // It is connected to, never opened: not to be read, nor written over.
+            try expect.failure(error.NoDevice, cwd.openFile(io, "app.sock", .{}));
+            try expect.failure(error.NoDevice, cwd.createFile(io, "app.sock", .{}));
             try cwd.deleteFile(io, "app.sock");
             try expect.failure(error.FileNotFound, address.connect(io));
             var again = try address.listen(io, .{});

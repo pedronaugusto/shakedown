@@ -302,6 +302,7 @@ const slots = struct {
         const existed = if (fs.resolve(base, path, true)) |_| true else |_| false;
         const id = try fs.openOrCreate(base, path, options.permissions, options.exclusive);
         if (fs.root.nodes.items[id].kind == .directory) return error.IsDir;
+        if (fs.root.nodes.items[id].kind == .unix_domain_socket) return error.NoDevice;
         if (existed and !canWrite(fs.root.nodes.items[id].meta.permissions)) return error.AccessDenied;
         const file = try fs.openHandle(id, options.read, true, false, false);
         errdefer fs.close(file.handle);

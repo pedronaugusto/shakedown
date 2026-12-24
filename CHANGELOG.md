@@ -35,6 +35,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `everyCrash` with a `class`, and `Sim.Fs.crashStates`, find a state seen before by its digest. Each new one was compared with all found so far, so a file with 16 unsynced sectors cost two billion comparisons a crash point; and every state found was held until the point was done, where now only those still to be gone on from are, and one of each class.
 - `everyCrash` with a `class` recovers the state in which a bad sector was written again with the bytes it had, apart from the one in which that write was lost. The first was taken for the second and left out.
 - Names on a simulated disk with `.names = .darwin` that hold a Greek iota subscript with another mark (U+1FB3 U+0301 and U+1FB4) are one name, as canonical equivalence has them.
+- `Dir.createFile` over a Unix socket's path on a simulated disk fails with `NoDevice`, as `Dir.openFile` does. It emptied the socket's file and took writes.
 
 ## [0.9.0] - 2026-12-23
 
