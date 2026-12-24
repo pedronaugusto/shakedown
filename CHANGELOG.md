@@ -48,6 +48,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `gen.float` and `gen.any` draw an `f16`, `f80`, `f128` or `c_longdouble`, and `gen.int` an `i1`: they did not compile for these.
 - A task that a simulated process leaves behind woken but not yet run takes its timeout with it. The run went on to that time, or ended as `time_limit` where it is a `deadlock`.
 - A simulated stream closed after an abortive disconnect (Windows' AFD `PARTIAL_DISCONNECT`) sends its reset alone. The close sent an end of the stream too, which could come first, so that the peer read a clean end after lost bytes.
+- A client on a simulated network that closed before the server accepted it is gone, and its port free, once its connection times out or is reset. It held both to the end of the run.
 
 ## [0.9.0] - 2026-12-23
 

@@ -539,6 +539,35 @@ test "Sim.socketsOf's connect restricted to an interface ends the run as unmodel
     try t.expect(outcome.unmodeled.call == .netConnectIp);
 }
 
+test "Net a client that closed before it was accepted is gone, its port free, once the connection times out or is reset" {
+    const Work = struct {
+        fn run(s: *Sim, left: *Sim.Node, right: *Sim.Node, addr: Io.net.IpAddress, reset: bool) !void {
+            var server = try addr.listen(right.io(), .{});
+            defer server.deinit(right.io());
+            const sockets = Sim.socketsOf(left.io()).?;
+            const local = try Io.net.IpAddress.parse("0.0.0.0", 5000);
+            const client = try sockets.connect(&addr, .{ .local = local });
+            if (!reset) s.net().partition(&.{left}, &.{right});
+            client.close(left.io());
+            if (reset) s.net().resetConnections(left, right) else {
+                try s.io().sleep(.fromSeconds(61), .awake);
+                s.net().heal();
+            }
+            try expect.equal(1, s.core.network.sockets.count());
+            const again = try sockets.connect(&addr, .{ .local = local });
+            again.close(left.io());
+        }
+    };
+    const address = try Io.net.IpAddress.parseIp4("10.6.0.2", 8000);
+    for ([_]bool{ false, true }) |reset| {
+        const sim = try Sim.init(t.allocator, .{ .watchdog = null });
+        defer sim.deinit();
+        const a = try sim.node("a", .{});
+        const b = try sim.node("b", .{ .addresses = &.{address} });
+        try finished(sim.run(Work.run, .{ sim, a, b, address, reset }));
+    }
+}
+
 test "Net partition expires streams hold releases and canceled connect frees packets" {
     const sim = try Sim.init(t.allocator, .{ .watchdog = null, .schedule = .fifo, .net = .{ .max_packets = 2 } });
     defer sim.deinit();

@@ -75,6 +75,11 @@ pub const Socket = struct {
     /// and then the end of the stream, as TCP's orderly close has it.
     closed: bool = false,
 
+    /// Whether its connection ended with no one left who holds this end: its
+    /// owner closed it, or nobody accepted it yet.
+    fn over(s: *const Socket) bool {
+        return (s.reset or s.timed_out) and (s.closed or (s.listener != null and !s.accepted));
+    }
     /// Whether it holds `addr`'s port on `node`, for that address or for any.
     /// A Unix socket holds no port.
     fn at(s: *const Socket, node: NodeId, addr: Address) bool {
@@ -878,6 +883,14 @@ pub fn reset(m: *Model, a: NodeId, b: NodeId) void {
             s.*.reset = true;
         };
     };
+    while (true) {
+        var found: ?Handle = null;
+        var ended = m.sockets.valueIterator();
+        while (ended.next()) |s| if (s.*.over() and (found == null or handleId(s.*.handle) < handleId(found.?))) {
+            found = s.*.handle;
+        };
+        m.release(found orelse break, false);
+    }
     m.change +%= 1;
 }
 /// Marks the socket as opened by simulated process `owner`.
@@ -935,13 +948,12 @@ pub fn pump(m: *Model) void {
         const kind = p.kind;
         const kept = m.arrive(s, p, !s.local and (state.partitioned or p.lost));
         if (!kept) m.recycle(p);
-        // A connection that ends before it is accepted leaves the queue.
-        const over = s.reset or s.timed_out;
-        if (over and s.listener != null and !s.accepted) {
-            m.release(p.to, false);
-        } else if (kind == .reset) {
-            if (m.sockets.get(from)) |sender| if (sender.closed) m.release(from, false);
-            if (s.closed) m.release(p.to, false);
+        // A connection that is over has no one to wait for: an end nobody
+        // accepted leaves its queue, and one its owner closed is let go.
+        if (s.over()) m.release(p.to, false);
+        if (m.sockets.get(from)) |sender| {
+            // One that is closed and sent its reset has no more to do.
+            if (sender.over() or (kind == .reset and sender.closed)) m.release(from, false);
         }
         m.change +%= 1;
     }
