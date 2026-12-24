@@ -688,6 +688,18 @@ process cannot.
   in production, a `Layer` over `FaultIo` in its tests, so its calls and the `Io`'s share one step sequence and
   `everyFault` covers both.
 
+## Where systems differ
+
+A call that does one thing on Linux and another on macOS or Windows is answered by a draw where the seed can show
+both, so code that holds on one alone fails some seed; the draw is in the call's record. The simplest choice, 0, is
+the answer such code expects.
+
+- `Dir.createFile` with `lock` and `truncate`, on a file whose lock another holds: as Linux and Windows have it, which
+  truncate as they open and lock in a second call, the file is emptied under the holder, though the create then waits
+  or fails with `WouldBlock`; as macOS and the BSDs have it, which open and lock in one call, it is emptied once the
+  lock is had.
+- `std.process.replace` with `cwd`: taken or not (std changes to it on macOS alone).
+
 ## What a simulated `Io` cannot reach
 
 `std.Thread.spawn` (it runs outside the simulation, in real time: such tests move to `io.concurrent`); spin

@@ -661,7 +661,10 @@ Snapshots retain the tree in O(1); sparse images share a radix index and 4 KiB
 pages. Name rules can be POSIX, Darwin case folding with canonical Unicode
 normalization, or Windows case folding, separators and reserved names. The
 Unicode tables use Unicode 16. Timestamp granularity and byte capacity are
-configurable. Simulated handles cannot address real OS files.
+configurable. Simulated handles cannot address real OS files. A `createFile`
+that locks and truncates a file another holds locked empties it before it has the
+lock in some seeds, as on Linux and Windows, and after in the others, as on macOS
+and the BSDs.
 
 An inode's live contents and metadata differ from its persisted state. `fileSync`
 syncs that inode; on a directory handle it syncs its entry operations.

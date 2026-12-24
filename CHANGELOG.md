@@ -26,6 +26,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `explore` returns `Nondeterministic` for a run that ends before the choice it was made to change, and for one offered another number of alternatives at a choice of more than `max_branch`. Both passed as a complete search.
 - A simulated file's streaming write moves the offset of every copy of its handle, as a read and a seek do: two children given one log in turn, or a parent that writes after one, wrote over each other.
 - `expectDeterministic`, and `everyCrash`'s check that a run repeats the clean one, see what a file is given by a streaming write, alone or in a batch, and by `MemoryMap.write`, the same for a pipe and for standard output, and how a streaming read or write failed. Such a call left the same record whatever its bytes, so a body that wrote others in each run passed. The trace hash of a seed changes with it.
+- On a simulated disk, `Dir.createFile` with `lock` and `truncate` empties a file whose lock another holds before it has the lock, in the seeds that draw it: Linux and Windows truncate as they open and lock in a second call. It emptied the file only after, as macOS does, so code that loses the holder's data on Linux passed.
 
 ## [0.9.0] - 2026-12-23
 

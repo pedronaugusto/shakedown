@@ -305,8 +305,19 @@ const slots = struct {
         if (existed and !canWrite(fs.root.nodes.items[id].meta.permissions)) return error.AccessDenied;
         const file = try fs.openHandle(id, options.read, true, false, false);
         errdefer fs.close(file.handle);
-        if (options.lock != .none) try acquire(c, fs, file, options.lock, options.lock_nonblocking);
-        if (options.truncate) try fs.setLength(id, 0);
+        var truncate = options.truncate;
+        if (options.lock != .none and !try fs.tryLock(file.handle, options.lock)) {
+            // Another holds it. Linux and Windows open first and lock by a
+            // call of its own, so the file is emptied under the holder; macOS
+            // and the BSDs open and lock in one, and it waits. The seed draws
+            // which.
+            if (truncate and c.draw(1) == 1) {
+                try fs.setLength(id, 0);
+                truncate = false;
+            }
+            try acquire(c, fs, file, options.lock, options.lock_nonblocking);
+        }
+        if (truncate) try fs.setLength(id, 0);
         return file;
     }
     pub fn dirCreateFileAtomic(c: *Core, fs: *Fs, dir: Io.Dir, path: []const u8, options: Io.Dir.CreateFileAtomicOptions) !Io.File.Atomic {

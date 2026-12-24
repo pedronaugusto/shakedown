@@ -731,6 +731,56 @@ test "Fs blocking locks share hard-link identity and honor cancelation" {
     }
 }
 
+/// Creates a file over one that another handle holds locked.
+const Overtaking = struct {
+    fn fails(io: Io) !void {
+        const cwd = Io.Dir.cwd();
+        const held = try cwd.openFile(io, "state", .{ .lock = .exclusive });
+        defer held.close(io);
+        try expect.failure(error.WouldBlock, cwd.createFile(io, "state", .{ .lock = .exclusive, .lock_nonblocking = true }));
+    }
+
+    fn second(io: Io) !void {
+        const file = try Io.Dir.cwd().createFile(io, "state", .{ .lock = .exclusive });
+        file.close(io);
+    }
+
+    /// The holder writes while the create waits for the lock.
+    fn waits(io: Io) !void {
+        const held = try Io.Dir.cwd().openFile(io, "state", .{ .mode = .read_write, .lock = .exclusive });
+        var other = try io.concurrent(second, .{io});
+        try io.sleep(.fromSeconds(1), .awake);
+        try held.writePositionalAll(io, "x", 0);
+        held.close(io);
+        try other.await(io);
+    }
+
+    fn run(io: Io, blocks: bool) !void {
+        return if (blocks) waits(io) else fails(io);
+    }
+};
+
+test "a create that truncates a file another holds locked empties it before it has the lock in some seeds" {
+    for ([_]bool{ false, true }) |blocks| {
+        // Emptied early, the file holds what the holder wrote after it.
+        const if_early: []const u8 = if (blocks) "x" else "";
+        const if_late: []const u8 = if (blocks) "" else "kept";
+        var early: u32 = 0;
+        for (0..40) |seed| {
+            const sim = try Sim.init(t.allocator, .{ .seed = seed, .watchdog = null });
+            defer sim.deinit();
+            try sim.fs().write("state", "kept");
+            try expect.equal(Sim.Outcome.finished, sim.run(Overtaking.run, .{ sim.io(), blocks }));
+            const bytes = try sim.fs().read(t.allocator, "state");
+            defer t.allocator.free(bytes);
+            const emptied = std.mem.eql(u8, bytes, if_early);
+            if (!emptied) try t.expectEqualStrings(if_late, bytes);
+            early += @intFromBool(emptied);
+        }
+        try t.expect(early > 0 and early < 40);
+    }
+}
+
 const Operation = union(enum) { write: struct { name: u8, offset: u8, value: u8 }, remove: u8, rename: struct { from: u8, to: u8 }, length: struct { name: u8, len: u8 }, link: struct { from: u8, to: u8 } };
 fn filename(index: u8) [1]u8 {
     return .{'a' + index};
