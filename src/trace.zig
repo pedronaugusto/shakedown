@@ -21,16 +21,16 @@ pub fn Trace(comptime Event: type) type {
         /// Private: everything below is the trace's.
         gpa: Allocator,
         mode: Mode,
-        /// Private: `.all` keeps records here in order; `.last` keeps each
-        /// one twice, at `i % n` and `i % n + n`, so the newest n are
-        /// always one contiguous slice.
+        /// Private: `.all` keeps records here in order; `.last` and
+        /// `.window` keep each one twice, at `i % n` and `i % n + n`, so the
+        /// newest n are always one contiguous slice.
         kept: std.ArrayList(Record) = .empty,
-        /// Private: the rolling hash after each record, outside `.off`.
+        /// Private: the rolling hash after each record, in `.all` and `.last`.
         prefixes: std.ArrayList(u64) = .empty,
         /// Private: each record's step and hashes, in `.all` and `.last`.
         entries: std.ArrayList(Entry) = .empty,
-        /// Private: interned bytes.
-        /// Each interned string by its bytes, to the copy that ends in a zero.
+        /// Private: each interned string by its bytes, to the copy that ends
+        /// in a zero.
         strings: std.StringHashMapUnmanaged([:0]const u8) = .empty,
         arena: std.heap.ArenaAllocator,
         /// Private: in `.window`, how many strings are interned before those

@@ -1,5 +1,6 @@
 //! The conformance checks against std's threaded `Io`, an empty `Layer` and
-//! an empty `FaultIo` over it, and a `Sim` on every executor and schedule.
+//! an empty `FaultIo` over it, and a `Sim` on both executors, under the
+//! `fifo`, `random` and `pct` schedules.
 const std = @import("std");
 const Io = std.Io;
 const testing = std.testing;
@@ -34,7 +35,7 @@ fn conformingRoot(io: Io) !void {
     };
 }
 
-test "a Sim conforms, on every executor and schedule, whatever the seed" {
+test "a Sim conforms, on both executors, under fifo, random and pct, whatever the seed" {
     const schedules = [_]shakedown.Sim.Schedule{ .fifo, .random, .{ .pct = .{} } };
     for ([_]shakedown.Sim.Executor{ .auto, .threads }) |executor| {
         for (schedules) |schedule| {

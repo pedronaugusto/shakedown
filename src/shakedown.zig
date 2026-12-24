@@ -11,7 +11,8 @@ pub const Layer = @import("layer.zig").Layer;
 pub const Overrides = @import("layer.zig").Overrides;
 /// A manual clock over a base `Io`: time moves only when the test moves it.
 pub const Clock = @import("Clock.zig");
-/// Allocators for tests: `Counting`, `Quarantine`, `NoResize`, `Unwiped` and `LockProbe`.
+/// Allocators for tests: `Counting`, `Quarantine`, `NoResize`, `Unwiped`,
+/// `Erased`, `LockProbe` and `Untraced`.
 pub const alloc = @import("alloc.zig");
 /// A `std.Io.Writer` that counts what reaches it: drains, bytes, and the
 /// smallest and largest drain.
