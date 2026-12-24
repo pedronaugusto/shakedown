@@ -221,6 +221,16 @@ fn close(at: [*]u8, len: usize) bool {
     return std.posix.errno(std.posix.system.mprotect(start, len, std.mem.zeroes(std.posix.PROT))) == .SUCCESS;
 }
 
+/// Internal: the advice under which a system drops pages and what they
+/// hold. On Linux `DONTNEED` does; the BSDs keep the contents under it, to
+/// write to swap when memory runs short.
+pub const give_back = switch (builtin.target.os.tag) {
+    .windows => {}, // decommits instead
+    .macos, .ios, .tvos, .watchos, .visionos, .maccatalyst, .driverkit => std.posix.MADV.FREE_REUSABLE,
+    .freebsd, .netbsd, .openbsd, .dragonfly, .illumos => std.posix.MADV.FREE,
+    else => if (supported) std.posix.MADV.DONTNEED else {},
+};
+
 /// Gives `[at, at + len)` back to the system and leaves it inaccessible
 /// and reserved, so no later mapping lands there.
 fn decommit(at: [*]align(std.heap.page_size_min) u8, len: usize) bool {
@@ -229,10 +239,9 @@ fn decommit(at: [*]align(std.heap.page_size_min) u8, len: usize) bool {
         var size: windows.SIZE_T = len;
         return windows.ntdll.NtFreeVirtualMemory(windows.GetCurrentProcess(), &address, &size, .{ .DECOMMIT = true }) == .SUCCESS;
     }
-    const advice = if (builtin.target.os.tag.isDarwin()) std.posix.MADV.FREE_REUSABLE else std.posix.MADV.DONTNEED;
     // Pages the system would not take back would stay resident: the range
     // is then not kept, and its free gives it back whole.
-    std.posix.madvise(at, len, advice) catch return false;
+    std.posix.madvise(at, len, give_back) catch return false;
     return close(at, len);
 }
 

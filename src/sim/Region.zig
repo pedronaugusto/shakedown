@@ -15,6 +15,7 @@ const std = @import("std");
 const expect = @import("../expect.zig");
 const Alignment = std.mem.Alignment;
 const windows = std.os.windows;
+const give_back = @import("../alloc/Quarantine.zig").give_back;
 
 const Region = @This();
 
@@ -194,10 +195,9 @@ fn decommit(at: [*]u8, len: usize) void {
         return;
     }
     const start: [*]align(std.heap.page_size_min) u8 = @alignCast(at);
-    const advice = if (builtin.target.os.tag.isDarwin()) std.posix.MADV.FREE_REUSABLE else std.posix.MADV.DONTNEED;
     // Advice, as the decommit above is: pages the system does not take back
     // stay resident until the region goes, and nothing else changes.
-    _ = std.posix.system.madvise(start, len, advice);
+    _ = std.posix.system.madvise(start, len, give_back);
 }
 
 fn release(at: [*]align(std.heap.page_size_min) u8, len: usize) void {
