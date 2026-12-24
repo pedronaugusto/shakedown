@@ -1258,3 +1258,95 @@ test "a call that timed out on a silent peer is made again with the peer heard" 
     try expect.equal(@as(u64, 3), done.runs);
     try expect.equal(@as(u64, 1), done.retried);
 }
+
+/// Runs a program that reads its input to the end, and kills it on every
+/// error, as code that starts processes does.
+const Feeding = struct {
+    ending: Ending,
+
+    const Ending = enum {
+        /// The reader is given its input, and waited for.
+        fed,
+        /// The reader is killed as it waits, unless the sleep before that is
+        /// cut short.
+        killed,
+    };
+
+    fn read(init: std.process.Init) !void {
+        var buffer: [16]u8 = undefined;
+        var r = Io.File.stdin().reader(init.io, &buffer);
+        _ = try r.interface.discardRemaining();
+    }
+
+    pub fn setUp(_: *Feeding, fio: *FaultIo) !void {
+        var programs = shakedown.Sim.programsOf(fio.io()).?;
+        try programs.register("reader", read, .{});
+    }
+
+    pub fn run(f: *Feeding, io: Io) !void {
+        var child = try std.process.spawn(io, .{ .argv = &.{"reader"}, .stdin = .pipe, .stdout = .ignore, .stderr = .ignore });
+        errdefer child.kill(io);
+        // The reader waits for its input by the end of this.
+        try io.sleep(.fromMilliseconds(1), .awake);
+        switch (f.ending) {
+            .fed => try child.stdin.?.writeStreamingAll(io, "line\n"),
+            .killed => if (io.sleep(.fromMilliseconds(1), .awake)) |_| return child.kill(io) else |_| {},
+        }
+        child.stdin.?.close(io);
+        child.stdin = null;
+        _ = try child.wait(io);
+    }
+
+    pub fn check(_: *Feeding, _: Io, result: anyerror!void, injected: ?shakedown.Injected) !void {
+        if (injected == null) try result;
+    }
+
+    pub fn tearDown(_: *Feeding) void {}
+};
+
+test "a process killed in a call for the fault, or in the clean run alone, made the clean run's calls all the same" {
+    for ([_]Feeding.Ending{ .fed, .killed }) |ending| {
+        var feeding: Feeding = .{ .ending = ending };
+        var report: shakedown.EveryFaultReport = .{};
+        defer report.deinit();
+        const done = shakedown.everyFault(testing.allocator, testing.io, &feeding, .{
+            .sim = .{ .schedule = .fifo, .watchdog = null },
+            .diagnostics = &report,
+        }) catch |err| {
+            if (report.failure) |failure| std.debug.print("{t} failed at {any}: {t}\n{s}", .{ ending, failure.injected, failure.err, failure.trace });
+            return err;
+        };
+        try testing.expect(done.excused > 0);
+    }
+}
+
+/// A seam whose one raw call can fail in more ways than most.
+const Fragile = struct {
+    fio: *FaultIo = undefined,
+    const faults: [40]shakedown.IoFault = @splat(.{ .fail = error.InputOutput });
+
+    pub fn setUp(s: *Fragile, fio: *FaultIo) !void {
+        s.fio = fio;
+    }
+
+    pub fn run(s: *Fragile, _: Io) !void {
+        const begun = s.fio.beginForeign(Raw, .barrier, "journal");
+        s.fio.endForeign(begun, if (begun.fault) |fault| .{ .err = fault.fail } else .{ .ok = 0 });
+    }
+
+    pub fn check(_: *Fragile, _: Io, result: anyerror!void, _: ?shakedown.Injected) !void {
+        try result;
+    }
+
+    pub fn tearDown(_: *Fragile) void {}
+
+    pub fn faultsFor(_: *Fragile, _: shakedown.IoTrace.Record) []const shakedown.IoFault {
+        return &faults;
+    }
+};
+
+test "every fault a context names for a call is tried, however many" {
+    var fragile: Fragile = .{};
+    const report = try shakedown.everyFault(testing.allocator, testing.io, &fragile, .{});
+    try expect.equal(@as(u64, 1 + Fragile.faults.len), report.runs);
+}

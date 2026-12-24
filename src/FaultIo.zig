@@ -112,6 +112,10 @@ const Locked = struct {
     entries: []IoPlan.Entry = &.{},
     counters: []u32 = &.{},
     fired_storage: []IoPlan.Fired = &.{},
+    /// The calls begun that have no record yet, of a trace that keeps its
+    /// entries: those in progress, and those of tasks that ended where they
+    /// stood.
+    begun: std.ArrayList(IoTrace.Entry) = .empty,
     /// How many calls the trace held when the plan's first entry fired.
     returned_before: u64 = 0,
     /// Whose calls stall, unplanned: after `silencePeer`, the peer of the
@@ -160,6 +164,7 @@ const Locked = struct {
 
     fn deinit(s: *Locked, gpa: Allocator) void {
         s.trace.deinit();
+        s.begun.deinit(gpa);
         s.paths.deinit(gpa);
         s.path_arena.deinit();
         s.random.deinit();
@@ -408,9 +413,9 @@ pub fn trace(f: *FaultIo) *IoTrace {
 }
 
 /// How many planned faults were not made because what they need (a held
-/// cancel, a cut's buffers, a batch's state) could not be had for memory:
-/// a run with any is no proof of the fault it was planned for, and
-/// `everyFault` fails it with `error.OutOfMemory`.
+/// cancel, a cut's buffers, a batch's state, the note of a call begun) could
+/// not be had for memory: a run with any is no proof of the fault it was
+/// planned for, and `everyFault` fails it with `error.OutOfMemory`.
 pub fn faultsNotMade(f: *FaultIo) u32 {
     return f.unmade_faults.load(.monotonic).raw();
 }
@@ -462,6 +467,16 @@ pub fn returnedBefore(f: *FaultIo) u64 {
     return held.value().returned_before;
 }
 
+/// Internal: the calls begun that have no record in the trace, for one that
+/// keeps its entries, in no order: those still waiting, and those of a
+/// killed process, whose tasks end where they stand. Their `whole` is 0,
+/// which is no record's hash but by chance.
+pub fn unreturned(f: *FaultIo) []const IoTrace.Entry {
+    var held = f.acquire();
+    defer held.deinit(f.base);
+    return held.value().begun.items;
+}
+
 /// Forgets counts, steps, the trace and the plan's matches; keeps the plan
 /// and the path table.
 pub fn reset(f: *FaultIo) void {
@@ -470,6 +485,7 @@ pub fn reset(f: *FaultIo) void {
     var held = f.acquire();
     defer held.deinit(f.base);
     held.value().trace.clear();
+    held.value().begun.clearRetainingCapacity();
     held.value().plan.reset();
 }
 
@@ -499,6 +515,7 @@ pub fn beginForeign(f: *FaultIo, comptime Call: type, call: Call, path: ?[]const
         var held = f.acquire();
         defer held.deinit(f.base);
         const s = held.value();
+        f.begin(s, step, event);
         if (!s.planned.contains(.foreign)) break :locked null;
         break :locked s.plan.decideAt(step, .foreign, path);
     };
@@ -667,6 +684,7 @@ fn decide(f: *FaultIo, call: IoCall, subject: IoEvent.Subject) Decision {
 
 fn decideLocked(f: *FaultIo, s: *Locked, call: IoCall, subject: IoEvent.Subject) Decision {
     const step = f.steps_.take();
+    f.begin(s, step, .{ .call = call, .subject = subject });
     if (s.silence.covers(call, subject.handle)) return .{ .step = step, .fault = .stall };
     if (!s.planned.contains(call)) return .{ .step = step, .fault = null };
     const fault = s.plan.decideAt(step, call, subject.path) orelse return .{ .step = step, .fault = null };
@@ -674,6 +692,13 @@ fn decideLocked(f: *FaultIo, s: *Locked, call: IoCall, subject: IoEvent.Subject)
     fault.check(call) catch return .{ .step = step, .fault = null };
     if (s.silence == .awaited) s.silence = .{ .on = .{ .call = call, .handle = subject.handle } };
     return .{ .step = step, .fault = fault };
+}
+
+/// Notes a call begun, until `record` has its outcome. Under the lock.
+fn begin(f: *FaultIo, s: *Locked, step: u64, event: IoEvent) void {
+    if (s.trace.entriesKept() == null) return;
+    const entry: IoTrace.Entry = .{ .step = step, .call = IoTrace.callHash(.{ .step = step, .event = event }), .whole = 0 };
+    s.begun.append(f.gpa, entry) catch f.notMade();
 }
 
 /// What a fault does before the call, a delay aside: its callback runs,
@@ -749,7 +774,16 @@ fn record(f: *FaultIo, step: u64, event: IoEvent) void {
     const at = f.base.vtable.now(f.base.userdata, .awake);
     var held = f.acquire();
     defer held.deinit(f.base);
-    held.value().trace.keep(.{ .step = step, .at = at, .event = event });
+    const s = held.value();
+    s.trace.keep(.{ .step = step, .at = at, .event = event });
+    // Most calls return before another begins.
+    var i = s.begun.items.len;
+    while (i > 0) {
+        i -= 1;
+        if (s.begun.items[i].step != step) continue;
+        _ = s.begun.swapRemove(i);
+        break;
+    }
 }
 
 // The generated vtable.

@@ -12,6 +12,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A cancel planned on a batched operation is in the trace, and in what `everyFault` tells `check`, only where it landed. Under blocked protection it was recorded though the read was made.
 - `fail_after` on `batchAwaitAsync` and `batchAwaitConcurrent` is made: the await returns the error, and what completed is there for `next`. It was accepted and recorded, and the await succeeded.
 - `Clock`: a wake that comes as a timed futex wait returns `Canceled` goes to the next waiter. For a moment after the canceled wait had looked for one it could still be given to it, and was lost.
+- `everyFault` on a simulation holds a run to the calls it began, not only to those that returned. A process killed in a call, as code that starts one does when it fails, or killed in the clean run alone, was called `Nondeterministic`; its call is counted in `EveryFaultReport.excused`.
+- `everyFault` tries every fault at a step, however many `errors`, `lost_answers` and `faultsFor` name. Those past the thirty-second were left out, with the cancel and the short transfers, and nothing said so.
 
 ## [0.9.0] - 2026-12-23
 

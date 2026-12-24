@@ -239,7 +239,9 @@ pub const EveryFaultReport = struct {
 /// read another task waits on) moves its record and nothing else. Up to the
 /// fault's step a run makes exactly the clean run's calls, and every call
 /// that returned before the fault fired returned as it did; a call still
-/// waiting then is excused its outcome and counted in `excused`.
+/// waiting then is excused its outcome and counted in `excused`. So is one
+/// that never returns, in either run, because the process that made it was
+/// killed.
 pub fn everyFault(gpa: Allocator, base: Io, ctx: anytype, options: EveryFaultOptions) EveryFaultError!EveryFaultReport {
     if (!options.shard.valid()) return error.CheckFailed;
     if (options.silent_peer != null and options.sim == null) {
@@ -257,19 +259,23 @@ pub fn everyFault(gpa: Allocator, base: Io, ctx: anytype, options: EveryFaultOpt
 
     const records = clean.trace().records();
     const range = options.shard.range(records.len);
-    // The clean run's calls by step, for each faulted run to be held to.
-    const by_step = gpa.dupe(Entry, clean.trace().entriesKept().?) catch return error.OutOfMemory;
+    // The clean run's calls by step, for each faulted run to be held to: what
+    // returned, and what was begun and never did.
+    const by_step = std.mem.concat(gpa, Entry, &.{ clean.trace().entriesKept().?, clean.unreturned() }) catch return error.OutOfMemory;
     defer gpa.free(by_step);
     // Each call has a step of its own.
     std.mem.sortUnstable(Entry, by_step, {}, earlier);
-    var faults: [max_faults]IoFault = undefined;
+    var faults: std.ArrayList(IoFault) = .empty;
+    defer faults.deinit(gpa);
+    var silent: [2]IoFault = undefined;
     for (records[@intCast(range.first)..@intCast(range.end)]) |record| {
         if (record.step < swept.first or record.step >= swept.end) continue;
-        for (candidates(ctx, options, record, &faults)) |fault| {
+        try candidates(gpa, ctx, options, record, &faults);
+        for (faults.items) |fault| {
             const injected: Injected = .{ .step = record.step, .call = record.event.call, .fault = fault };
             try inject(gpa, base, ctx, options, &report, .{ .injected = injected, .clean = by_step, .clean_run = clean });
         }
-        for (silences(options, record, &faults)) |fault| {
+        for (silences(options, record, &silent)) |fault| {
             const injected: Injected = .{ .step = record.step, .call = record.event.call, .fault = fault, .silent = true };
             try inject(gpa, base, ctx, options, &report, .{ .injected = injected, .clean = by_step, .clean_run = clean });
         }
@@ -372,9 +378,6 @@ const Left = struct {
         l.after.deinit();
     }
 };
-
-/// The most faults tried at one step.
-const max_faults = 32;
 
 const Entry = IoTrace.Entry;
 
@@ -518,71 +521,49 @@ fn atStep(by_step: []const Entry, step: u64) ?Entry {
     return if (at < by_step.len and by_step[at].step == step) by_step[at] else null;
 }
 
-/// The faults to try at `record`'s step, into `buffer`.
-fn candidates(ctx: anytype, options: EveryFaultOptions, record: IoTrace.Record, buffer: *[max_faults]IoFault) []const IoFault {
+/// The faults to try at `record`'s step, into `faults`, in place of what it
+/// held.
+fn candidates(gpa: Allocator, ctx: anytype, options: EveryFaultOptions, record: IoTrace.Record, faults: *std.ArrayList(IoFault)) Allocator.Error!void {
     const call = record.event.call;
-    var len: usize = 0;
+    faults.clearRetainingCapacity();
     if (call == .foreign) {
         const Ctx = @typeInfo(@TypeOf(ctx)).pointer.child;
-        if (!@hasDecl(Ctx, "faultsFor")) return &.{};
+        if (!@hasDecl(Ctx, "faultsFor")) return;
         for (ctx.faultsFor(record)) |fault| {
-            if (len == buffer.len) break;
-            if (!fault.fits(.foreign)) continue;
-            buffer[len] = fault;
-            len += 1;
+            if (fault.fits(.foreign)) try faults.append(gpa, fault);
         }
-        return buffer[0..len];
+        return;
     }
     // A resize or remap through `FaultIo.allocator` is refused already, so
     // failing one would rerun the clean run.
-    if (call == .resize or call == .remap) return &.{};
+    if (call == .resize or call == .remap) return;
     if (call == .alloc) {
-        if (options.alloc) {
-            buffer[0] = .{ .fail = error.OutOfMemory };
-            return buffer[0..1];
-        }
-        return &.{};
+        if (options.alloc) try faults.append(gpa, .{ .fail = error.OutOfMemory });
+        return;
     }
     for (options.errors) |err| {
-        if (len == buffer.len) break;
-        if (!io_call.canFail(call, err)) continue;
-        buffer[len] = .{ .fail = err };
-        len += 1;
+        if (io_call.canFail(call, err)) try faults.append(gpa, .{ .fail = err });
     }
     for (options.lost_answers) |err| {
-        if (len == buffer.len) break;
         const fault: IoFault = .{ .fail_after = err };
-        if (!fault.fits(call)) continue;
-        buffer[len] = fault;
-        len += 1;
+        if (fault.fits(call)) try faults.append(gpa, fault);
     }
-    if (options.cancel and len < buffer.len and io_call.cancelable(call)) {
-        buffer[len] = .cancel;
-        len += 1;
-    }
+    if (options.cancel and io_call.cancelable(call)) try faults.append(gpa, .cancel);
     if (options.short and io_call.shortable(call)) switch (record.event.outcome) {
         .ok => |moved| if (moved > 0) {
             // No progress, or a peer that closed; never a false end of a file.
-            if (len < buffer.len) none: {
-                const fault: IoFault = .{ .short = 0 };
-                if (!fault.fits(call)) break :none;
-                buffer[len] = fault;
-                len += 1;
-            }
-            if (moved > 1 and len < buffer.len) {
-                buffer[len] = .{ .short = @intCast(@min(moved / 2, std.math.maxInt(u32))) };
-                len += 1;
-            }
+            const none: IoFault = .{ .short = 0 };
+            if (none.fits(call)) try faults.append(gpa, none);
+            if (moved > 1) try faults.append(gpa, .{ .short = @intCast(@min(moved / 2, std.math.maxInt(u32))) });
         },
         .err => {},
     };
-    return buffer[0..len];
 }
 
 /// The ways a peer falls silent at `record`'s call, into `buffer`: saying
 /// nothing, and saying half of what it said. A read in a `Batch` is recorded
 /// before it is made, so its bytes are not known.
-fn silences(options: EveryFaultOptions, record: IoTrace.Record, buffer: *[max_faults]IoFault) []const IoFault {
+fn silences(options: EveryFaultOptions, record: IoTrace.Record, buffer: *[2]IoFault) []const IoFault {
     if (options.silent_peer == null) return &.{};
     const call = record.event.call;
     switch (call) {
@@ -603,9 +584,10 @@ fn silences(options: EveryFaultOptions, record: IoTrace.Record, buffer: *[max_fa
 /// same call with the same arguments. A call that returned before the fault
 /// fired returned as it did in the clean run. Only a call still waiting when
 /// the fault fired, which the fault may end another way, is excused its
-/// outcome, and counted in `excused`. Records are compared by step, not by
-/// position: a call returns when it returns, so a fault that ends a waiting
-/// call early moves its record, and nothing else.
+/// outcome, and counted in `excused`: one the fault led to be dropped, as the
+/// call of a process killed for it, has no record at all. Records are compared
+/// by step, not by position: a call returns when it returns, so a fault that
+/// ends a waiting call early moves its record, and nothing else.
 fn divergence(clean: []const Entry, faulted: *FaultIo, injected: Injected, excused: *u64) ?u64 {
     const step = injected.step;
     const theirs = faulted.trace().entriesKept() orelse return 0;
@@ -625,6 +607,13 @@ fn divergence(clean: []const Entry, faulted: *FaultIo, injected: Injected, excus
         if (i < fault_at) {
             if (ours.whole != e.whole) return i;
         } else waiting += 1;
+        made += 1;
+    }
+    for (faulted.unreturned()) |e| {
+        if (e.step >= step) continue;
+        const ours = atStep(clean, e.step) orelse return theirs.len;
+        if (ours.call != e.call) return theirs.len;
+        waiting += 1;
         made += 1;
     }
     // Every call the clean run made before the step, the faulted run made too.

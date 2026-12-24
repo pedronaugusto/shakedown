@@ -259,7 +259,9 @@ pub fn Trace(comptime Event: type) type {
             return hasher.final();
         }
 
-        fn callHash(record: Record) u64 {
+        /// Internal: `Entry.call` for `record`, also of a call that has not
+        /// returned.
+        pub fn callHash(record: Record) u64 {
             if (comptime !std.meta.hasMethod(Event, "callHash")) return recordHash(record);
             var hasher: std.hash.Wyhash = .init(0);
             record.event.callHash(&hasher);
