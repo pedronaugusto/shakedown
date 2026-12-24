@@ -184,8 +184,22 @@ pub fn dev(b: *std.Build, tools: type) void {
         tests32.root_module.addImport("shakedown", tests32.root_module);
         // Compiled under `check` only: the suite's runs and hardened builds
         // take native tests, and preflight's sanitizer jobs refuse a 32-bit one.
-        const suite32_step = b.step("check-suite32", "Compile the suite for 32-bit x86 Linux");
+        const suite32_step = b.step("check-suite32", "Compile the suite for 32-bit x86 Linux, and a consumer for 32-bit Windows");
         suite32_step.dependOn(&tests32.step);
+        // Windows' handles are pointers, so the simulation numbers its files,
+        // pipes and processes otherwise there: a program that names `Sim.init`
+        // compiles all of that for a pointer of 32 bits.
+        const windows_target = b.resolveTargetQuery(std.Target.Query.parse(.{ .arch_os_abi = "x86-windows-gnu" }) catch @panic("invalid target"));
+        const consumer32 = b.addExecutable(.{
+            .name = "shakedown-consumer32",
+            .root_module = b.createModule(.{
+                .root_source_file = p.path("ci/consumer.zig"),
+                .target = windows_target,
+                .optimize = optimize,
+                .imports = &.{.{ .name = "shakedown", .module = b.dependency("shakedown", .{ .target = windows_target, .optimize = optimize }).module("shakedown") }},
+            }),
+        });
+        suite32_step.dependOn(&consumer32.step);
         check_step.dependOn(suite32_step);
     }
     check_step.dependOn(source32_step);

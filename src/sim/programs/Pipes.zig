@@ -373,8 +373,9 @@ fn decode(raw: Io.File.Handle) ?u32 {
     return if (end_id < max_ends) @intCast(end_id) else null;
 }
 
-/// Below the file system's handles (`fs/Model.encode`), above the processes'.
-const windows_base: usize = std.math.maxInt(usize) - 0xffff_ffff;
+/// Below the file system's handles (`fs/Model.encode`), above the processes'
+/// (`Model.encodePid`), in a pointer of 32 bits as in one of 64.
+const windows_base: usize = std.math.maxInt(usize) - 0x8fff_ffff;
 
 test "bytes cross a pipe in order, and a closed writer ends the stream" {
     var p: Pipes = .init(std.testing.allocator, 8);

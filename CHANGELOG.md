@@ -52,6 +52,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A port of a simulated node that a connection holds is taken for every other: listening on it is `AddressInUse` unless both share it (`reuse_address`), as on Linux and macOS, where a server that closed its listener with a connection open could listen again without; and a connect takes a port that is free, where it could take one a bound connect held, so that a server saw two connections from one address.
 - `Sim.node` gives a node that names no address one that no node has: a node given `10.0.0.3` could share it with the third node made, whose datagrams then went to the first. An address given to two nodes is refused by an assertion.
 - `std.process.replace` in a simulation fails with `SystemResources` where the environment the new program's children inherit cannot be allocated. It went on, and they started with an empty one.
+- A simulation compiles for 32-bit Windows (`x86-windows-gnu`): the handles that name its processes and pipes there took more than 32 bits.
 
 ## [0.9.0] - 2026-12-23
 

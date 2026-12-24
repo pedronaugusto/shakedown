@@ -321,9 +321,11 @@ pub fn commandLine(a: Allocator, argv: []const [:0]const u8) error{ OutOfMemory,
 // Process ids.
 
 const posix_pid_base: i32 = 0x4000_0000;
-const max_pid: u32 = 0x2000_0000;
-/// Below the pipes' handles (`Pipes.zig`).
-const windows_base: usize = std.math.maxInt(usize) - 0x1_7fff_ffff;
+const max_pid: u32 = 0x1000_0000;
+/// Windows names a process by a handle. These lie below the pipes'
+/// (`Pipes.windows_base`), and above every handle a system gives out, in a
+/// pointer of 32 bits as in one of 64.
+const windows_base: usize = std.math.maxInt(usize) - 0xcfff_ffff;
 
 pub fn encodePid(pid: u32) std.process.Child.Id {
     const Id = std.process.Child.Id;
@@ -377,6 +379,13 @@ test "a program is found by its name or by a path ending in it" {
 
 test "process ids round-trip and are no system's" {
     if (std.process.Child.Id == void) return error.SkipZigTest;
-    try expect.equal(@as(?u32, 7), decodePid(encodePid(7)));
+    for ([_]u32{ 1, 7, max_pid - 1 }) |pid| try expect.equal(@as(?u32, pid), decodePid(encodePid(pid)));
+    if (builtin.target.os.tag == .windows) {
+        // A handle too: the last one is no pipe's, the first no system's,
+        // which are small numbers.
+        try std.testing.expect(!Pipes.owns(encodePid(max_pid - 1)));
+        try expect.equal(@as(?u32, null), decodePid(Pipes.encode(0)));
+        try std.testing.expect(windows_base > 0x1000_0000);
+    }
     if (builtin.target.os.tag != .windows) try expect.equal(@as(?u32, null), decodePid(1234));
 }
