@@ -11,6 +11,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `FaultIo` counts and decides an operation tried again after `Io.operateTimeout` or `Socket.receiveTimeout` ran out of time. std leaves the batch of such a call uncanceled and makes the next in its place, which was taken for the same one: a stall planned for the first receive silenced every later one, and a fault planned for the second never came.
 - A cancel planned on a batched operation is in the trace, and in what `everyFault` tells `check`, only where it landed. Under blocked protection it was recorded though the read was made.
 - `fail_after` on `batchAwaitAsync` and `batchAwaitConcurrent` is made: the await returns the error, and what completed is there for `next`. It was accepted and recorded, and the await succeeded.
+- `Clock`: a wake that comes as a timed futex wait returns `Canceled` goes to the next waiter. For a moment after the canceled wait had looked for one it could still be given to it, and was lost.
 
 ## [0.9.0] - 2026-12-23
 

@@ -297,7 +297,7 @@ fn sleep(userdata: ?*anyopaque, timeout: Io.Timeout) Io.Cancelable!void {
         .at => |at| {
             var timer: Timer = .{ .clock = at.clock };
             if (!arm(l, &timer, at.deadline)) return l.base.checkCancel();
-            defer disarm(l, &timer);
+            defer _ = disarm(l, &timer);
             while (timer.state.load(.acquire) == .armed) try timer.state.wait(l.base, .armed);
         },
     }
@@ -319,20 +319,20 @@ fn futexWait(userdata: ?*anyopaque, ptr: *const u32, expected: u32, timeout: Io.
             _ = l.state.parked.fetchAddWrapping(.fromRaw(1), .acq_rel);
             defer _ = l.state.parked.fetchSubWrapping(.fromRaw(1), .release);
             if (!arm(l, &timer, at.deadline)) return l.base.checkCancel();
-            defer disarm(l, &timer);
             // A wake that leaves the word at `expected` is taken for a
             // spurious one and waited through; returning would read as a
             // timeout to a caller such as `Event.waitTimeout`.
             while (@atomicLoad(u32, ptr, .acquire) == expected) {
                 while (timer.state.load(.acquire) == .armed) timer.state.wait(l.base, .armed) catch |err| {
-                    if (!wasWoken(l, &timer)) return err;
+                    if (!disarm(l, &timer)) return err;
                     // The wake was spent on this wait: its caller takes it, and
                     // meets the cancel at its next cancelation point.
                     l.base.recancel();
                     return;
                 };
-                if (!repark(l, &timer)) return;
+                if (!repark(l, &timer)) break;
             }
+            _ = disarm(l, &timer);
         },
     }
 }
@@ -373,7 +373,7 @@ fn batchAwaitConcurrent(userdata: ?*anyopaque, batch: *Io.Batch, timeout: Io.Tim
     };
     var timer: Timer = .{ .clock = at.clock };
     if (!arm(l, &timer, at.deadline)) return l.base.vtable.batchAwaitConcurrent(l.base.userdata, batch, zero);
-    defer disarm(l, &timer);
+    defer _ = disarm(l, &timer);
     const slice = recheck(l);
     while (true) {
         // A timer that has fired gets one last look, which waits for nothing.
@@ -481,16 +481,19 @@ fn arm(l: *L, timer: *Timer, deadline: Reading) bool {
 }
 
 /// Takes the timer out unless it fired. Either way, once this returns the
-/// clock is done with it.
-fn disarm(l: *L, timer: *Timer) void {
+/// clock is done with it. Returns whether a wake was spent on its wait:
+/// asked under the one hold of the lock that takes it out, so a wake given
+/// after a wait gave up goes to another.
+fn disarm(l: *L, timer: *Timer) bool {
     var held = acquire(l);
     defer held.deinit(l.base);
     const progress = timer.state.load(.acquire);
-    if (progress == .fired) return;
+    if (progress == .fired) return timer.woken;
     if (progress == .armed) if (timer.futex) |word| held.value().bucket(word).remove(&timer.parked);
     var entry = held.value().timers[@backingInt(timer.clock)].getEntryForExisting(&timer.node);
     entry.set(null);
     _ = l.state.count.fetchSubWrapping(.fromRaw(1), .release);
+    return timer.woken;
 }
 
 /// Parks a woken wait again, for a wake that may have changed nothing. False if its timer fired.
@@ -502,13 +505,6 @@ fn repark(l: *L, timer: *Timer) bool {
     timer.state.store(.armed, .release);
     held.value().bucket(timer.futex.?).append(&timer.parked);
     return true;
-}
-
-/// Whether a canceled wait had been woken first. Under the lock, where wakes are given out.
-fn wasWoken(l: *L, timer: *const Timer) bool {
-    var held = acquire(l);
-    defer held.deinit(l.base);
-    return timer.woken;
 }
 
 fn move(l: *L, by: [3]Span) void {
@@ -625,7 +621,7 @@ test "a fired timer is out of the set, and an expired one is never armed" {
     clock.advance(.fromNanoseconds(1));
     try expect.equal(Progress.fired, t.state.load(.acquire));
     try expect.equal(@as(usize, 0), clock.armed());
-    disarm(l, &t);
+    try std.testing.expect(!disarm(l, &t));
     try expect.equal(@as(usize, 0), clock.armed());
 }
 
@@ -766,6 +762,27 @@ test "a wake goes to the timed waits on its word, the longest parked first, and 
     try expect.equal(Progress.woken, timers[3].state.load(.acquire));
     try expect.equal(Progress.armed, timers[1].state.load(.acquire));
     try expect.equal(@as(u32, 4), base.state.left);
-    for (&timers) |*timer| disarm(l, timer);
+    // What gives up is told whether a wake was spent on it.
+    for (&timers, [_]bool{ true, false, true, true }) |*timer, woken| try expect.equal(woken, disarm(l, timer));
     try expect.equal(@as(usize, 0), clock.armed());
+}
+
+test "a wake after the longest parked wait gave up goes to the next" {
+    const word: u32 = 0;
+    var clock: Clock = .init(std.testing.io, .{});
+    const l = &clock.layer;
+    const later = l.state.clocks[@backingInt(Kept.awake)].load(.acquire).saturatingAdd(.fromRaw(5));
+    var timers: [2]Timer = undefined;
+    for (&timers) |*timer| {
+        timer.* = .{ .clock = .awake, .futex = &word };
+        _ = l.state.parked.fetchAddWrapping(.fromRaw(1), .acq_rel);
+        try std.testing.expect(arm(l, timer, later));
+    }
+    // One hold of the lock both finds it was not woken and takes it out.
+    try std.testing.expect(!disarm(l, &timers[0]));
+    const clock_io = clock.io();
+    clock_io.vtable.futexWake(clock_io.userdata, &word, 1);
+    try expect.equal(Progress.armed, timers[0].state.load(.acquire));
+    try expect.equal(Progress.woken, timers[1].state.load(.acquire));
+    try std.testing.expect(disarm(l, &timers[1]));
 }
