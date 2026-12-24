@@ -378,7 +378,8 @@ const Refusing = struct {
         r.kept = std.mem.eql(u8, result.stdout, "HOME=/home/sim\n");
     }
     fn run(io: Io) !void {
-        var child = try std.process.spawn(io, .{ .argv = &.{"first"} });
+        // The refusal is reported on its stderr, which is not the test's to show.
+        var child = try std.process.spawn(io, .{ .argv = &.{"first"}, .stderr = .ignore });
         _ = try child.wait(io);
     }
 };
