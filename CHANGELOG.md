@@ -6,6 +6,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Removed
+
+- `Exploration.redundant`: no run is cut short as a repeat any more.
+
 ### Fixed
 
 - `FaultIo` counts and decides an operation tried again after `Io.operateTimeout` or `Socket.receiveTimeout` ran out of time. std leaves the batch of such a call uncanceled and makes the next in its place, which was taken for the same one: a stall planned for the first receive silenced every later one, and a fault planned for the second never came.
@@ -18,6 +22,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `everyCrash` fills `diagnostics` when `setUp` or the run itself fails, with the error and the trace; a run that deadlocked, ran out of time or was ended otherwise is named as `everyFault` names it, and so is a recovery, which was `error.CheckFailed`.
 - `alloc.Quarantine` with `reuse_after` keeps an entry for each block it holds, not for each block ever freed: a soak run's memory grew by 24 bytes a free.
 - `alloc.Quarantine` and `Sim.allocator` give a freed block's pages back on FreeBSD, NetBSD, OpenBSD, DragonFly and illumos too, where they kept their contents, in memory or in swap, until `deinit`.
+- `explore` with shared memory, the default, tries the choices below every order its preemption bound allows. A task that had been tried first at a choice was taken for searched when it came later, which a step that only blocks does not undo, so those runs were cut short of their choices and the search was called complete. A search may make more runs than it did.
 
 ## [0.9.0] - 2026-12-23
 

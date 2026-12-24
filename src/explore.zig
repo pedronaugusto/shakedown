@@ -17,10 +17,10 @@
 //! most concurrency bugs need two preemptions or fewer).
 //!
 //! Orders that differ only in the order of steps that cannot affect each
-//! other are searched once (dynamic partial-order reduction with sleep sets,
-//! Flanagan and Godefroid, POPL 2005, made sound under the preemption bound
-//! as Coons, Musuvathi and McKinley do, OOPSLA 2013). Two steps affect each
-//! other when they touch one simulated object (a futex, a task, a group, a
+//! other are searched once (dynamic partial-order reduction, Flanagan and
+//! Godefroid, POPL 2005, made sound under the preemption bound as Coons,
+//! Musuvathi and McKinley do, OOPSLA 2013). Two steps affect each other when
+//! they touch one simulated object (a futex, a task, a group, a
 //! disk, the network, the pipes, a process) or one memory: what memory
 //! tasks share is `memory`'s to say, and by default they all share it, so
 //! every order of steps of different tasks is searched.
@@ -34,7 +34,6 @@ const Tape = Source.Tape;
 const checking = @import("check.zig");
 const Case = checking.Case;
 const Sim = @import("Sim.zig");
-const expect = @import("expect.zig");
 
 pub const ExploreOptions = struct {
     /// Preemptions a run may have.
@@ -68,11 +67,8 @@ pub const ExploreOptions = struct {
 
 /// What a search did.
 pub const Exploration = struct {
-    /// Runs made, redundant ones included.
+    /// Runs made.
     runs: u64,
-    /// Runs found, once begun, to repeat an order already searched, and
-    /// cut short of choices.
-    redundant: u64,
     /// Whether every run within the bounds was made: false when `max_runs`
     /// ran out first, or a run drew more than `max_choices` choices and was
     /// discarded for it.
@@ -110,7 +106,7 @@ pub fn explore(
         const choices = Tape.parse(gpa, text) catch |err| return checking.invalid(err);
         defer gpa.free(choices);
         try runner.replayOnly(choices);
-        return .{ .runs = 1, .redundant = 0, .complete = false, .held = 0 };
+        return .{ .runs = 1, .complete = false, .held = 0 };
     }
 
     if (options.reach.len > 0) runner.reach = try .init(gpa, options.reach);
@@ -129,7 +125,7 @@ pub fn explore(
             .discard => overran = overran or runner.source.overrun(),
         }
         try search.end();
-        const exhausted = !try search.advance();
+        const exhausted = !search.advance();
         if (exhausted or search.runs >= options.max_runs) {
             if (!passed) return error.Unsatisfiable;
             const complete = exhausted and !overran;
@@ -141,10 +137,6 @@ pub fn explore(
 
 const Access = struct { object: u64, write: bool };
 
-fn conflict(a: Access, b: Access) bool {
-    return a.object == b.object and (a.write or b.write);
-}
-
 /// A run of a pool: `[start, start + len)`.
 const Range = struct {
     start: u32 = 0,
@@ -155,21 +147,17 @@ const Range = struct {
     }
 };
 
-/// An option of a pick: whether a race says to try it, whether it was
-/// tried, and the first step it took from there.
-const Option = struct { backtrack: bool = false, done: bool = false, footprint: ?Range = null };
-
-/// An actor asleep: its next step, already searched from an earlier state,
-/// and independent of everything run since.
-const Sleeper = struct { actor: u32, footprint: Range };
+/// An option of a pick: whether a race says to try it, and whether it was
+/// tried.
+const Option = struct { backtrack: bool = false, done: bool = false };
 
 /// How long each pool was once a point last added to it: popping the points
 /// past one cuts the pools back to its marks, since a point adds to the
 /// pools only while it is the deepest on the path.
-const Marks = struct { ids: u32 = 0, options: u32 = 0, sleepers: u32 = 0, prints: u32 = 0 };
+const Marks = struct { ids: u32 = 0, options: u32 = 0 };
 
 /// A choice on the current path, kept across the runs that share it. A
-/// pick's actors, options and sleep set live in the search's pools.
+/// pick's actors and options live in the search's pools.
 const Point = struct {
     kind: enum { data, pick },
     /// The largest choice that will be made here: 0 for a choice held at
@@ -179,8 +167,6 @@ const Point = struct {
     preemptive: bool = false,
     actors: Range = .{},
     options: Range = .{},
-    /// The actors asleep when the path reached it.
-    asleep: Range = .{},
     marks: Marks = .{},
 };
 
@@ -206,12 +192,6 @@ const Search = struct {
     // The path's pools.
     ids: std.ArrayList(u32) = .empty,
     picks: std.ArrayList(Option) = .empty,
-    sleepers: std.ArrayList(Sleeper) = .empty,
-    prints: std.ArrayList(Access) = .empty,
-    /// The first steps options took, recorded after deeper points were
-    /// made: not on the stack the other pools keep, so compacted instead
-    /// when what the path still holds is a small part of it.
-    footprints: std.ArrayList(Access) = .empty,
     /// Where the next run changes the path: its choices before this point
     /// are the last run's.
     branch: ?usize = null,
@@ -226,9 +206,6 @@ const Search = struct {
     last_pick: ?u32 = null,
     /// Whose first step happens after which step.
     parents: std.AutoHashMapUnmanaged(u32, u32) = .empty,
-    /// The sleep set as the run goes, its footprints in `asleep_prints`.
-    asleep: std.ArrayList(Sleeper) = .empty,
-    asleep_prints: std.ArrayList(Access) = .empty,
     // The race analysis's room, kept between runs.
     actor_index: std.AutoHashMapUnmanaged(u32, u32) = .empty,
     clocks: std.ArrayList(u32) = .empty,
@@ -236,14 +213,10 @@ const Search = struct {
     last: std.ArrayList(?u32) = .empty,
     objects: std.AutoHashMapUnmanaged(u64, Accessed) = .empty,
     reads: std.ArrayList(Read) = .empty,
-    redundant_run: bool = false,
     diverged: bool = false,
     oom: bool = false,
     held: u64 = 0,
     runs: u64 = 0,
-    redundant: u64 = 0,
-    /// Options `compact` has looked at, for the test of what it costs.
-    recounted: u64 = 0,
 
     /// An object's last write, and the reads since, newest first.
     const Accessed = struct { write: ?u32 = null, reads: ?u32 = null };
@@ -257,14 +230,9 @@ const Search = struct {
         s.path.deinit(s.gpa);
         s.ids.deinit(s.gpa);
         s.picks.deinit(s.gpa);
-        s.sleepers.deinit(s.gpa);
-        s.prints.deinit(s.gpa);
-        s.footprints.deinit(s.gpa);
         s.steps.deinit(s.gpa);
         s.accesses.deinit(s.gpa);
         s.parents.deinit(s.gpa);
-        s.asleep.deinit(s.gpa);
-        s.asleep_prints.deinit(s.gpa);
         s.actor_index.deinit(s.gpa);
         s.clocks.deinit(s.gpa);
         s.before.deinit(s.gpa);
@@ -274,7 +242,7 @@ const Search = struct {
     }
 
     fn summary(s: *const Search, complete: bool) Exploration {
-        return .{ .runs = s.runs, .redundant = s.redundant, .complete = complete, .held = s.held };
+        return .{ .runs = s.runs, .complete = complete, .held = s.held };
     }
 
     fn chooser(s: *Search) Source.Chooser {
@@ -288,7 +256,7 @@ const Search = struct {
     }
 
     fn marks(s: *const Search) Marks {
-        return .{ .ids = @intCast(s.ids.items.len), .options = @intCast(s.picks.items.len), .sleepers = @intCast(s.sleepers.items.len), .prints = @intCast(s.prints.items.len) };
+        return .{ .ids = @intCast(s.ids.items.len), .options = @intCast(s.picks.items.len) };
     }
 
     fn actorsOf(s: *const Search, p: *const Point) []const u32 {
@@ -305,19 +273,10 @@ const Search = struct {
         s.steps.clearRetainingCapacity();
         s.accesses.clearRetainingCapacity();
         s.parents.clearRetainingCapacity();
-        s.asleep.clearRetainingCapacity();
-        s.asleep_prints.clearRetainingCapacity();
         s.current = null;
         s.pending = null;
         s.last_pick = null;
-        s.redundant_run = false;
         s.held = 0;
-    }
-
-    /// Whether the run has passed the point where it leaves the last one.
-    fn fresh(s: *const Search) bool {
-        const b = s.branch orelse return true;
-        return s.depth > b;
     }
 
     fn choose(ctx: *anyopaque, max: u64) u64 {
@@ -329,8 +288,8 @@ const Search = struct {
             if (p.bound == 0 and max > s.options.max_branch) s.held += 1;
             return @min(p.chosen, max);
         }
-        const held = max > s.options.max_branch or s.redundant_run;
-        if (max > s.options.max_branch) s.held += 1;
+        const held = max > s.options.max_branch;
+        if (held) s.held += 1;
         s.path.append(s.gpa, .{ .kind = .data, .bound = if (held) 0 else max, .chosen = 0, .marks = s.marks() }) catch {
             s.oom = true;
             return 0;
@@ -349,9 +308,6 @@ const Search = struct {
                 s.diverged = true;
                 return 0;
             }
-            if (s.branch == at) s.wake(p) catch {
-                s.oom = true;
-            };
             s.pending = @intCast(at);
             s.last_pick = @intCast(at);
             return p.chosen;
@@ -362,74 +318,21 @@ const Search = struct {
         };
     }
 
-    /// The sleep set where the path branches at `p`: what was asleep when it
-    /// was reached, and every option tried there before.
-    fn wake(s: *Search, p: *const Point) Allocator.Error!void {
-        s.asleep.clearRetainingCapacity();
-        s.asleep_prints.clearRetainingCapacity();
-        for (Range.of(Sleeper, s.sleepers.items, p.asleep)) |a| try s.sleep(a.actor, Range.of(Access, s.prints.items, a.footprint));
-        if (!s.sleeps()) return;
-        const actors = s.actorsOf(p);
-        for (s.optionsOf(p), 0..) |o, i| {
-            if (!o.done or i == p.chosen) continue;
-            if (o.footprint) |f| try s.sleep(actors[i], Range.of(Access, s.footprints.items, f));
-        }
-    }
-
-    /// Whether an option tried at a pick sleeps in the runs that try the
-    /// others there. It may only where a step of any of them wakes it, as
-    /// with shared memory: past that, the runs that began with it had a
-    /// preemption less for what followed than one that comes to it later, so
-    /// they do not stand for that one under the bound.
-    fn sleeps(s: *const Search) bool {
-        return s.options.reduction != .none and s.options.memory == .shared;
-    }
-
-    fn sleep(s: *Search, actor: u32, footprint: []const Access) Allocator.Error!void {
-        const start: u32 = @intCast(s.asleep_prints.items.len);
-        try s.asleep_prints.appendSlice(s.gpa, footprint);
-        try s.asleep.append(s.gpa, .{ .actor = actor, .footprint = .{ .start = start, .len = @intCast(footprint.len) } });
-    }
-
-    fn isAsleep(s: *const Search, actor: u32) bool {
-        for (s.asleep.items) |a| if (a.actor == actor) return true;
-        return false;
-    }
-
     fn newPick(s: *Search, actors: []const u32, preemptive: bool) Allocator.Error!u64 {
         try s.path.ensureUnusedCapacity(s.gpa, 1);
         try s.ids.ensureUnusedCapacity(s.gpa, actors.len);
         try s.picks.ensureUnusedCapacity(s.gpa, actors.len);
-        try s.sleepers.ensureUnusedCapacity(s.gpa, s.asleep.items.len);
-        var footprints: usize = 0;
-        for (s.asleep.items) |a| footprints += a.footprint.len;
-        try s.prints.ensureUnusedCapacity(s.gpa, footprints);
         var p: Point = .{ .kind = .pick, .bound = actors.len - 1, .chosen = 0, .preemptive = preemptive };
         p.actors = .{ .start = @intCast(s.ids.items.len), .len = @intCast(actors.len) };
         s.ids.appendSliceAssumeCapacity(actors);
         p.options = .{ .start = @intCast(s.picks.items.len), .len = @intCast(actors.len) };
         s.picks.appendNTimesAssumeCapacity(.{}, actors.len);
-        p.asleep = .{ .start = @intCast(s.sleepers.items.len), .len = @intCast(s.asleep.items.len) };
-        for (s.asleep.items) |a| {
-            const start: u32 = @intCast(s.prints.items.len);
-            s.prints.appendSliceAssumeCapacity(Range.of(Access, s.asleep_prints.items, a.footprint));
-            s.sleepers.appendAssumeCapacity(.{ .actor = a.actor, .footprint = .{ .start = start, .len = a.footprint.len } });
-        }
-        // The first awake option, the running actor first: no preemption
-        // spent where none is needed.
-        var chosen: ?usize = null;
-        for (actors, 0..) |a, i| if (!s.isAsleep(a)) {
-            chosen = i;
-            break;
-        };
-        if (chosen == null) s.redundant_run = true;
-        p.chosen = chosen orelse 0;
+        // The running actor first: no preemption spent where none is needed.
         const options = s.optionsOf(&p);
         for (options, 0..) |*o, i| {
-            // A redundant run tries nothing more below it; without reduction
-            // every option is to be tried.
-            o.done = s.redundant_run or i == p.chosen;
-            o.backtrack = !s.redundant_run and (s.options.reduction == .none or i == p.chosen);
+            // Without reduction every option is to be tried.
+            o.done = i == p.chosen;
+            o.backtrack = s.options.reduction == .none or i == p.chosen;
         }
         p.marks = s.marks();
         s.path.appendAssumeCapacity(p);
@@ -448,7 +351,6 @@ const Search = struct {
             if (s.actorsOf(p)[@intCast(p.chosen)] == actor) pre = at;
             s.pending = null;
         }
-        if (s.fresh() and pre == null and s.isAsleep(actor)) s.redundant_run = true;
         const index: u32 = @intCast(s.steps.items.len);
         var parent: ?u32 = null;
         if (s.parents.fetchRemove(actor)) |kv| parent = kv.value;
@@ -470,21 +372,6 @@ const Search = struct {
             return;
         };
         st.len += 1;
-        if (!s.fresh()) return;
-        // A sleeping actor whose step this one affects wakes. Its footprint
-        // stays in `asleep_prints` until the run's sleep set is next reset.
-        var i: usize = 0;
-        while (i < s.asleep.items.len) {
-            const a = s.asleep.items[i];
-            var hit = false;
-            for (Range.of(Access, s.asleep_prints.items, a.footprint)) |f| if (conflict(f, access)) {
-                hit = true;
-                break;
-            };
-            if (hit) {
-                _ = s.asleep.swapRemove(i);
-            } else i += 1;
-        }
     }
 
     fn spawned(ctx: *anyopaque, parent: u32, child: u32) void {
@@ -500,22 +387,8 @@ const Search = struct {
         return s.accesses.items[st.first..][0..st.len];
     }
 
-    /// After a run: what each option tried took as its first step, and the
-    /// races that say which other options must be tried.
+    /// After a run: the races that say which other options must be tried.
     fn end(s: *Search) Allocator.Error!void {
-        if (s.redundant_run) s.redundant += 1;
-        // Points the run left behind it, once it turned redundant, are of no
-        // use: nothing below them is new.
-        for (s.steps.items) |st| {
-            const at = st.pre orelse continue;
-            if (s.branch) |b| if (at < b) continue;
-            const p = &s.path.items[at];
-            const o = &s.optionsOf(p)[@intCast(p.chosen)];
-            if (o.footprint != null) continue;
-            const start: u32 = @intCast(s.footprints.items.len);
-            try s.footprints.appendSlice(s.gpa, s.accessesOf(st));
-            o.footprint = .{ .start = start, .len = st.len };
-        }
         switch (s.options.reduction) {
             .none => {},
             .partial_order => try s.races(),
@@ -651,13 +524,7 @@ const Search = struct {
 
     /// The next run's path: the deepest choice with an option left, changed
     /// to it; false when there is none.
-    fn advance(s: *Search) Allocator.Error!bool {
-        if (!s.nextPath()) return false;
-        try s.compact();
-        return true;
-    }
-
-    fn nextPath(s: *Search) bool {
+    fn advance(s: *Search) bool {
         while (s.path.items.len > 0) {
             const at = s.path.items.len - 1;
             const p = &s.path.items[at];
@@ -667,46 +534,20 @@ const Search = struct {
                     s.branch = at;
                     return true;
                 },
-                .pick => {
-                    const actors = s.actorsOf(p);
-                    for (s.optionsOf(p), 0..) |*o, i| {
-                        if (!o.backtrack or o.done) continue;
-                        o.done = true;
-                        if (s.asleepAt(p, actors[i])) continue;
-                        p.chosen = i;
-                        s.branch = at;
-                        return true;
-                    }
+                .pick => for (s.optionsOf(p), 0..) |*o, i| {
+                    if (!o.backtrack or o.done) continue;
+                    o.done = true;
+                    p.chosen = i;
+                    s.branch = at;
+                    return true;
                 },
             }
             _ = s.path.pop();
             const m = if (s.path.items.len > 0) s.path.items[s.path.items.len - 1].marks else Marks{};
             s.ids.shrinkRetainingCapacity(m.ids);
             s.picks.shrinkRetainingCapacity(m.options);
-            s.sleepers.shrinkRetainingCapacity(m.sleepers);
-            s.prints.shrinkRetainingCapacity(m.prints);
         }
         return false;
-    }
-
-    /// Copies the footprints the path still holds to the front of their
-    /// pool, once they are a quarter of it or less.
-    fn compact(s: *Search) Allocator.Error!void {
-        if (s.footprints.items.len < 4096) return;
-        var live: usize = 0;
-        s.recounted += s.picks.items.len;
-        for (s.picks.items) |o| if (o.footprint) |f| {
-            live += f.len;
-        };
-        if (live * 4 > s.footprints.items.len) return;
-        var kept: std.ArrayList(Access) = try .initCapacity(s.gpa, live);
-        for (s.picks.items) |*o| if (o.footprint) |*f| {
-            const start: u32 = @intCast(kept.items.len);
-            kept.appendSliceAssumeCapacity(Range.of(Access, s.footprints.items, f.*));
-            f.start = start;
-        };
-        s.footprints.deinit(s.gpa);
-        s.footprints = kept;
     }
 
     /// Whether a run may deviate at data point `at`, given the choices
@@ -719,35 +560,8 @@ const Search = struct {
         }
         return made < most;
     }
-
-    fn asleepAt(s: *const Search, p: *const Point, actor: u32) bool {
-        for (Range.of(Sleeper, s.sleepers.items, p.asleep)) |a| if (a.actor == actor) return true;
-        return false;
-    }
 };
 
 fn join(into: []u32, from: []const u32) void {
     for (into, from) |*a, b| a.* = @max(a.*, b);
-}
-
-test "leaving a path of many tried picks looks at each of its options once" {
-    const gpa = std.testing.allocator;
-    const picks = 1000;
-    var s: Search = .init(gpa, .{});
-    defer s.deinit();
-    // One choice left, then picks whose three options were all tried, over a
-    // pool of footprints large enough to be worth compacting.
-    try s.path.append(gpa, .{ .kind = .data, .bound = 1, .chosen = 0 });
-    for (0..picks) |_| {
-        const start: u32 = @intCast(s.picks.items.len);
-        try s.picks.appendNTimes(gpa, .{ .backtrack = true, .done = true }, 3);
-        try s.ids.appendSlice(gpa, &.{ 0, 1, 2 });
-        const range: Range = .{ .start = start, .len = 3 };
-        try s.path.append(gpa, .{ .kind = .pick, .bound = 2, .chosen = 2, .actors = range, .options = range, .marks = s.marks() });
-    }
-    try s.footprints.appendNTimes(gpa, .{ .object = 1, .write = true }, 8192);
-    try std.testing.expect(try s.advance());
-    try expect.equal(@as(usize, 1), s.path.items.len);
-    try expect.equal(@as(usize, 0), s.footprints.items.len);
-    try std.testing.expect(s.recounted <= 3 * picks);
 }

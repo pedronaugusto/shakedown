@@ -338,16 +338,16 @@ the choice before that step must also try this step's actor (or every option,
 where it could not run). Where that choice was a preemption, or no choice was
 offered because the bound was spent, the actor is also tried where the racing
 step's actor was last chosen without one (Coons, Musuvathi and McKinley), so the
-bound hides no order. With `.shared` memory, sleep sets keep the options tried
-at a choice asleep until a step they depend on runs; a run that would schedule a
-sleeping actor is redundant, counted, and adds nothing to search. With
-`.per_process` nothing sleeps: a step of another process does not wake an
-actor, and the runs that began with it had a preemption less left than one that
-comes to it later, so they do not cover that one. With `.shared` memory every
-step of every task conflicts, and the reduction searches exactly the orders the
-full search does (a test checks it).
+bound hides no order. The options tried at a choice are not put to sleep for the
+runs that try the others there, as the reduction has it without a bound: the
+runs that began with an option had a preemption less left than one that comes
+to it later, so they do not cover that one. With `.shared` memory every step in
+which code of a task's own ran conflicts with every other such step, and the
+reduction searches the orders of those that the full search does (a test checks
+it); a step that only makes a call, as one that enters a wait and blocks, touches
+what the call does.
 
-The path's choice points keep their actors, options and sleep sets in pools
+The path's choice points keep their actors and options in pools
 that grow and shrink with the path, since a point adds to them only while it is
 the deepest; a run's steps, accesses and race analysis reuse their room. The
 `bounded` schedule draws its preemption choices at every call's entry, keeps the

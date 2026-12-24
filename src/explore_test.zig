@@ -163,6 +163,69 @@ test "with shared memory, the reduction searches every order the full search doe
     }
 }
 
+/// Three tasks that wait on one futex, and are woken in the order they
+/// came. The second to run may draw a choice, only if it read the flag before
+/// the first set it and still queued behind it: one preemption, between the
+/// read and the wait, and the third task after both.
+const Queued = struct {
+    word: u32 = 0,
+    flag: bool = false,
+    first: ?u8 = null,
+    woken: u8 = 0,
+    found: bool = false,
+
+    fn wait(q: *Queued, io: Io, id: u8) Io.Cancelable!void {
+        try io.futexWait(u32, &q.word, 0);
+        if (q.first == null) q.first = id;
+        q.woken += 1;
+    }
+
+    fn reads(q: *Queued, io: Io, source: *shakedown.Source) Io.Cancelable!void {
+        const set = q.flag;
+        try q.wait(io, 0);
+        if (!set and q.first == 1 and q.woken == 2 and source.below(1) == 1) q.found = true;
+    }
+
+    fn sets(q: *Queued, io: Io) Io.Cancelable!void {
+        q.flag = true;
+        try q.wait(io, 1);
+    }
+
+    fn root(q: *Queued, io: Io, source: *shakedown.Source) !void {
+        var a = try io.concurrent(reads, .{ q, io, source });
+        var b = try io.concurrent(sets, .{ q, io });
+        var c = try io.concurrent(wait, .{ q, io, 2 });
+        for (0..3) |_| {
+            try io.sleep(.fromSeconds(1), .awake);
+            io.futexWake(u32, &q.word, 1);
+        }
+        try a.await(io);
+        try b.await(io);
+        try c.await(io);
+        if (q.found) return error.Found;
+    }
+
+    fn body(_: void, c: *Case) !void {
+        var q: Queued = .{};
+        const sim = try c.sim(.{});
+        switch (sim.run(root, .{ &q, sim.io(), c.source })) {
+            .finished => {},
+            .failed => |err| return err,
+            else => return error.Unexpected,
+        }
+    }
+};
+
+test "a choice below an order that needs the last preemption is tried, though its task was tried first before" {
+    for ([_]@FieldType(shakedown.ExploreOptions, "reduction"){ .none, .partial_order }) |reduction| {
+        var report: shakedown.CheckReport = undefined;
+        try expect.failure(error.PropertyFailed, explored(Queued.body, {}, .{ .preemptions = 1, .reduction = reduction, .diagnostics = &report }));
+        defer report.deinit();
+        try expect.equal(error.Found, report.err);
+    }
+    try t.expect((try explored(Queued.body, {}, .{ .preemptions = 0 })).complete);
+}
+
 /// Nodes that each work through calls on their own disk, then send one
 /// message to a collector: only the order the messages arrive in matters.
 const Nodes = struct {
@@ -234,8 +297,6 @@ test "nodes that share no memory: steps on different nodes are searched in one o
     // Either worker's message can arrive first, in both searches.
     try t.expect(shared[0] > 0 and shared[1] > 0);
     try t.expect(isolated[0] > 0 and isolated[1] > 0);
-    // 2032 runs and 7882. No option sleeps with separate memories, so a run
-    // is made again rather than an order the bound allows left out.
     try t.expect(reduced.runs * 3 < full.runs);
 }
 

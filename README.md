@@ -574,12 +574,12 @@ Orders that differ only in steps that cannot affect each other are run once
 Two steps affect each other when they touch one simulated
 object (a futex, a task, a group, a disk, the network, the pipes, a process)
 or one memory. Memory is invisible to the simulation, so `memory = .shared`, the
-default, takes every step of every task to touch the same memory: every order
-of steps of different tasks is searched. With `.per_process`, a simulated
+default, takes whatever code tasks run between their calls to touch the same
+memory: every order of it is searched. With `.per_process`, a simulated
 process and each node's own tasks are separate memories, as separate address
 spaces are, and their steps are ordered only by what passes through `Io`: in the
-package's own test, two workers on two nodes reporting to a third take 2032 runs
-at one preemption instead of 7882. A test whose tasks on different nodes write memory of its own
+package's own test, two workers on two nodes reporting to a third take less than
+a third of the runs at one preemption. A test whose tasks on different nodes write memory of its own
 (a history for `linearizable`, a fake program's recorder) shares that memory
 and keeps `.shared`. Under `Case.sim` a simulation allocates from the case's
 arena, so a search pays no allocator per run: 53k runs a second of four tasks
