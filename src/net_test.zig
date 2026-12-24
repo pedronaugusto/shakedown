@@ -1357,6 +1357,77 @@ test "Net a port a connection holds is listened on again only where both share i
     }
 }
 
+/// Which end of a connection is reset, and holds its socket still.
+const ResetEnd = enum { accepted, client, named_client };
+
+/// Listens on the port of a connection's `end` while it is open, and again once
+/// the other end has reset it, before it is closed: what the second gives.
+fn listenAfterReset(io: Io, end: ResetEnd) !void {
+    var server = try (try Io.net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{});
+    const to = server.socket.address;
+    const client: Io.net.Stream = if (end == .named_client)
+        .{ .socket = try Sim.socketsOf(io).?.connect(&to, .{ .local = try .parse("127.0.0.1", 5000) }) }
+    else
+        try to.connect(io, .{ .mode = .stream });
+    const peer = try server.accept(io);
+    server.deinit(io);
+    const kept, const closed = if (end == .accepted) .{ peer, client } else .{ client, peer };
+    defer kept.close(io);
+    const at = if (end == .accepted) to else client.socket.address;
+    {
+        defer closed.close(io);
+        try expect.failure(error.AddressInUse, at.listen(io, .{}));
+        // Closed with a byte unread, a socket sends a reset.
+        var writer = kept.writer(io, &.{});
+        try writer.interface.writeAll("ab");
+        var one: [1]u8 = undefined;
+        var reader = closed.reader(io, &one);
+        try expect.equal('a', try reader.interface.takeByte());
+    }
+    var buffer: [1]u8 = undefined;
+    var reader = kept.reader(io, &buffer);
+    try expect.failure(error.ReadFailed, reader.interface.takeByte());
+    try expect.equal(error.ConnectionResetByPeer, reader.err.?);
+    var again = try at.listen(io, .{});
+    again.deinit(io);
+}
+
+fn simListenAfterReset(end: ResetEnd) !void {
+    const sim = try Sim.init(t.allocator, .{ .watchdog = null });
+    defer sim.deinit();
+    try finished(sim.run(listenAfterReset, .{ sim.io(), end }));
+}
+
+test "Net an accepted connection that was reset no longer holds its listener's port" {
+    try simListenAfterReset(.accepted);
+}
+
+test "Net a client that was reset no longer holds the port it was given" {
+    try simListenAfterReset(.client);
+}
+
+test "Net a client that was reset holds the port it named until it is closed" {
+    const Work = struct {
+        fn run(io: Io) !void {
+            try expect.failure(error.AddressInUse, listenAfterReset(io, .named_client));
+            // It is closed now.
+            var again = try (try Io.net.IpAddress.parse("127.0.0.1", 5000)).listen(io, .{});
+            again.deinit(io);
+        }
+    };
+    const sim = try Sim.init(t.allocator, .{ .watchdog = null });
+    defer sim.deinit();
+    try finished(sim.run(Work.run, .{sim.io()}));
+}
+
+test "a system's own connection that was reset no longer holds its port" {
+    switch (builtin.target.os.tag) {
+        .linux, .macos => {},
+        else => return error.SkipZigTest,
+    }
+    for ([_]ResetEnd{ .accepted, .client }) |end| try listenAfterReset(t.io, end);
+}
+
 test "Net a listener takes a port that a connect is still on its way to" {
     var model = Model.init(t.allocator, .{});
     defer model.deinit();

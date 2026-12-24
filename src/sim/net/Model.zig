@@ -51,6 +51,9 @@ pub const Socket = struct {
     /// Its port shared, as `SO_REUSEADDR` and `SO_REUSEPORT` share it: a
     /// later bind of the port that shares it too is let through.
     reuse: bool = false,
+    /// Whether the program named the port it connects from, and so keeps it
+    /// until it closes the socket.
+    named: bool = false,
     /// Whether it is the end that connected, and to where: a connection's
     /// destination, whatever became of the end that answered.
     client: bool = false,
@@ -78,7 +81,11 @@ pub const Socket = struct {
     /// Whether its connection ended with no one left who holds this end: its
     /// owner closed it, or nobody accepted it yet.
     fn over(s: *const Socket) bool {
-        return (s.reset or s.timed_out) and (s.closed or (s.listener != null and !s.accepted));
+        return s.dead() and (s.closed or (s.listener != null and !s.accepted));
+    }
+    /// Whether its connection was reset or timed out, its owner told or not.
+    fn dead(s: *const Socket) bool {
+        return s.reset or s.timed_out;
     }
     /// Whether it holds `addr`'s port on `node`, for that address or for any.
     /// A Unix socket holds no port.
@@ -517,24 +524,31 @@ pub fn connectBound(m: *Model, node: NodeId, addr: Address, local: Address, reus
     var it = m.sockets.valueIterator();
     while (it.next()) |item| {
         const s = item.*;
+        if (s.dead()) continue;
         if (s.node != node or s.kind != .stream or !sameIp(s.address, source) or s.address.getPort() != source.getPort()) continue;
         const to = s.dialed orelse continue;
         if (to.node == destination and sameIp(to.address, addr) and to.address.getPort() == addr.getPort()) return error.AddressUnavailable;
     }
     const s = try m.connectFrom(node, destination, .{ .address = addr }, source);
     s.reuse = reuse;
+    s.named = local.getPort() != 0;
     return s;
 }
 /// Whether a socket of `node` holds the port of `addr` against one of `kind`,
 /// past what sharing it allows: both must share it. Datagrams have ports of
 /// their own; listeners and streams, whichever end they are, have theirs in
-/// common. The far end of a connect still on its way holds nothing yet.
+/// common. The far end of a connect still on its way holds nothing yet, and
+/// an end whose connection was reset or timed out nothing more, unless the
+/// program named its port: Linux's `tcp_set_state` gives the port back at
+/// `TCP_CLOSE` where `SOCK_BINDPORT_LOCK` is not set, and an accepted socket
+/// does not inherit it from its listener.
 fn portTaken(m: *Model, node: NodeId, addr: Address, kind: @FieldType(Socket, "kind"), reuse: bool) bool {
     var it = m.sockets.valueIterator();
     while (it.next()) |item| {
         const s = item.*;
         if ((s.kind == .datagram) != (kind == .datagram) or !s.at(node, addr)) continue;
         if (!s.connected and !s.client) continue;
+        if (s.dead() and !s.named) continue;
         if (!(reuse and s.reuse)) return true;
     }
     return false;

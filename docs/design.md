@@ -716,6 +716,8 @@ Some answers follow one system alone, the stricter, so code that holds here hold
 
 - A port held by a connection, the listener that accepted it closed since, is not listened on again unless both share
   it (`reuse_address`), as on Linux, macOS and the BSDs. Windows lets it be.
+- A connection that was reset or timed out gives its port back before its owner closes it, unless the program named the
+  port it connects from: that one is held until the close, as on Linux. macOS and FreeBSD give it back too.
 
 ## What a simulated `Io` cannot reach
 
