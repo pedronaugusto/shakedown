@@ -38,6 +38,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `Dir.createFile` over a Unix socket's path on a simulated disk fails with `NoDevice`, as `Dir.openFile` does. It emptied the socket's file and took writes.
 - A task may close the sockets, files and directories it held when its node was killed or crashed, or when the disk was crashed or restored under it. The first close of a handle the simulation took ends the run as `double_close` no more, so the ordinary `defer stream.close(io)` of a canceled task no longer hides the restart a test is about. A second close still does.
 - A connect on a simulated network given up at the very time its handshake arrives resets the connection, and leaves the end a server may have accepted already to that server. It took that end away, so the server's next read answered `SocketUnconnected` and its one close ended the run as `double_close`.
+- A stream of a simulated network that is aborted, or closed with bytes unread, takes all it had on its way with it. With other traffic queued, some of it could stay behind, so that its peer read later bytes without the earlier ones, or a clean end of the stream after bytes that were lost.
 
 ## [0.9.0] - 2026-12-23
 

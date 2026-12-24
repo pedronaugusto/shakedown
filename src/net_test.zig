@@ -1324,6 +1324,44 @@ test "Net accept returns queued connections in virtual handle order" {
     try expect.equal(null, model.accept(listener));
 }
 
+test "Net what a stream had on its way goes with it whole, whatever else is on its way" {
+    var model = Model.init(t.allocator, .{});
+    defer model.deinit();
+    const a = try model.addNode(&.{});
+    const b = try model.addNode(&.{});
+    const c = try model.addNode(&.{});
+    const stream = try model.pair(a, b, false);
+    const gone = stream[0].handle;
+    const from = try model.bind(c, model.address(c), .datagram, false);
+    const to = try model.bind(b, model.address(b), .datagram, false);
+    // Each arrives as late as its link is slow when it is sent: in an order
+    // that has the third stream packet's place in the queue filled by the
+    // second one.
+    for ([_]struct { bool, i96 }{
+        .{ false, 10 }, .{ true, 20 },  .{ false, 40 },
+        .{ true, 30 },  .{ false, 80 }, .{ true, 50 },
+        .{ false, 90 }, .{ false, 25 }, .{ false, 28 },
+    }) |sent| {
+        const own, const late = sent;
+        try model.configure(if (own) a else c, b, .{ .latency = .{ .fixed = .fromNanoseconds(late) } });
+        if (own) try expect.equal(1, (try model.write(stream[0], "s")).?) else try model.send(from, to.address, "d");
+    }
+    try model.configure(a, b, .{ .latency = .{ .fixed = .fromNanoseconds(1000) } });
+    model.abort(gone);
+    model.now = 30;
+    model.pump();
+    var buf: [4]u8 = undefined;
+    try expect.equal(null, try model.read(stream[1], &buf));
+    var others: usize = 0;
+    while (model.receive(to, &buf, false)) |_| others += 1;
+    try expect.equal(3, others);
+    model.now = 1000;
+    model.pump();
+    try expect.failure(error.ConnectionResetByPeer, model.get(stream[1].handle, b));
+    while (model.receive(to, &buf, false)) |_| others += 1;
+    try expect.equal(6, others);
+}
+
 test "Net file transfer honors headers limits partial writes EOF and cancellation" {
     const sim = try Sim.init(t.allocator, .{ .watchdog = null, .schedule = .fifo, .net = .{ .default_link = .{ .buffer = 2 } } });
     defer sim.deinit();

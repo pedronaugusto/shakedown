@@ -227,16 +227,38 @@ pub fn status(m: *Model, a: NodeId, b: NodeId, held: ?bool, partitioned: ?bool) 
         if (held) |v| s.held = v;
         if (partitioned) |v| s.partitioned = v;
     }
-    // Rebuild event priorities after a link changes. This allocates no memory.
-    const count = m.queue.items.len;
-    for (m.queue.items[0..count]) |p| m.adjust(p);
-    // `order` is total: equal times go by sequence.
-    std.mem.sortUnstable(*Packet, m.queue.items[0..count], {}, struct {
+    for (m.queue.items) |p| m.adjust(p);
+    m.requeue();
+    m.change +%= 1;
+}
+/// Makes the queue one again after its packets changed in place: sorted, it
+/// is a heap. `order` is total: equal times go by sequence.
+fn requeue(m: *Model) void {
+    std.mem.sortUnstable(*Packet, m.queue.items, {}, struct {
         fn less(_: void, left: *Packet, right: *Packet) bool {
             return order({}, left, right) == .lt;
         }
     }.less);
-    m.change +%= 1;
+}
+/// Takes every packet `goes` names for `handle` out of the queue. All are
+/// looked at before any moves: taking one out of a heap moves another into
+/// a place already passed.
+fn unqueue(m: *Model, handle: Handle, comptime goes: fn (*const Packet, Handle) bool) void {
+    var kept: usize = 0;
+    for (m.queue.items) |p| {
+        if (goes(p, handle)) {
+            if (p.kind == .stream) if (m.sockets.get(p.to)) |receiver| {
+                receiver.reserved -|= p.len;
+            };
+            m.recycle(p);
+        } else {
+            m.queue.items[kept] = p;
+            kept += 1;
+        }
+    }
+    if (kept == m.queue.items.len) return;
+    m.queue.items.len = kept;
+    m.requeue();
 }
 fn adjust(m: *Model, p: *Packet) void {
     if (m.sockets.get(p.to)) |s| if (s.local) return;
@@ -783,15 +805,11 @@ pub fn finish(m: *Model, s: *Socket) void {
 pub fn disconnect(m: *Model, handle: Handle, how: struct { send: bool, receive: bool, abortive: bool }) void {
     const s = m.sockets.get(handle) orelse return;
     if (how.abortive) {
-        var index: usize = 0;
-        while (index < m.queue.items.len) {
-            const p = m.queue.items[index];
-            if ((p.kind == .stream or p.kind == .end) and (p.to == handle or p.from == handle)) {
-                _ = m.queue.popIndex(index);
-                if (m.sockets.get(p.to)) |receiver| receiver.reserved -|= p.len;
-                m.recycle(p);
-            } else index += 1;
-        }
+        m.unqueue(handle, struct {
+            fn goes(p: *const Packet, of: Handle) bool {
+                return (p.kind == .stream or p.kind == .end) and (p.to == of or p.from == of);
+            }
+        }.goes);
         if (s.peer) |peer| if (m.sockets.get(peer)) |other| {
             if (!other.closed) m.signal(s, other, .reset, 1);
         };
@@ -812,18 +830,12 @@ pub fn abort(m: *Model, handle: Handle) void {
 /// Lets a socket go, and tells its peer unless `tell` is false.
 fn release(m: *Model, handle: Handle, tell: bool) void {
     const s = (m.sockets.fetchRemove(handle) orelse return).value;
-    var index: usize = 0;
-    while (index < m.queue.items.len) {
-        const p = m.queue.items[index];
-        // Its reset goes on without it.
-        if (p.to == handle or (p.from == handle and p.kind != .datagram and p.kind != .reset)) {
-            _ = m.queue.popIndex(index);
-            if (p.kind == .stream) if (m.sockets.get(p.to)) |receiver| {
-                receiver.reserved -|= p.len;
-            };
-            m.recycle(p);
-        } else index += 1;
-    }
+    m.unqueue(handle, struct {
+        fn goes(p: *const Packet, of: Handle) bool {
+            // Its reset goes on without it.
+            return p.to == of or (p.from == of and p.kind != .datagram and p.kind != .reset);
+        }
+    }.goes);
     if (s.kind == .listener) {
         while (true) {
             var child: ?Handle = null;
