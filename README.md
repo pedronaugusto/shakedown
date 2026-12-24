@@ -817,6 +817,8 @@ latency and through its holds and partitions, and so does the refusal of a
 connect that finds no listener; between the ends of a socket pair or a Unix
 connection they are there at once. Kill cooperatively
 cancels the node's tasks while respecting blocked cancellation protection.
+Its sockets are gone at once, and each task still closes, once, those it holds
+as it unwinds; so it is with files and directories after a crash.
 `node.crash(policy)` also applies that node's disk crash model and can fail with
 `OutOfMemory`. `node.restart(f, args)` starts an owned task; it reports `NodeBusy`
 until old live tasks have ended and `SimulationEnded` after a final outcome.

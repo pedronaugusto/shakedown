@@ -162,8 +162,7 @@ fn closeAny(c: *Core, file: Io.File) void {
         return;
     }
     if (c.disk(c.nodeId())) |disk| {
-        _ = disk.model.handle(file.handle) catch c.doubleClose();
-        disk.model.close(file.handle);
+        c.closeOnDisk(disk.model, file.handle);
         c.wakeLocks(disk.model);
     }
 }
@@ -264,8 +263,7 @@ fn closeSlot(comptime inner: @FieldType(Io.VTable, "fileClose")) @FieldType(Io.V
                     _ = c.processes.pipes.end(real.handle) catch c.doubleClose();
                     c.processes.pipes.close(real.handle);
                 } else if (disk) |d| {
-                    _ = d.model.handle(real.handle) catch c.doubleClose();
-                    d.model.close(real.handle);
+                    c.closeOnDisk(d.model, real.handle);
                 }
             }
             if (disk) |d| c.wakeLocks(d.model);

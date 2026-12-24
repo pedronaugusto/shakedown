@@ -971,6 +971,13 @@ pub fn doubleClose(c: *Core) noreturn {
     c.abandon(t, .{ .double_close = t.report });
 }
 
+/// Closes a file or directory of the disk `model` for the running task. One a
+/// crash took from it is let go in silence.
+pub fn closeOnDisk(c: *Core, model: @FieldType(Fs, "model"), handle: Io.File.Handle) void {
+    if (model.held(handle) == null and !model.closeTaken(handle)) c.doubleClose();
+    model.close(handle);
+}
+
 /// Ends the run as unmodeled: the running task made `call`, which the
 /// simulation has no answer for. Outside the tasks there is no run to end,
 /// so it panics, naming the call.

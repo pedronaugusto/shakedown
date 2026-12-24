@@ -120,6 +120,9 @@ node_count: u32 = 0,
 addresses: std.ArrayList(struct { node: NodeId, address: Address }) = .empty,
 links: std.AutoHashMapUnmanaged(LinkKey, State) = .empty,
 sockets: std.AutoHashMapUnmanaged(Handle, *Socket) = .empty,
+/// The sockets a kill took from the tasks of a node, until each is closed.
+/// Room is kept in it for every socket there is.
+taken: std.AutoHashMapUnmanaged(Handle, void) = .empty,
 owned: std.ArrayList(*Socket) = .empty,
 idle: std.ArrayList(*Socket) = .empty,
 packets: std.ArrayList(*Packet) = .empty,
@@ -155,6 +158,7 @@ pub fn deinit(m: *Model) void {
     m.free_signals.deinit(m.gpa);
     m.signals.deinit(m.gpa);
     m.sockets.deinit(m.gpa);
+    m.taken.deinit(m.gpa);
     m.owned.deinit(m.gpa);
     m.idle.deinit(m.gpa);
     m.links.deinit(m.gpa);
@@ -356,6 +360,7 @@ pub fn socket(m: *Model, node: NodeId, kind: @FieldType(Socket, "kind"), address
     };
     if (m.next_handle >= limit) return error.SystemResources;
     try m.sockets.ensureUnusedCapacity(m.gpa, 1);
+    try m.taken.ensureUnusedCapacity(m.gpa, m.sockets.count() + 1);
     try m.idle.ensureTotalCapacity(m.gpa, m.owned.items.len + 1);
     try m.reserveSignals();
     const s = if (m.idle.pop()) |old| old else blk: {
@@ -871,15 +876,24 @@ pub fn closeOwned(m: *Model, owner: u32) void {
     }
 }
 
+/// Takes every socket of `node`. The tasks it had them from still have each to
+/// close, as they unwind.
 pub fn kill(m: *Model, node: NodeId) void {
     while (true) {
-        var found: ?Handle = null;
+        var found: ?*Socket = null;
         var it = m.sockets.valueIterator();
-        while (it.next()) |s| if (s.*.node == node and (found == null or handleId(s.*.handle) < handleId(found.?))) {
-            found = s.*.handle;
+        while (it.next()) |s| if (s.*.node == node and (found == null or handleId(s.*.handle) < handleId(found.?.handle))) {
+            found = s.*;
         };
-        m.abort(found orelse break);
+        const s = found orelse break;
+        if (!s.closed) m.taken.putAssumeCapacity(s.handle, {});
+        m.abort(s.handle);
     }
+}
+/// Whether `handle` was taken from whoever closes it now, who has not closed
+/// it before.
+pub fn closeTaken(m: *Model, handle: Handle) bool {
+    return m.taken.remove(handle);
 }
 pub fn nextDeadline(m: *Model) ?i64 {
     const p = m.queue.peek() orelse return null;

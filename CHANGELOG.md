@@ -36,6 +36,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `everyCrash` with a `class` recovers the state in which a bad sector was written again with the bytes it had, apart from the one in which that write was lost. The first was taken for the second and left out.
 - Names on a simulated disk with `.names = .darwin` that hold a Greek iota subscript with another mark (U+1FB3 U+0301 and U+1FB4) are one name, as canonical equivalence has them.
 - `Dir.createFile` over a Unix socket's path on a simulated disk fails with `NoDevice`, as `Dir.openFile` does. It emptied the socket's file and took writes.
+- A task may close the sockets, files and directories it held when its node was killed or crashed, or when the disk was crashed or restored under it. The first close of a handle the simulation took ends the run as `double_close` no more, so the ordinary `defer stream.close(io)` of a canceled task no longer hides the restart a test is about. A second close still does.
 
 ## [0.9.0] - 2026-12-23
 

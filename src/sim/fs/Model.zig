@@ -101,6 +101,9 @@ options: Options,
 root: *State,
 at: Io.Timestamp = .fromNanoseconds(0),
 handles: std.ArrayList(Handle) = .empty,
+/// The handles a crash or a restore took from whoever had them open, until
+/// each is closed. Room is kept in it for every open one.
+taken: std.AutoHashMapUnmanaged(u32, void) = .empty,
 next_handle: u32 = 1,
 lock_epoch: u32 = 0,
 maps: std.ArrayList([]align(std.heap.page_size_min) u8) = .empty,
@@ -142,6 +145,7 @@ pub fn deinit(fs: *Model) void {
     for (fs.maps.items) |memory| fs.gpa.free(memory);
     fs.maps.deinit(fs.gpa);
     fs.handles.deinit(fs.gpa);
+    fs.taken.deinit(fs.gpa);
     fs.root.release(fs.gpa);
     fs.gpa.destroy(fs);
 }
@@ -212,6 +216,7 @@ pub fn directory(fs: *Model, dir: Io.Dir) Error!u32 {
 pub fn openHandle(fs: *Model, inode: u32, read_access: bool, write_access: bool, path_only: bool, iterate: bool) !Io.File { // std's Io vtable returns this simulated handle to the code under test, which owns it as it owns a file the system opened
     if (fs.next_handle >= 0x1000_0000) return error.OutOfMemory;
     const id = fs.next_handle;
+    try fs.taken.ensureUnusedCapacity(fs.gpa, @intCast(fs.handles.items.len + 1));
     try fs.handles.append(fs.gpa, .{ .id = id, .inode = inode, .read = read_access, .write = write_access, .path_only = path_only, .iterate = iterate, .opened = id });
     fs.next_handle += 1;
     return .{ .handle = encode(id), .flags = .{ .nonblocking = false } };
@@ -222,6 +227,7 @@ pub fn dup(fs: *Model, raw: Io.File.Handle, owner: u32) Error!Io.File.Handle {
     if (fs.next_handle >= 0x1000_0000) return error.OutOfMemory;
     copy.id = fs.next_handle;
     copy.owner = owner;
+    try fs.taken.ensureUnusedCapacity(fs.gpa, @intCast(fs.handles.items.len + 1));
     try fs.handles.append(fs.gpa, copy);
     fs.next_handle += 1;
     return encode(copy.id);
@@ -250,6 +256,18 @@ pub fn closeOwned(fs: *Model, owner: u32, keep: []const Io.File.Handle) void {
             _ = fs.handles.swapRemove(i);
         } else i += 1;
     }
+}
+
+/// Takes every open handle, its locks with it. Whoever holds one still has
+/// it to close, as code that unwinds does.
+fn takeHandles(fs: *Model) void {
+    for (fs.handles.items) |h| fs.taken.putAssumeCapacity(h.id, {});
+    fs.handles.clearRetainingCapacity();
+}
+/// Whether `raw` was taken from whoever closes it now, who has not closed it
+/// before.
+pub fn closeTaken(fs: *Model, raw: Io.File.Handle) bool {
+    return fs.taken.remove(decode(raw) orelse return false);
 }
 
 pub fn close(fs: *Model, raw: Io.File.Handle) void {
@@ -1235,7 +1253,7 @@ pub fn crash(fs: *Model, policy: CrashPolicy) !void {
         }
     }
     try fs.crashed();
-    fs.handles.clearRetainingCapacity();
+    fs.takeHandles();
 }
 pub const Snapshot = struct {
     /// Owned reference; release once. Restore borrows it and keeps another reference.
@@ -1416,7 +1434,7 @@ pub fn restoreStorage(fs: *Model, snap: Snapshot) void {
 pub fn restore(fs: *Model, snap: Snapshot) void {
     aegis.assert.invariant(std.meta.eql(fs.gpa, snap.gpa), "std.meta.eql(fs.gpa, snap.gpa)");
     fs.restoreStorage(snap);
-    fs.handles.clearRetainingCapacity();
+    fs.takeHandles();
 }
 pub const Unit = struct { record: usize, sector: ?u64 };
 /// Bounded exploration: increasing number of retained effects, every subset

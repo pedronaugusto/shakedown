@@ -550,6 +550,57 @@ test "Net kill cancels node tasks resets peers crash keeps durable disk restart"
     try t.expectEqualStrings("kept", bytes);
 }
 
+test "Net a task of a killed or crashed node closes what it holds as it unwinds, and a second close is still a double close" {
+    const Work = struct {
+        fn holdsStream(io: Io, stream: Io.net.Stream) !void {
+            defer stream.close(io);
+            var b: [1]u8 = undefined;
+            _ = try read(io, stream, &b);
+        }
+        fn holdsListener(io: Io, address: Io.net.IpAddress) !void {
+            var server = try address.listen(io, .{});
+            defer server.deinit(io);
+            const stream = try server.accept(io);
+            stream.close(io);
+        }
+        fn holdsFile(io: Io, twice: bool) !void {
+            const dir = try Io.Dir.cwd().createDirPathOpen(io, "d", .{});
+            defer dir.close(io);
+            const file = try dir.createFile(io, "x", .{});
+            defer file.close(io);
+            defer if (twice) file.close(io);
+            try io.sleep(.fromSeconds(1), .awake);
+        }
+        fn restarted(called: *bool) void {
+            called.* = true;
+        }
+        fn run(s: *Sim, node: *Sim.Node, crash: bool, twice: bool, called: *bool) !void {
+            const io = node.io();
+            const pair = try Io.net.Socket.createPair(io, .{});
+            var stream = try io.concurrent(holdsStream, .{ io, Io.net.Stream{ .socket = pair[0] } });
+            var listener = try io.concurrent(holdsListener, .{ io, try Io.net.IpAddress.parseIp4("127.0.0.1", 9) });
+            var file = try io.concurrent(holdsFile, .{ io, twice });
+            try s.io().sleep(.fromMilliseconds(1), .awake);
+            if (crash) try node.crash(.lose_all) else node.kill();
+            try expect.failure(error.Canceled, stream.await(s.io()));
+            try expect.failure(error.Canceled, listener.await(s.io()));
+            try expect.failure(error.Canceled, file.await(s.io()));
+            try node.restart(restarted, .{called});
+        }
+    };
+    for ([_]bool{ false, true }) |crash| {
+        const sim = try Sim.init(t.allocator, .{ .watchdog = null });
+        defer sim.deinit();
+        var called = false;
+        try finished(sim.run(Work.run, .{ sim, try sim.node("a", .{}), crash, false, &called }));
+        try t.expect(called);
+    }
+    const sim = try Sim.init(t.allocator, .{ .watchdog = null });
+    defer sim.deinit();
+    var called = false;
+    try t.expect(sim.run(Work.run, .{ sim, try sim.node("a", .{}), true, true, &called }) == .double_close);
+}
+
 const Replay = struct {
     fn run(io: Io, a: *Sim.Node, b: *Sim.Node, aa: Io.net.IpAddress, ba: Io.net.IpAddress, checksum: *u64) !void {
         _ = io;

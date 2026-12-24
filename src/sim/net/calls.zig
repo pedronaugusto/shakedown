@@ -211,8 +211,11 @@ const slots = struct {
         const m = begin(c);
         for (sockets) |s| {
             // Sockets keep their numbers for the run: one that is gone, or
-            // closed, was closed before.
-            const live = m.sockets.get(s.handle) orelse c.doubleClose();
+            // closed, was closed before, unless a kill took it.
+            const live = m.sockets.get(s.handle) orelse {
+                if (m.closeTaken(s.handle)) continue;
+                c.doubleClose();
+            };
             if (live.node != node) continue;
             if (live.closed) c.doubleClose();
             m.close(s.handle);
