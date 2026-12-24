@@ -10,20 +10,26 @@
 
 const std = @import("std");
 const Io = std.Io;
+const aegis = @import("aegis");
 const shakedown = @import("shakedown");
 const airlock = @import("airlock");
 const airlock_testing = @import("airlock.testing");
 
-/// The code under test: try `attempt` up to `tries` times, sleeping one
-/// second, then two, then four between tries.
-fn retry(io: Io, tries: u32, attempts: *std.atomic.Value(u32)) error{ GaveUp, Canceled }!void {
-    var backoff: Io.Duration = .fromSeconds(1);
-    for (0..tries) |_| {
-        if (attempts.fetchAdd(1, .acq_rel) + 1 == tries) return;
-        try io.sleep(backoff, .awake);
-        backoff = .fromNanoseconds(backoff.nanoseconds * 2);
+/// How often the code under test tried.
+const Attempts = aegis.units.Count(struct {}, u32);
+/// The attempts so far, counted by the code's task and read by the test's.
+const Tried = aegis.Atomic(Attempts);
+
+/// The code under test: tries until the attempt numbered `succeeds`, sleeping
+/// one second, then two, then four between tries.
+fn retry(io: Io, succeeds: Attempts, attempts: *Tried) Io.Cancelable!void {
+    var backoff: aegis.units.Duration(.second, u32) = .fromRaw(1);
+    while (true) {
+        _ = attempts.fetchAddWrapping(.fromRaw(1), .acq_rel);
+        if (attempts.load(.acquire).eql(succeeds)) return;
+        try io.sleep(backoff.toIoDuration(), .awake);
+        backoff = backoff.saturatingMul(2);
     }
-    return error.GaveUp;
 }
 
 /// The property: a number printed and parsed back is the same number.
@@ -41,8 +47,8 @@ pub fn main(init: std.process.Init) !void {
     const io = clock.io();
     const start = Io.Timestamp.now(io, .awake);
 
-    var attempts: std.atomic.Value(u32) = .init(0);
-    var task = try io.concurrent(retry, .{ io, 3, &attempts });
+    var attempts: Tried = .init(.fromRaw(0));
+    var task = try io.concurrent(retry, .{ io, Attempts.fromRaw(3), &attempts });
 
     // Wait until the task sleeps, then let exactly its backoff pass. Both
     // waits share one deadline in real time, on the base.
@@ -50,11 +56,11 @@ pub fn main(init: std.process.Init) !void {
     try clock.awaitArmed(1, patience);
     clock.advance(.fromSeconds(1));
     try clock.awaitArmed(1, patience);
-    std.debug.assert(clock.advanceToNext().?.nanoseconds == 2 * std.time.ns_per_s);
+    std.debug.assert(clock.advanceToNext().?.nanoseconds == Io.Duration.fromSeconds(2).nanoseconds);
     try task.await(io);
 
-    std.debug.assert(attempts.load(.acquire) == 3);
-    std.debug.assert(start.durationTo(.now(io, .awake)).nanoseconds == 3 * std.time.ns_per_s);
+    std.debug.assert(attempts.load(.acquire).eql(.fromRaw(3)));
+    std.debug.assert(start.durationTo(.now(io, .awake)).nanoseconds == Io.Duration.fromSeconds(3).nanoseconds);
 
     // An allocator that counts, for a test that bounds what code allocates.
     var counting: shakedown.alloc.Counting = .init(std.heap.page_allocator);
@@ -86,10 +92,10 @@ pub fn main(init: std.process.Init) !void {
     // choice are the simulation's, so no test thread moves time.
     const sim = try shakedown.Sim.init(init.gpa, .{ .seed = 1 });
     defer sim.deinit();
-    var tries: std.atomic.Value(u32) = .init(0);
+    var tries: Tried = .init(.fromRaw(0));
     const began = sim.now(.awake);
-    std.debug.assert(sim.run(retry, .{ sim.io(), 3, &tries }) == .finished);
-    std.debug.assert(began.durationTo(sim.now(.awake)).nanoseconds == 3 * std.time.ns_per_s);
+    std.debug.assert(sim.run(retry, .{ sim.io(), Attempts.fromRaw(3), &tries }) == .finished);
+    std.debug.assert(began.durationTo(sim.now(.awake)).nanoseconds == Io.Duration.fromSeconds(3).nanoseconds);
 
     // A property over a hundred cases. It holds, so `check` returns; one
     // that failed would be shrunk, and printed with the tape that replays it.

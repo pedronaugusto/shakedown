@@ -263,6 +263,7 @@ pub fn dev(b: *std.Build, tools: type) void {
             .target = target,
             .optimize = optimize,
             .imports = &.{
+                .{ .name = "aegis", .module = aegis_dependency.module("aegis") },
                 .{ .name = "shakedown", .module = module },
                 .{ .name = "airlock", .module = airlock.module("airlock") },
                 .{ .name = "airlock.testing", .module = tools.airlock.testing(airlock, module) },

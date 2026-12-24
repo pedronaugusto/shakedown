@@ -40,7 +40,8 @@ patch release never breaks.
 
 ## Usage
 
-[examples/usage.zig](examples/usage.zig) tests a retry loop that backs off one second, then two.
+[examples/usage.zig](examples/usage.zig) tests a retry loop that backs off one second, then two,
+and counts its attempts in `Tried`, an aegis `Atomic` of a count.
 The task sleeps on the clock, and the test lets exactly each backoff pass. A
 `FaultIo` then fails the first sync of a file made durable through
 [airlock](https://github.com/pedronaugusto/airlock), whose seam turns each of
@@ -59,8 +60,8 @@ var clock: shakedown.Clock = .init(init.io, .{});
 const io = clock.io();
 const start = Io.Timestamp.now(io, .awake);
 
-var attempts: std.atomic.Value(u32) = .init(0);
-var task = try io.concurrent(retry, .{ io, 3, &attempts });
+var attempts: Tried = .init(.fromRaw(0));
+var task = try io.concurrent(retry, .{ io, Attempts.fromRaw(3), &attempts });
 
 // Wait until the task sleeps, then let exactly its backoff pass. Both
 // waits share one deadline in real time, on the base.
@@ -68,11 +69,11 @@ const patience: Io.Timeout = .{ .deadline = .fromNow(init.io, .{ .raw = .fromSec
 try clock.awaitArmed(1, patience);
 clock.advance(.fromSeconds(1));
 try clock.awaitArmed(1, patience);
-std.debug.assert(clock.advanceToNext().?.nanoseconds == 2 * std.time.ns_per_s);
+std.debug.assert(clock.advanceToNext().?.nanoseconds == Io.Duration.fromSeconds(2).nanoseconds);
 try task.await(io);
 
-std.debug.assert(attempts.load(.acquire) == 3);
-std.debug.assert(start.durationTo(.now(io, .awake)).nanoseconds == 3 * std.time.ns_per_s);
+std.debug.assert(attempts.load(.acquire).eql(.fromRaw(3)));
+std.debug.assert(start.durationTo(.now(io, .awake)).nanoseconds == Io.Duration.fromSeconds(3).nanoseconds);
 
 // An allocator that counts, for a test that bounds what code allocates.
 var counting: shakedown.alloc.Counting = .init(std.heap.page_allocator);
@@ -104,10 +105,10 @@ std.debug.assert(fio.count(.dirCreateFile) == 1);
 // choice are the simulation's, so no test thread moves time.
 const sim = try shakedown.Sim.init(init.gpa, .{ .seed = 1 });
 defer sim.deinit();
-var tries: std.atomic.Value(u32) = .init(0);
+var tries: Tried = .init(.fromRaw(0));
 const began = sim.now(.awake);
-std.debug.assert(sim.run(retry, .{ sim.io(), 3, &tries }) == .finished);
-std.debug.assert(began.durationTo(sim.now(.awake)).nanoseconds == 3 * std.time.ns_per_s);
+std.debug.assert(sim.run(retry, .{ sim.io(), Attempts.fromRaw(3), &tries }) == .finished);
+std.debug.assert(began.durationTo(sim.now(.awake)).nanoseconds == Io.Duration.fromSeconds(3).nanoseconds);
 
 // A property over a hundred cases. It holds, so `check` returns; one
 // that failed would be shrunk, and printed with the tape that replays it.
