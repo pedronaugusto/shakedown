@@ -185,8 +185,12 @@ fn free(ptr: *anyopaque, memory: []u8, alignment: Alignment, ret_addr: usize) vo
         release(oldest);
         _ = state.mappings.remove(@intFromPtr(oldest.base));
     }
-    if (state.freed_head == state.freed.items.len) {
-        state.freed.clearRetainingCapacity();
+    // The blocks still held move to the front once they are no more than
+    // those given back, so the list holds at most two entries for each.
+    const kept = state.freed.items[state.freed_head..];
+    if (kept.len <= state.freed_head) {
+        @memcpy(state.freed.items[0..kept.len], kept);
+        state.freed.shrinkRetainingCapacity(kept.len);
         state.freed_head = 0;
     }
 }

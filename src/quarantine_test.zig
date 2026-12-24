@@ -146,6 +146,20 @@ test "reuse_after gives the oldest freed ranges back past its limit" {
     try testing.expect(state.mappings.contains(@intFromPtr(blocks[3].ptr)));
 }
 
+test "the list of freed blocks grows with those held, not with those freed" {
+    if (!Quarantine.supported) return error.SkipZigTest;
+    const page = std.heap.pageSize();
+    var q: Quarantine = .init(.{ .reuse_after = .fromRaw(2 * page) });
+    defer q.deinit();
+    const gpa = q.allocator();
+    for (0..2_000) |_| gpa.free(try gpa.alloc(u8, page));
+    var held = q.state.acquire();
+    defer held.deinit();
+    const state = held.value();
+    try expect.equal(@as(usize, 2 * page), state.quarantined);
+    try testing.expect(state.freed.items.len <= 4);
+}
+
 test "a safe allocator over a quarantine finds no leak and reuses nothing" {
     var q: Quarantine = .init(.{});
     defer q.deinit();

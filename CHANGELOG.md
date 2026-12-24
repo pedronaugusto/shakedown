@@ -16,6 +16,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `everyFault` tries every fault at a step, however many `errors`, `lost_answers` and `faultsFor` name. Those past the thirty-second were left out, with the cancel and the short transfers, and nothing said so.
 - `everyCrash` takes the point after `run` returned for the last one where a process was killed in a call too. It took an earlier one, so a constant `promised` could hide a sync that is missing.
 - `everyCrash` fills `diagnostics` when `setUp` or the run itself fails, with the error and the trace; a run that deadlocked, ran out of time or was ended otherwise is named as `everyFault` names it, and so is a recovery, which was `error.CheckFailed`.
+- `alloc.Quarantine` with `reuse_after` keeps an entry for each block it holds, not for each block ever freed: a soak run's memory grew by 24 bytes a free.
 
 ## [0.9.0] - 2026-12-23
 
