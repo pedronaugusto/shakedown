@@ -1098,6 +1098,91 @@ test "an operation still pending at a second await is not counted again, and one
     }
 }
 
+test "an operation tried again after its timeout is an operation of its own, wherever its batch lay" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest; // a file opened as this one is not a pollable batch operation there
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "data", .data = "ready" });
+    const file = try tmp.dir.openFile(testing.io, "data", .{});
+    defer file.close(testing.io);
+    var clock: shakedown.Clock = .init(testing.io, .{ .advance = .{ .auto = .{} } });
+    const fio = try FaultIo.init(testing.allocator, clock.io(), .{ .plan = &.{
+        .{ .at = .{ .nth = .{ .call = .file_read_streaming, .n = 1 } }, .fault = .stall },
+        .{ .at = .{ .nth = .{ .call = .file_read_streaming, .n = 3 } }, .fault = .{ .fail = error.InputOutput } },
+    } });
+    defer fio.deinit();
+    const io = fio.io();
+    var buffer: [8]u8 = undefined;
+    var data = [_][]u8{&buffer};
+    // std's `operateTimeout` leaves its batch uncanceled when its time runs
+    // out, and makes the next one where that was.
+    var answers: [3]anyerror!usize = undefined;
+    for (&answers) |*answer| answer.* = if (io.operateTimeout(
+        .{ .file_read_streaming = .{ .file = file, .data = &data } },
+        .{ .duration = .{ .raw = .fromMilliseconds(20), .clock = .awake } },
+    )) |result| result.file_read_streaming else |err| err;
+    try expect.failure(error.Timeout, answers[0]);
+    try expect.equal(@as(usize, 5), try answers[1]);
+    try expect.failure(error.InputOutput, answers[2]);
+    try expect.equal(@as(u64, 3), fio.count(.file_read_streaming));
+}
+
+test "a cancel planned on a batched operation is recorded only where it lands" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "data", .data = "ready" });
+    const file = try tmp.dir.openFile(testing.io, "data", .{});
+    defer file.close(testing.io);
+    for ([_]Io.CancelProtection{ .blocked, .unblocked }) |protection| {
+        const fio = try FaultIo.init(testing.allocator, testing.io, .{ .trace = .all, .plan = &.{
+            .{ .at = .{ .nth = .{ .call = .file_read_streaming, .n = 1 } }, .fault = .cancel },
+        } });
+        defer fio.deinit();
+        const io = fio.io();
+        const was = io.swapCancelProtection(protection);
+        var buffers: [1][4]u8 = undefined;
+        var results: [1]anyerror!usize = undefined;
+        const read = readBatch(io, file, &buffers, &results);
+        _ = io.swapCancelProtection(was);
+        switch (protection) {
+            .blocked => {
+                try read;
+                try expect.equal(@as(usize, 4), try results[0]);
+            },
+            .unblocked => try expect.failure(error.Canceled, read),
+        }
+        const marked = for (fio.trace().records()) |r| {
+            if (r.event.call == .file_read_streaming) break r.event.fault != null;
+        } else return error.NotRecorded;
+        try expect.equal(protection == .unblocked, marked);
+    }
+}
+
+test "a batch await whose answer is lost has made its operations, and next gives them" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest; // a file opened as this one is not a pollable batch operation there
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "data", .data = "ready" });
+    const file = try tmp.dir.openFile(testing.io, "data", .{});
+    defer file.close(testing.io);
+    const fio = try FaultIo.init(testing.allocator, testing.io, .{ .trace = .all, .plan = &.{
+        .{ .at = .{ .nth = .{ .call = .batchAwaitConcurrent, .n = 1 } }, .fault = .{ .fail_after = error.Timeout } },
+    } });
+    defer fio.deinit();
+    const io = fio.io();
+    var buffer: [8]u8 = undefined;
+    var data = [_][]u8{&buffer};
+    var storage: [1]Io.Operation.Storage = undefined;
+    var batch: Io.Batch = .init(&storage);
+    defer batch.cancel(io);
+    batch.addAt(0, .{ .file_read_streaming = .{ .file = file, .data = &data } });
+    try expect.failure(error.Timeout, batch.awaitConcurrent(io, .none));
+    try expect.equal(@as(usize, 5), try batch.next().?.result.file_read_streaming);
+    for (fio.trace().records()) |r| if (r.event.call == .batchAwaitConcurrent) {
+        try expect.equal(@as(anyerror, error.Timeout), r.event.outcome.err);
+    };
+}
+
 test "a planned Canceled is a cancel: under blocked protection it does not land, on a seam's raw call or FaultIo's own" {
     const entries = [_]IoPlan.Entry{
         .{ .at = .{ .nth = .{ .call = .foreign, .n = 1 } }, .fault = .{ .fail = error.Canceled } },

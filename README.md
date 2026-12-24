@@ -234,8 +234,9 @@ seen to submit one read however often it waits. A failure or a short read of
 nothing completes a batched operation at once; a stalled one is kept from the
 base until the batch is canceled, and an await with nothing else to wait on waits
 out its timeout on the base, which a `Clock` makes virtual. A cancel planned on a
-batched operation lands on the await. `count` reports calls by
-kind; the trace keeps every record, the last n or none, and hashes what it keeps
+batched operation lands on the await. An operation submitted again is another
+call, in the same batch or in one made where the last was, as each try of a
+receive with a timeout makes. `count` reports calls by kind; the trace keeps every record, the last n or none, and hashes what it keeps
 so two runs can be compared. With `track_paths`, the default, opened directories
 and files are named by the paths they were opened with, joined across `openDir`,
 so a plan can fail the sync of `repo/objects/pack.idx` and not another file.

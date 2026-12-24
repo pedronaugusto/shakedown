@@ -1408,8 +1408,15 @@ fn stall(f: *FaultIo) Io.Cancelable {
 const kept_batches = 16;
 
 /// What `FaultIo` knows of one batch: per operation, by its index in the
-/// batch's storage, whether an await decided it and what is left to do to
-/// it.
+/// batch's storage, what an await's decision left to do to it.
+///
+/// An operation is decided by the first await that finds it submitted. One
+/// that an await leaves submitted is put among the batch's pending ones
+/// until the next (`hold`, `restore`), as a base keeps what it has begun, so
+/// whatever is submitted when an await starts has not been decided. An
+/// address cannot tell: a batch given up without a cancel, as std's
+/// `operateTimeout` gives up its own when its time runs out, leaves its
+/// place to the next one.
 ///
 /// Only the task using a batch reads or changes its state, as only one
 /// task uses a batch at a time. A state is never freed before the
@@ -1423,18 +1430,15 @@ const Batched = struct {
     /// A short operation's cut buffers, alive until it completes: made the
     /// first time an index is cut, and kept with the state.
     cuts: []?*Buffers,
-    /// Bumped by every await; an operation decided by this one carries it.
-    round: u64 = 0,
 
     const Op = struct {
-        decided: bool = false,
         /// Kept from the base until the batch is canceled.
         stalled: bool = false,
         /// A lost answer, given when the operation completes.
         after: ?anyerror = null,
-        /// The await that decided it, its step, its path and what the plan
-        /// gave it.
-        round: u64 = 0,
+        /// The operation itself, while it waits between two awaits.
+        held: ?Io.Operation = null,
+        /// Its step, its path and what the plan gave it.
         step: u64 = 0,
         path: ?[]const u8 = null,
         fault: ?IoFault = null,
@@ -1473,7 +1477,9 @@ fn batchOf(f: *FaultIo, b: *Io.Batch, make: bool) ?*Batched {
     var held = f.acquire();
     defer held.deinit(f.base);
     const s = held.value();
-    const state = if (make) f.batchEntry(s, b) orelse return null else s.batches.get(b) orelse return null;
+    const state = (if (make) f.batchEntry(s, b) else s.batches.get(b)) orelse return null;
+    // Without `make` it may be the state of another batch that was here.
+    if (!state.fits(b)) return null;
     f.last_batch.store(state, .release);
     return state;
 }
@@ -1559,30 +1565,40 @@ fn AwaitError(comptime concurrent: bool) type {
 
 /// An await: each operation the batch holds that no await has seen is a
 /// call, decided in submission order; then the await, itself a call,
-/// waits on the base for what the base may complete.
+/// waits on the base for what the base may complete. A cancel that lands on
+/// an operation is the await's, whatever was planned for the await itself.
 fn batchAwait(f: *FaultIo, comptime concurrent: bool, b: *Io.Batch, timeout: Io.Timeout) AwaitError(concurrent)!void {
     const call: IoCall = if (concurrent) .batchAwaitConcurrent else .batchAwaitAsync;
     _ = f.counts[@backingInt(call)].fetchAddWrapping(.fromRaw(1), .monotonic);
     const state = f.batchOf(b, true);
+    defer if (state) |s| hold(b, s);
     const work = if (state) |s| f.takeOperations(b, s) else false;
     const d: Decision = if (f.watching.contains(call)) f.decide(call, .{}) else .{ .step = f.steps_.take(), .fault = null };
-    var lands = if (work) f.applyOperations(b, state.?) else false;
     var event: IoEvent = .{ .call = call, .fault = if (d.fault) |x| x else null };
+    if (work and f.applyOperations(b, state.?)) {
+        if (d.fault) |x| if (!plansCancel(x)) {
+            event.fault = null;
+        };
+        return f.awaitFailed(concurrent, d.step, &event, error.Canceled);
+    }
     const fault = f.prelude(d.fault, true) catch |err| return f.awaitFailed(concurrent, d.step, &event, err);
     if (fault) |x| switch (x) {
         .fail => |err| return f.awaitFailed(concurrent, d.step, &event, err),
-        .cancel => lands = true,
+        .cancel => {
+            if (f.land()) return f.awaitFailed(concurrent, d.step, &event, error.Canceled);
+            if (plansCancel(d.fault.?)) event.fault = null;
+        },
         .stall => return f.awaitFailed(concurrent, d.step, &event, f.stall()),
         .fail_after, .short, .spurious_wake, .delay, .call, .crash => {},
     };
-    if (lands) {
-        if (f.land()) return f.awaitFailed(concurrent, d.step, &event, error.Canceled);
-        if (d.fault != null and plansCancel(d.fault.?)) event.fault = null;
-    }
     if (f.rearmedLands()) return f.awaitFailed(concurrent, d.step, &event, error.Canceled);
+    if (state) |s| restore(b, s);
     const result = f.awaitBase(concurrent, b, state, timeout);
     if (state) |s| finished(b, s);
-    event.outcome = if (result) |_| .{ .ok = 0 } else |err| .{ .err = err };
+    if (result) |_| {
+        // What completed stays in the batch, for `next` to give.
+        if (fault) |x| if (x == .fail_after) return f.awaitFailed(concurrent, d.step, &event, x.fail_after);
+    } else |err| event.outcome = .{ .err = err };
     f.record(d.step, event);
     return result;
 }
@@ -1594,11 +1610,11 @@ fn awaitFailed(f: *FaultIo, comptime concurrent: bool, step: u64, event: *IoEven
     return failAs(E, E, err);
 }
 
-/// Counts, steps and decides each submitted operation no await has
-/// decided, as if it were operated alone. Returns whether any of them
-/// needs `applyOperations`: a fault, or a record to make.
+/// Counts, steps and decides each submitted operation, as if it were
+/// operated alone: none has been decided, since `hold` leaves none
+/// submitted that was. Returns whether any of them needs
+/// `applyOperations`: a fault, or a record to make.
 fn takeOperations(f: *FaultIo, b: *Io.Batch, state: *Batched) bool {
-    state.round += 1;
     var work = false;
     var index = b.submitted.head;
     while (index != .none) {
@@ -1606,12 +1622,11 @@ fn takeOperations(f: *FaultIo, b: *Io.Batch, state: *Batched) bool {
         const submission = &b.storage[i].submission;
         index = submission.node.next;
         const op = &state.ops[i];
-        if (op.decided) continue;
         switch (submission.operation) {
             inline else => |o, tag| {
                 const call = comptime @field(IoCall, @tagName(tag));
                 _ = f.counts[@backingInt(call)].fetchAddWrapping(.fromRaw(1), .monotonic);
-                op.* = .{ .decided = true, .round = state.round };
+                op.* = .{};
                 if (f.watching.contains(call)) {
                     const handle = operationHandle(@TypeOf(o), o);
                     var held = f.acquire();
@@ -1631,8 +1646,8 @@ fn takeOperations(f: *FaultIo, b: *Io.Batch, state: *Batched) bool {
 /// What this await's decisions do to its operations, and their records. A
 /// failure or a short read of nothing completes an operation here;
 /// anything else leaves it for the base, or keeps it from the base.
-/// Returns whether one asked for a cancel, which lands on the await, since
-/// a batched operation has no `Canceled` of its own.
+/// Returns whether a cancel planned on one landed: on the await, since a
+/// batched operation has no `Canceled` of its own.
 fn applyOperations(f: *FaultIo, b: *Io.Batch, state: *Batched) bool {
     var lands = false;
     var previous: Io.Operation.OptionalIndex = .none;
@@ -1640,13 +1655,7 @@ fn applyOperations(f: *FaultIo, b: *Io.Batch, state: *Batched) bool {
     while (index != .none) {
         const i = index.toIndex();
         const next = b.storage[i].submission.node.next;
-        const op = &state.ops[i];
-        if (op.round != state.round) {
-            previous = index;
-            index = next;
-            continue;
-        }
-        switch (f.applyOperation(&b.storage[i], op, &state.cuts[i])) {
+        switch (f.applyOperation(&b.storage[i], &state.ops[i], &state.cuts[i])) {
             .submitted => previous = index,
             .cancel => {
                 lands = true;
@@ -1676,9 +1685,11 @@ fn applyOperation(f: *FaultIo, storage: *Io.Operation.Storage, op: *Batched.Op, 
             defer f.record(op.step, event);
             const fault = f.preludeAnywhere(op.fault) orelse return .submitted;
             switch (fault) {
-                .cancel => return .cancel,
+                .cancel => {
+                    if (f.land()) return .cancel;
+                    if (plansCancel(op.fault.?)) event.fault = null;
+                },
                 .fail => |err| {
-                    if (err == error.Canceled) return .cancel;
                     event.outcome = .{ .err = err };
                     return .{ .completed = failedOperation(tag, err) };
                 },
@@ -1737,35 +1748,99 @@ fn awaitBase(f: *FaultIo, comptime concurrent: bool, b: *Io.Batch, state: ?*Batc
     return f.base.vtable.batchAwaitConcurrent(f.base.userdata, b, timeout);
 }
 
-/// The completions, each given what its decision left for it, and
-/// forgotten as decided: its index may be submitted again.
+/// Puts what an await leaves submitted among the batch's pending
+/// operations, where the next await finds it decided.
+fn hold(b: *Io.Batch, state: *Batched) void {
+    var index = b.submitted.head;
+    while (index != .none) {
+        const storage = &b.storage[index.toIndex()];
+        const submission = storage.submission;
+        state.ops[index.toIndex()].held = submission.operation;
+        const last = b.pending.tail;
+        storage.* = .{ .pending = .{ .node = .{ .prev = last, .next = .none }, .tag = submission.operation, .userdata = undefined } };
+        switch (last) {
+            .none => b.pending.head = index,
+            else => b.storage[last.toIndex()].pending.node.next = index,
+        }
+        b.pending.tail = index;
+        index = submission.node.next;
+    }
+    b.submitted = .empty;
+}
+
+/// Submits again, ahead of what is submitted now, what `hold` put among the
+/// pending operations.
+fn restore(b: *Io.Batch, state: *Batched) void {
+    var held = takeHeld(b, state);
+    putBack(b, &held);
+}
+
+/// Takes what `hold` put among the pending operations off them, as
+/// submissions in their order. The others there are the base's.
+fn takeHeld(b: *Io.Batch, state: *Batched) Io.Operation.List {
+    var taken: Io.Operation.List = .empty;
+    var index = b.pending.head;
+    while (index != .none) {
+        const storage = &b.storage[index.toIndex()];
+        const node = storage.pending.node;
+        const op = &state.ops[index.toIndex()];
+        if (op.held) |operation| {
+            op.held = null;
+            switch (node.prev) {
+                .none => b.pending.head = node.next,
+                else => |prev| b.storage[prev.toIndex()].pending.node.next = node.next,
+            }
+            switch (node.next) {
+                .none => b.pending.tail = node.prev,
+                else => |next| b.storage[next.toIndex()].pending.node.prev = node.prev,
+            }
+            storage.* = .{ .submission = .{ .node = .{ .next = .none }, .operation = operation } };
+            switch (taken.tail) {
+                .none => taken.head = index,
+                else => |tail| b.storage[tail.toIndex()].submission.node.next = index,
+            }
+            taken.tail = index;
+        }
+        index = node.next;
+    }
+    return taken;
+}
+
+/// The completions, each given what its decision left for it.
 fn finished(b: *Io.Batch, state: *Batched) void {
     var index = b.completed.head;
     while (index != .none) {
         const i = index.toIndex();
         const completion = &b.storage[i].completion;
         const op = &state.ops[i];
-        if (op.decided) {
-            if (op.after) |err| completion.result = lostAnswer(completion.result, err);
-            op.* = .{};
-        }
+        if (op.after) |err| completion.result = lostAnswer(completion.result, err);
+        op.* = .{};
         index = completion.node.next;
     }
 }
 
-/// Forgets what was decided of the operations a cancel called off.
-fn forgetUnused(b: *Io.Batch, state: *Batched) void {
-    var index = b.unused.head;
+/// Calls off what `hold` kept, as `Io.Batch.cancel` does what is submitted.
+fn callOff(b: *Io.Batch, state: *Batched) void {
+    var index = takeHeld(b, state).head;
     while (index != .none) {
-        const i = index.toIndex();
-        state.ops[i] = .{};
-        index = b.storage[i].unused.next;
+        const storage = &b.storage[index.toIndex()];
+        const next = storage.submission.node.next;
+        const last = b.unused.tail;
+        storage.* = .{ .unused = .{ .prev = last, .next = .none } };
+        switch (last) {
+            .none => b.unused.head = index,
+            else => b.storage[last.toIndex()].unused.next = index,
+        }
+        b.unused.tail = index;
+        index = next;
     }
 }
 
 /// A batch's cancel, a call of its own; then the lost answers of what
 /// completed meanwhile.
 fn batchCancel(f: *FaultIo, b: *Io.Batch) void {
+    const state = if (f.batch_count.load(.monotonic).eql(.fromRaw(0))) null else f.batchOf(b, false);
+    if (state) |s| callOff(b, s);
     _ = f.counts[@backingInt(IoCall.batchCancel)].fetchAddWrapping(.fromRaw(1), .monotonic);
     if (!f.watching.contains(.batchCancel)) {
         _ = f.steps_.take();
@@ -1776,12 +1851,8 @@ fn batchCancel(f: *FaultIo, b: *Io.Batch) void {
         f.base.vtable.batchCancel(f.base.userdata, b);
         f.record(d.step, .{ .call = .batchCancel, .fault = if (d.fault) |x| x else null });
     }
-    // What completed while it was called off may owe a lost answer, and
-    // what it called off is forgotten: its index may be submitted again.
-    if (f.batch_count.load(.monotonic).eql(.fromRaw(0))) return;
-    const state = f.batchOf(b, false) orelse return;
-    finished(b, state);
-    forgetUnused(b, state);
+    // What completed while it was called off may owe a lost answer.
+    finished(b, state orelse return);
     // Past the states kept, the batch's goes now: it may be gone for good.
     if (f.batch_count.load(.monotonic).compare(.fromRaw(kept_batches)) != .gt) return;
     var held = f.acquire();
