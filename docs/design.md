@@ -236,30 +236,36 @@ The raw sites that remain, each with the reason it is allowed:
 - No danger there. Frame offsets and sizes are bytes of one frame, laid out in one
   function. Futex addresses and their bucket hash are addresses used as numbers.
   `steps`, `ready_seq`, `timer_seq` and `Steps` count up by one from zero.
-  Virtual time is `i64` nanoseconds, all clocks in the same unit, every addition
-  saturating by design (a sleep of the largest duration is a sleep for ever) and
-  every conversion from `Io.Duration` or `Io.Timestamp` made in
-  `Core.nanoseconds`, which saturates. aegis's `Instant` and `Duration` now have
-  saturating forms, so the reason against adopting them has gone; the clock,
-  the network model and the watchdog still keep plain `i64` nanoseconds, and
-  moving them is a change of its own, measured on its own.
+  Virtual time is nanoseconds in an `i64`, all clocks in the same unit, every
+  addition saturating by design (a sleep of the largest duration is a sleep for
+  ever). std's durations and timestamps come in by aegis's clamped conversions,
+  in `src/nanoseconds.zig`; the network model, also built as a module of its own
+  for its benchmark, converts its own the same way. `Clock` and the watchdog keep
+  aegis's typed readings and spans; the core's clocks and deadlines and the
+  network model keep the plain number.
   `FaultIo`'s key for the calling task is a `u64` of its caller's own choosing over
   any base `Io`: `Sim` hands it the task's number at one place.
   Hashing a task or node id into a trace digest or a seed (the digest of
   a new task, the network's input digests) takes its number.
 - A C or OS boundary. `Quarantine` does page arithmetic on `usize` for `mmap`,
   `mprotect` and `madvise`.
+- std's own contract. `Clock` and `Sim` read the futex word `std.Io` hands them with
+  `@atomicLoad`: it is a `*const u32` of the caller's. `alloc.LockProbe` reads std's
+  mutexes and flags, the locks of the code under test. `src/conformance.zig` uses
+  `Io.Mutex`, `Io.Condition`, `Io.RwLock` and `Io.Event` because they are what it
+  checks an `Io` with.
+- 64 bits on a 32-bit target. std refuses an atomic of 64 bits there, so
+  `src/wide.zig` holds such a value as two halves under a sequence count; elsewhere
+  its cell is `aegis.Atomic`.
 
-The package's glint configuration (`ci/preflight.json`) gates A004 (ids, byte counts and
-limits) and Z026 over `src` and `bench`, tests and benchmarks included. A001 to A003,
-which watch `Guarded`, are reports: glint decides them only for a receiver whose type
-it resolves and an acquisition whose `defer` is the last statement of its block, so on
-this code they leave 42 sites undecided, and a gate treats an undecided site as a
-failure. They gate once glint can decide the code as written. A site that carries
-`glint-ignore` says why; one that glint no longer finds fails as stale. None is left in
-`src`: the link table is keyed by its two node ids (`net/Model.LinkKey`), a node's
-context is found by its id, and a search's actor numbers are issued as tasks are spawned,
-none of them reading an id's number.
+The package's glint configuration (`ci/preflight.json`) gates P003 (a function's
+length), A001 (the internal fields of aegis's types), A004 (a bare value of theirs given
+to arithmetic or a comparison) and Z026 (an error discarded) over `src` and `bench`, tests
+and benchmarks included. A site that carries `glint-ignore` says why; one that glint no
+longer finds fails as stale. `src` holds one, the line a failed assertion prints
+(`expect.zig`). No other site needs one: the link table is keyed by its two node ids
+(`net/Model.LinkKey`), a node's context is found by its id, and a search's actor numbers
+are issued as tasks are spawned, none of them reading an id's number.
 
 The tests that guard these types are written with plain integers and without
 importing aegis (`src/reference_test.zig`): an event hashed as its plain twin, task
@@ -671,21 +677,24 @@ process cannot.
 - **One simulated `Io`, `Sim`.** Time moves only when the test or the simulator says so, and when no task can
   run it advances to the next timer. Files, the network, programs, the scheduler and the fault plan are parts of
   that one `Io`, all state is the `Sim` value's (no globals), and every decision is seeded.
-- **Layers on one primitive.** Each concern (`Clock`, `FaultIo`, `Sim.Fs`, `Sim.Net`, `Sim.Programs`) is an
-  `Io` wrapper that owns a group of vtable slots and forwards the rest, built on `Layer`, which is also the one
-  way a test builds an `Io` double. A new capability is a new layer or option, never a changed signature.
+- **Layers on one primitive.** `Layer` overrides some vtable slots and forwards the rest. `Clock` and a node's
+  routing are built on it, and it is the one way a test builds an `Io` double. `FaultIo` wraps every slot and
+  `Sim` answers every slot, so each is a whole table; the disk, the network and the programs are parts of `Sim`,
+  their slots in the `calls.zig` beside each model. A new capability is a new layer or option, never a changed
+  signature.
 - **One entropy source.** Property inputs, schedule choices, latency, chance faults and crash outcomes all draw
   from one `Source`, recorded as a choice tape, so shrinking an input, a fault plan and a schedule is one
   algorithm on one tape. A `Source` can be backed by `std.testing.Smith`, so one property runs as seeded cases
   under `zig build test` and coverage-guided under `--fuzz`, and a fuzzer's crash prints as a tape the test then
   shrinks.
-- **Fibers where std can switch, Win32 fibers on Windows, baton-passing threads elsewhere**, with the same trace
-  for the same seed on every executor (tested): threads alone on Windows switch about 100 times slower.
+- **Fibers where shuttle can switch, baton-passing threads elsewhere**, with the same trace for the same seed on
+  both executors (tested). shuttle switches on x86_64, aarch64 and riscv64, Windows included; a switch between
+  threads takes about 100 times as long.
 - **Strict by default**: `async_start = .any` (a task may run inline or start, never defer; only
   `Group.async` under `.deferred` defers, as std promises) and spurious wakes at 1%. A ported test that assumes
   an order std does not promise fails, and is fixed as the bug it is, never by loosening the defaults.
-- **Test-only.** Every package takes shakedown as a lazy, test-only dependency, and preflight's production-graph
-  check fails a production import. shakedown allocates through an explicit `gpa`, and `Sim`'s steady step loop
+- **Test-only.** A package takes shakedown as a dev dependency with bay, or a lazy one without, and preflight's
+  production-graph check fails a production import. shakedown allocates through an explicit `gpa`, and `Sim`'s steady step loop
   allocates nothing (a counting test).
 - **A package whose raw calls bypass `Io` keeps a seam** (airlock's `src/seam.zig`): one function-pointer compare
   in production, a `Layer` over `FaultIo` in its tests, so its calls and the `Io`'s share one step sequence and
