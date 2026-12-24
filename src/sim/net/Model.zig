@@ -822,6 +822,8 @@ pub fn disconnect(m: *Model, handle: Handle, how: struct { send: bool, receive: 
         if (s.peer) |peer| if (m.sockets.get(peer)) |other| {
             if (!other.closed) m.signal(s, other, .reset, 1);
         };
+        // The reset is all it sends: a close later sends no end of the stream.
+        s.end_sent = true;
         s.send_closed = true;
         s.receive_closed = true;
     } else {

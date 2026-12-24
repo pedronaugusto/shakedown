@@ -1451,6 +1451,27 @@ test "Net what a stream had on its way goes with it whole, whatever else is on i
     try expect.equal(6, others);
 }
 
+test "Net a close after an abortive disconnect sends no end that could come before the reset" {
+    var model = Model.init(t.allocator, .{ .default_link = .{ .latency = .{ .fixed = .fromNanoseconds(1) } } });
+    defer model.deinit();
+    const a = try model.addNode(&.{});
+    const b = try model.addNode(&.{});
+    const ends = try model.pair(a, b, false);
+    try expect.equal(4, (try model.write(ends[0], "body")).?);
+    try model.configure(a, b, .{ .latency = .{ .fixed = .fromNanoseconds(100) } });
+    model.disconnect(ends[0].handle, .{ .send = true, .receive = true, .abortive = true });
+    try model.configure(a, b, .{ .latency = .{ .fixed = .fromNanoseconds(1) } });
+    model.close(ends[0].handle);
+    model.now = 1;
+    model.pump();
+    var buf: [4]u8 = undefined;
+    try expect.equal(null, try model.read(ends[1], &buf));
+    model.now = 100;
+    model.pump();
+    try expect.failure(error.ConnectionResetByPeer, model.get(ends[1].handle, b));
+    try expect.equal(1, model.sockets.count());
+}
+
 test "Net a file whose reader has no buffer is sent through the stream writer's" {
     const sim = try Sim.init(t.allocator, .{ .watchdog = null });
     defer sim.deinit();
