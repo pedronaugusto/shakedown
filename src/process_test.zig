@@ -325,6 +325,83 @@ test "a process replaces its image with another program under the same streams" 
     try expect.equal(Sim.Outcome.finished, sim.run(Replacing.run, .{sim.io()}));
 }
 
+/// An allocator that refuses one allocation, and what a program that replaced
+/// itself under it came to.
+const Refusing = struct {
+    child: std.mem.Allocator,
+    /// The allocations made before the refused one; null refuses none.
+    left: ?usize = null,
+    refused: bool = false,
+    replaced: bool = false,
+    kept: bool = false,
+
+    fn allocator(r: *Refusing) std.mem.Allocator {
+        return .{ .ptr = r, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+    fn alloc(ptr: *anyopaque, len: usize, alignment: std.mem.Alignment, ret: usize) ?[*]u8 {
+        const r: *Refusing = @ptrCast(@alignCast(ptr));
+        if (r.left) |*left| {
+            if (left.* == 0) {
+                r.left = null;
+                r.refused = true;
+                return null;
+            }
+            left.* -= 1;
+        }
+        return r.child.rawAlloc(len, alignment, ret);
+    }
+    fn resize(ptr: *anyopaque, memory: []u8, alignment: std.mem.Alignment, len: usize, ret: usize) bool {
+        const r: *Refusing = @ptrCast(@alignCast(ptr));
+        return r.child.rawResize(memory, alignment, len, ret);
+    }
+    fn remap(ptr: *anyopaque, memory: []u8, alignment: std.mem.Alignment, len: usize, ret: usize) ?[*]u8 {
+        const r: *Refusing = @ptrCast(@alignCast(ptr));
+        return r.child.rawRemap(memory, alignment, len, ret);
+    }
+    fn free(ptr: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret: usize) void {
+        const r: *Refusing = @ptrCast(@alignCast(ptr));
+        r.child.rawFree(memory, alignment, ret);
+    }
+
+    fn first(r: *Refusing, nth: usize, init: std.process.Init) !void {
+        r.left = nth;
+        const err = std.process.replace(init.io, .{ .argv = &.{"second"} });
+        r.left = null;
+        return err;
+    }
+    fn second(r: *Refusing, init: std.process.Init) !void {
+        r.left = null;
+        r.replaced = true;
+        const result = try std.process.run(init.gpa, init.io, .{ .argv = &.{ "env", "HOME" } });
+        defer init.gpa.free(result.stdout);
+        defer init.gpa.free(result.stderr);
+        r.kept = std.mem.eql(u8, result.stdout, "HOME=/home/sim\n");
+    }
+    fn run(io: Io) !void {
+        var child = try std.process.spawn(io, .{ .argv = &.{"first"} });
+        _ = try child.wait(io);
+    }
+};
+
+test "a program that replaced itself hands its environment on, whichever allocation was refused" {
+    var nth: usize = 0;
+    while (true) : (nth += 1) {
+        var r: Refusing = .{ .child = t.allocator };
+        const sim = try Sim.init(r.allocator(), .{ .watchdog = null, .programs = .{ .environ = &.{.{ .name = "HOME", .value = "/home/sim" }} } });
+        defer sim.deinit();
+        try sim.programs().register("env", printEnv, .{});
+        try sim.programs().register("first", Refusing.first, .{ &r, nth });
+        try sim.programs().register("second", Refusing.second, .{&r});
+        const outcome = sim.run(Refusing.run, .{sim.io()});
+        if (r.replaced) try t.expect(r.kept);
+        if (!r.refused) {
+            try expect.equal(Sim.Outcome.finished, outcome);
+            try t.expect(r.replaced);
+            return;
+        }
+    }
+}
+
 /// Opens a lock, a pipe's write end and a socket, then replaces itself with
 /// `replacement`, in `work`: it goes there first, as it must.
 fn holds(sim: *Sim, init: std.process.Init) !void {

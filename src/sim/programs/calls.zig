@@ -688,14 +688,18 @@ fn replace(c: *Core, e: Core.Call, options: std.process.ReplaceOptions) std.proc
     // may live in it.
     var image: std.heap.ArenaAllocator = .init(c.processes.gpa);
     var environ: std.process.Environ.Map = .init(c.processes.gpa);
+    var inherited: std.process.Environ.Map = .init(c.processes.gpa);
     var adopted = false;
     defer if (!adopted) {
+        inherited.deinit();
         environ.deinit();
         image.deinit();
     };
     // Without a map, the environment the process started with, whatever the
-    // program changed of its own since.
+    // program changed of its own since. The new program has it to change, and
+    // what it starts with is kept beside for what it spawns.
     environ.putAll(options.environ_map orelse &p.inherited) catch return error.SystemResources;
+    inherited.putAll(&environ) catch return error.SystemResources;
     const disk = c.disk(p.node);
     const how = if (disk == null or options.cwd == .inherit) replaced.no_cwd else if (c.draw(1) == 0) replaced.in_cwd else replaced.in_place;
     const cwd = if (disk) |d| resolveCwd(c, d.model, if (how == replaced.in_place) .inherit else options.cwd, p.pid) catch |err| return switch (mapSpawn(err)) {
@@ -727,7 +731,7 @@ fn replace(c: *Core, e: Core.Call, options: std.process.ReplaceOptions) std.proc
     p.environ.deinit();
     p.environ = environ;
     p.inherited.deinit();
-    p.inherited = p.environ.clone(c.processes.gpa) catch .init(c.processes.gpa);
+    p.inherited = inherited;
     p.program = program;
     p.cwd = cwd;
     p.heap.deinit();
