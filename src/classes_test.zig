@@ -260,6 +260,37 @@ test "a file with two paths, or with a sector that cannot be read, is not classe
     }
 }
 
+test "a tree in which a bad sector was written again is one of its own, though its bytes are the same" {
+    const gpa = t.allocator;
+    var source: Source = try .init(gpa, .{ .prng = 0 });
+    defer source.deinit();
+    const fs = try Model.init(gpa, &source, .{ .sector = 2 });
+    defer fs.deinit();
+    try fs.write("a", "okok");
+    try fs.failReads("a", 0, 2);
+    const id = try fs.resolve(0, "a", true);
+    _ = try fs.put(id, 0, "ok");
+    try fs.flushInode(id, .barrier);
+    // The name waits for the write, so what they leave is one group's.
+    _ = try fs.openOrCreate(0, "repaired", .default_file, true);
+
+    var wanted: Digests = .empty;
+    defer wanted.deinit(gpa);
+    var every = try fs.crashStates(64);
+    defer every.deinit();
+    while (try every.next()) |snap| {
+        defer snap.deinit();
+        try wanted.put(gpa, try snap.digest(), {});
+    }
+    try expect.equal(@as(u32, 3), wanted.count());
+    const alone: Alone = .{};
+    var states: ClassedStates(*const Alone) = try .init(fs, &alone, 64);
+    defer states.deinit();
+    var found = try digests(gpa, &states);
+    defer found.deinit(gpa);
+    try expectSame(wanted, found);
+}
+
 /// A disk with one write pending, of so many sectors, whose file is of one
 /// class whatever it holds.
 const Rewritten = struct {

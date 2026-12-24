@@ -379,6 +379,7 @@ pub fn ClassedStates(comptime Ctx: type) type {
                 h.update(std.mem.asBytes(&e.inode));
                 h.add(n.live.digest());
                 h.add(n.meta);
+                snap.badRanges(e.inode, h);
                 const slot = try files.getOrPut(a, e.inode);
                 if (slot.found_existing) {
                     slot.value_ptr.linked = true;

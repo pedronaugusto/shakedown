@@ -29,6 +29,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `expectDeterministic`, and `everyCrash`'s check that a run repeats the clean one, see what a file is given by a streaming write, alone or in a batch, and by `MemoryMap.write`, the same for a pipe and for standard output, and how a streaming read or write failed. Such a call left the same record whatever its bytes, so a body that wrote others in each run passed. The trace hash of a seed changes with it.
 - On a simulated disk, `Dir.createFile` with `lock` and `truncate` empties a file whose lock another holds before it has the lock, in the seeds that draw it: Linux and Windows truncate as they open and lock in a second call. It emptied the file only after, as macOS does, so code that loses the holder's data on Linux passed.
 - `everyCrash` with a `class`, and `Sim.Fs.crashStates`, find a state seen before by its digest. Each new one was compared with all found so far, so a file with 16 unsynced sectors cost two billion comparisons a crash point; and every state found was held until the point was done, where now only those still to be gone on from are, and one of each class.
+- `everyCrash` with a `class` recovers the state in which a bad sector was written again with the bytes it had, apart from the one in which that write was lost. The first was taken for the second and left out.
 
 ## [0.9.0] - 2026-12-23
 
