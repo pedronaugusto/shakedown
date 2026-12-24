@@ -1127,6 +1127,41 @@ test "an operation tried again after its timeout is an operation of its own, whe
     try expect.equal(@as(u64, 3), fio.count(.file_read_streaming));
 }
 
+test "a datagram a batch sends without a wait is complete, and submitted no more" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest; // std begins no send there within an await
+    const fio = try FaultIo.init(testing.allocator, testing.io, .{});
+    defer fio.deinit();
+    const io = fio.io();
+    const here: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    const socket = try here.bind(testing.io, .{ .mode = .dgram });
+    defer socket.close(testing.io);
+    const soon: Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(60), .clock = .awake } };
+    var messages: [2][1]Io.net.OutgoingMessage = undefined;
+    for (&messages) |*m| m[0] = .{ .address = &socket.address, .data_ptr = "ping", .data_len = 4 };
+    // Alone, as `operateTimeout` sends it.
+    const alone = (try io.operateTimeout(.{ .net_send = .{ .socket_handle = socket.handle, .messages = &messages[0], .flags = .{} } }, soon)).net_send;
+    try expect.equal(null, alone[0]);
+    try expect.equal(@as(usize, 1), alone[1]);
+    // Two in one batch, which then holds nothing more.
+    var storage: [2]Io.Operation.Storage = undefined;
+    var batch: Io.Batch = .init(&storage);
+    defer batch.cancel(io);
+    for (&messages, 0..) |*m, i| {
+        m[0].data_len = 4;
+        batch.addAt(@intCast(i), .{ .net_send = .{ .socket_handle = socket.handle, .messages = m, .flags = .{} } });
+    }
+    try batch.awaitConcurrent(io, soon);
+    for (0..2) |i| {
+        const completion = batch.next().?;
+        try expect.equal(@as(u32, @intCast(i)), completion.index);
+        try expect.equal(@as(usize, 1), completion.result.net_send[1]);
+    }
+    try expect.equal(null, batch.next());
+    try expect.equal(.none, batch.submitted.head);
+    try expect.equal(.none, batch.pending.head);
+    try expect.equal(@as(u64, 3), fio.count(.net_send));
+}
+
 test "a cancel planned on a batched operation is recorded only where it lands" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();

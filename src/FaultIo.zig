@@ -1477,6 +1477,9 @@ const Batched = struct {
         step: u64 = 0,
         path: ?[]const u8 = null,
         fault: ?IoFault = null,
+        /// Submitted when the base's wait began, and what was after it then.
+        submitted: bool = false,
+        next: Io.Operation.OptionalIndex = .none,
     };
 
     const Buffers = union { reads: [max_vectors][]u8, writes: [max_vectors][]const u8 };
@@ -1774,13 +1777,52 @@ fn awaitBase(f: *FaultIo, comptime concurrent: bool, b: *Io.Batch, state: ?*Batc
         return f.base.vtable.batchAwaitAsync(f.base.userdata, b);
     }
     if (completed) {
-        f.base.vtable.batchAwaitConcurrent(f.base.userdata, b, .{ .duration = .{ .raw = .zero, .clock = .awake } }) catch |err| switch (err) {
+        f.baseConcurrent(b, state, .{ .duration = .{ .raw = .zero, .clock = .awake } }) catch |err| switch (err) {
             error.Timeout => {},
             else => return err,
         };
         return;
     }
+    return f.baseConcurrent(b, state, timeout);
+}
+
+/// The base's `batchAwaitConcurrent`. std's Threaded completes a datagram
+/// sent or received without a wait and leaves it named by the batch's
+/// submissions, so what is submitted after is read from what was before.
+fn baseConcurrent(f: *FaultIo, b: *Io.Batch, state: ?*Batched, timeout: Io.Timeout) Io.Batch.AwaitConcurrentError!void {
+    const s = state orelse return f.base.vtable.batchAwaitConcurrent(f.base.userdata, b, timeout);
+    const first = b.submitted.head;
+    var index = first;
+    while (index != .none) {
+        const op = &s.ops[index.toIndex()];
+        op.submitted = true;
+        op.next = b.storage[index.toIndex()].submission.node.next;
+        index = op.next;
+    }
+    defer keepSubmitted(b, s, first);
     return f.base.vtable.batchAwaitConcurrent(f.base.userdata, b, timeout);
+}
+
+/// Makes the batch's submissions those of the ones from `first` on that the
+/// base neither completed nor keeps as pending, in their order.
+fn keepSubmitted(b: *Io.Batch, state: *Batched, first: Io.Operation.OptionalIndex) void {
+    var completed = b.completed.head;
+    while (completed != .none) : (completed = b.storage[completed.toIndex()].completion.node.next) state.ops[completed.toIndex()].submitted = false;
+    var pending = b.pending.head;
+    while (pending != .none) : (pending = b.storage[pending.toIndex()].pending.node.next) state.ops[pending.toIndex()].submitted = false;
+    b.submitted = .empty;
+    var index = first;
+    while (index != .none) : (index = state.ops[index.toIndex()].next) {
+        const op = &state.ops[index.toIndex()];
+        if (!op.submitted) continue;
+        op.submitted = false;
+        b.storage[index.toIndex()].submission.node.next = .none;
+        switch (b.submitted.tail) {
+            .none => b.submitted.head = index,
+            else => |tail| b.storage[tail.toIndex()].submission.node.next = index,
+        }
+        b.submitted.tail = index;
+    }
 }
 
 /// Puts what an await leaves submitted among the batch's pending
