@@ -238,9 +238,11 @@ base until the batch is canceled, and an await with nothing else to wait on wait
 out its timeout on the base, which a `Clock` makes virtual. A cancel planned on a
 batched operation lands on the await. An operation submitted again is another
 call, in the same batch or in one made where the last was, as each try of a
-receive with a timeout makes. `count` reports calls by kind; the trace keeps every record, the
-newest n or none, and hashes every one, kept or not, so two runs can be compared. With `track_paths`, the default, opened directories
-and files are named by the paths they were opened with, joined across `openDir`,
+receive with a timeout makes. `count` reports calls by kind. The trace keeps
+every record or the newest n, and hashes each, kept or not, so two runs can be
+compared; off, the default, it does neither. With `track_paths`, the default,
+opened directories and files are named by the paths they were opened with, joined
+across `openDir`,
 so a plan can fail the sync of `repo/objects/pack.idx` and not another file.
 With an empty plan and the trace off a call costs a step, a count and one bit
 test. `random_seed` makes `io.random` reproducible. `allocator(child)` puts

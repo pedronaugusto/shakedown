@@ -186,7 +186,8 @@ const Locked = struct {
 
 pub const Options = struct {
     plan: []const IoPlan.Entry = &.{},
-    /// Counts are always kept, whatever the trace keeps.
+    /// Counts are always kept, whatever the trace keeps. Off, it hashes
+    /// nothing either.
     trace: IoTrace.Mode = .off,
     /// Keep a table from open handle to the path it was opened by, so
     /// records and `Match` see paths for handle calls too.
@@ -274,8 +275,6 @@ pub fn io(f: *FaultIo) Io {
     return .{ .userdata = f, .vtable = &vtable };
 }
 
-/// Replaces the plan and forgets the old one's matches. Not to be called
-/// while calls are in flight.
 fn hasCrash(fault: IoFault) bool {
     return switch (fault) {
         .crash => true,
@@ -284,6 +283,8 @@ fn hasCrash(fault: IoFault) bool {
     };
 }
 
+/// Replaces the plan and forgets the old one's matches. Not to be called
+/// while calls are in flight.
 pub fn setPlan(f: *FaultIo, entries: []const IoPlan.Entry) InitError!void {
     var planned: Calls = .empty;
     for (entries) |entry| {
