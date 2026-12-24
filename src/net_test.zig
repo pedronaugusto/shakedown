@@ -306,6 +306,31 @@ test "Net DNS answers localhost and its subdomains with the loopback addresses, 
     try finished(sim.run(Work.run, .{sim.io()}));
 }
 
+test "Net a lookup canceled before it starts closes its queue, so a canceled connect to a name ends" {
+    const sim = try Sim.init(t.allocator, .{ .watchdog = null, .schedule = .fifo, .async_start = .eager });
+    defer sim.deinit();
+    try sim.net().dns("service.test", try sim.node("service", .{}));
+    const Work = struct {
+        fn dial(io: Io) !void {
+            const stream = try (try Io.net.HostName.init("service.test")).connect(io, 80, .{ .mode = .stream });
+            stream.close(io);
+        }
+        fn look(io: Io, queue: *Io.Queue(Io.net.HostName.LookupResult)) !void {
+            try (try Io.net.HostName.init("service.test")).lookup(io, queue, .{ .port = 80 });
+        }
+        fn run(io: Io) !void {
+            var dialing = try io.concurrent(dial, .{io});
+            try expect.failure(error.Canceled, dialing.cancel(io));
+            var storage: [16]Io.net.HostName.LookupResult = undefined;
+            var queue: Io.Queue(Io.net.HostName.LookupResult) = .init(&storage);
+            var looking = try io.concurrent(look, .{ io, &queue });
+            try expect.failure(error.Canceled, looking.cancel(io));
+            try expect.failure(error.Closed, queue.getOne(io));
+        }
+    };
+    try finished(sim.run(Work.run, .{sim.io()}));
+}
+
 test "Net a connection to a loopback address comes from the same loopback address, as a kernel's does" {
     const sim = try Sim.init(t.allocator, .{ .watchdog = null });
     defer sim.deinit();

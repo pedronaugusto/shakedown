@@ -298,6 +298,9 @@ fn invokeSlot(comptime name: []const u8, comptime slot_fn: anytype, user: ?*anyo
     const return_type = Return(name);
     if (comptime io_call.cancelable(call)) if (e.task) |task| if (Core.cancelPoint(task)) {
         c.record(call, e, std.hash.Wyhash.hash(0, "Canceled"));
+        // A lookup closes its queue whatever comes of it (`HostName.lookup`),
+        // or whoever reads the queue waits forever.
+        if (comptime call == .netLookup) args[1].close(.{ .userdata = user, .vtable = c.vtable });
         return error.Canceled;
     };
     if (c.options.net == null) c.unmodeled(call, null, "a network call in a run without a network (Options.net)");
