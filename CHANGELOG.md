@@ -50,6 +50,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A simulated stream closed after an abortive disconnect (Windows' AFD `PARTIAL_DISCONNECT`) sends its reset alone. The close sent an end of the stream too, which could come first, so that the peer read a clean end after lost bytes.
 - A client on a simulated network that closed before the server accepted it is gone, and its port free, once its connection times out or is reset. It held both to the end of the run.
 - A port of a simulated node that a connection holds is taken for every other: listening on it is `AddressInUse` unless both share it (`reuse_address`), as on Linux and macOS, where a server that closed its listener with a connection open could listen again without; and a connect takes a port that is free, where it could take one a bound connect held, so that a server saw two connections from one address.
+- `Sim.node` gives a node that names no address one that no node has: a node given `10.0.0.3` could share it with the third node made, whose datagrams then went to the first. An address given to two nodes is refused by an assertion.
 
 ## [0.9.0] - 2026-12-23
 

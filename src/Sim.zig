@@ -512,7 +512,8 @@ pub fn net(s: *Sim) *Net {
 pub fn programs(s: *Sim) *Programs {
     return &s.registry;
 }
-/// Create an isolated node before or during a run. Addresses default to 10.x.x.x.
+/// Create an isolated node before or during a run. Addresses default to one of
+/// 10.x.x.x that no node has; one given is not another node's.
 pub fn node(s: *Sim, name: []const u8, options: Node.Options) error{OutOfMemory}!*Node {
     try s.nodes.ensureUnusedCapacity(s.gpa, 1);
     try s.core.contexts.ensureUnusedCapacity(s.gpa, 1);

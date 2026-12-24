@@ -186,10 +186,27 @@ pub fn addNode(m: *Model, addresses: []const Address) error{OutOfMemory}!NodeId 
         if (peer != id) m.links.putAssumeCapacity(key(peer, id), .{ .value = m.options.default_link });
     }
     if (addresses.len == 0) {
-        m.addresses.appendAssumeCapacity(.{ .node = id, .address = .{ .ip4 = .{ .bytes = .{ 10, @truncate(index >> 16), @truncate(index >> 8), @truncate(index + 1) }, .port = 0 } } });
-    } else for (addresses) |addr| m.addresses.appendAssumeCapacity(.{ .node = id, .address = addr });
+        // One a node was given is not given again.
+        var n = index;
+        const free = while (true) : (n += 1) {
+            const own: Address = .{ .ip4 = .{ .bytes = .{ 10, @truncate(n >> 16), @truncate(n >> 8), @truncate(n + 1) }, .port = 0 } };
+            if (m.holder(own) == null) break own;
+        };
+        m.addresses.appendAssumeCapacity(.{ .node = id, .address = free });
+    } else for (addresses) |addr| {
+        const by = m.holder(addr) orelse id;
+        aegis.assert.invariant(by == id, "an address is one node's: another node has this one");
+        m.addresses.appendAssumeCapacity(.{ .node = id, .address = addr });
+    }
     m.node_count += 1;
     return id;
+}
+/// The node that has `addr`; null for one no node has. A loopback address is
+/// every node's own.
+fn holder(m: *Model, addr: Address) ?NodeId {
+    if (loopback(addr)) return null;
+    for (m.addresses.items) |a| if (sameIp(a.address, addr)) return a.node;
+    return null;
 }
 pub fn address(m: *Model, node: NodeId) Address {
     for (m.addresses.items) |item| if (item.node == node) return item.address;
@@ -212,9 +229,7 @@ fn loopback(a: Address) bool {
     return sameIp(a, .{ .ip4 = .loopback(0) }) or sameIp(a, .{ .ip6 = .loopback(0) });
 }
 fn route(m: *Model, caller: NodeId, address_: Address) ?NodeId {
-    if (loopback(address_)) return caller;
-    for (m.addresses.items) |a| if (sameIp(a.address, address_)) return a.node;
-    return null;
+    return if (loopback(address_)) caller else m.holder(address_);
 }
 /// The address, its port 0, that what `node` sends to `to` comes from where
 /// its socket names none: a loopback address's own, as a kernel has it, else

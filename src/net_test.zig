@@ -1393,6 +1393,18 @@ test "Net a connect takes a port no other of its node's connections has" {
     try finished(sim.run(Work.run, .{sim.io()}));
 }
 
+test "Net a node's default address is one no other node was given" {
+    const sim = try Sim.init(t.allocator, .{ .watchdog = null });
+    defer sim.deinit();
+    const given = try Io.net.IpAddress.parse("10.0.0.3", 0);
+    const server = try sim.node("server", .{ .addresses = &.{given} });
+    // The third node, the test's own counted, whose address would be the same.
+    const client = try sim.node("client", .{});
+    const m = &sim.core.network;
+    try t.expect(m.address(server.context.node).eql(&given));
+    try t.expect(!m.address(client.context.node).eql(&given));
+}
+
 test "Net a Unix socket's path is a file that outlives its listener, and holds no port" {
     const sim = try Sim.init(t.allocator, .{ .watchdog = null });
     defer sim.deinit();
