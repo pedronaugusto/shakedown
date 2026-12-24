@@ -151,12 +151,11 @@ pub fn shortable(call: IoCall) bool {
 /// a file, directory, socket, process, task, map or lock. A `fail_after`
 /// would leave that with no one to release it, so it is refused there.
 const keeps_names = [_][]const u8{
-    "concurrent",          "dirCreateDirPathOpen",  "dirOpenDir",          "dirCreateFile",
-    "dirCreateFileAtomic", "dirOpenFile",           "fileLock",            "fileTryLock",
-    "fileMemoryMapCreate", "processExecutableOpen", "lockStderr",          "tryLockStderr",
-    "processSpawn",        "progressParentFile",    "inheritParentDir",    "inheritParentFile",
-    "netListenIp",         "netAccept",             "netBindIp",           "netConnectIp",
-    "netListenUnix",       "netConnectUnix",        "netSocketCreatePair",
+    "concurrent",            "groupConcurrent",   "dirCreateDirPathOpen", "dirOpenDir",          "dirCreateFile",
+    "dirCreateFileAtomic",   "dirOpenFile",       "fileLock",             "fileTryLock",         "fileMemoryMapCreate",
+    "processExecutableOpen", "lockStderr",        "tryLockStderr",        "processSpawn",        "progressParentFile",
+    "inheritParentDir",      "inheritParentFile", "netListenIp",          "netAccept",           "netBindIp",
+    "netConnectIp",          "netListenUnix",     "netConnectUnix",       "netSocketCreatePair",
 };
 
 /// Whether `call` leaves its caller something to release when it succeeds.
@@ -386,6 +385,7 @@ test "a lost answer needs a call that can fail with it, and leaves nothing unrel
     try expect.failure(error.FaultNotApplicable, IoFault.check(.{ .fail_after = error.AccessDenied }, .dirOpenFile));
     try expect.failure(error.FaultNotApplicable, IoFault.check(.{ .fail_after = error.SystemResources }, .fileLock));
     try expect.failure(error.FaultNotApplicable, IoFault.check(.{ .fail_after = error.ConcurrencyUnavailable }, .concurrent));
+    try expect.failure(error.FaultNotApplicable, IoFault.check(.{ .fail_after = error.ConcurrencyUnavailable }, .groupConcurrent));
 }
 
 test "a spurious wake is a futex wait's, a stall a cancelation point's, and a callback's follow-up is checked" {
