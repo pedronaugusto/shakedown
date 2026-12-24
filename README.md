@@ -1,20 +1,19 @@
 # shakedown
 
-Work in progress: network simulation, simulated processes, exhaustive schedule
-search, stateful models and bounded linearizability checking are implemented.
-
 shakedown tests Zig code written against `std.Io`. A `Sim` is a simulated `Io`
 that runs the code's tasks one at a time and owns their time, so one seed
 reproduces a whole run, schedule included. `check` runs a property over many
-generated cases and shrinks a failure to its smallest form, schedules included.
+generated cases and shrinks a failure to its smallest form, schedules included,
+and `explore` runs one through every schedule within a bound.
 The rest are test doubles: a `Clock` moves time only when the test moves it,
 a `FaultIo` counts, traces and fails any `Io` call by plan, `everyFault`
 injects every single fault at every step of an operation, `expectGrowth` holds
 what a function costs to how it may grow with its input, `expectReader`
 holds an `Io.Reader` to what std counts on, a `CountingWriter` counts the drains
 output reaches it in, a `Layer` overrides some `Io` slots and forwards the rest,
-and five allocators count memory, quarantine it, refuse to resize it, see a free
-of memory that still holds a secret, or see a call made while a lock is held.
+and seven allocators count memory, quarantine it, refuse to resize it, see a free
+of memory that still holds a secret or was not erased, see a call made while a
+lock is held, or check for leaks without a stack trace per allocation.
 
 ## Install
 
@@ -118,11 +117,13 @@ try shakedown.check(init.gpa, {}, roundTrip, .{ .cases = 100 });
 
 ## Design
 
-Every double is an `Io` built with `Layer(State, overrides)`. A layer's
-userdata is its own `state`, and every slot it does not override is forwarded
-to its base `Io` with the base's own userdata. Doubles therefore keep their
-state in a value instead of a global, and they stack: a `Clock` over
-`std.testing.io`, a counting layer over the clock, or the other way round. The
+`Clock`, and a double a test writes for itself, is an `Io` built with
+`Layer(State, overrides)`. A layer's userdata is its own `state`, and every slot
+it does not override is forwarded to its base `Io` with the base's own userdata.
+`FaultIo`, which wraps every slot, and `Sim`, which answers them, are tables of
+their own. All of them keep their state in a value instead of a global, and they
+stack: a `Clock` over `std.testing.io`, a counting layer over the clock, or the
+other way round. A layer's
 override set is computed from `Io.VTable`, so a slot a later Zig adds is
 forwarded with no change here. `io.vtable == &L.vtable` tells whether an `Io`
 is a layer of exactly type `L`, and `L.of(userdata)` recovers it inside an
@@ -218,8 +219,8 @@ one waking it (`spurious_wake`); stalls the call until a cancel ends it, as a re
 of a silent terminal does; sleeps on the base first; or runs test code at that
 point, and then makes the call or injects the fault its `then` names. A plan that
 asks for an error a call cannot return, a cancel where none can land, or a lost
-answer from a call that hands back something to release (a file, a socket, a
-task, a lock) is refused when it is set.
+answer from a call that starts a task or hands back something to release (a file,
+a socket, a lock) is refused when it is set.
 
 A cancel lands as std delivers one: at a cancelation point of a task whose cancel
 protection is unblocked, which `FaultIo` asks the base. Under blocked protection
@@ -237,8 +238,8 @@ base until the batch is canceled, and an await with nothing else to wait on wait
 out its timeout on the base, which a `Clock` makes virtual. A cancel planned on a
 batched operation lands on the await. An operation submitted again is another
 call, in the same batch or in one made where the last was, as each try of a
-receive with a timeout makes. `count` reports calls by kind; the trace keeps every record, the last n or none, and hashes what it keeps
-so two runs can be compared. With `track_paths`, the default, opened directories
+receive with a timeout makes. `count` reports calls by kind; the trace keeps every record, the
+newest n or none, and hashes every one, kept or not, so two runs can be compared. With `track_paths`, the default, opened directories
 and files are named by the paths they were opened with, joined across `openDir`,
 so a plan can fail the sync of `repo/objects/pack.idx` and not another file.
 With an empty plan and the trace off a call costs a step, a count and one bit
@@ -265,7 +266,9 @@ releases it, and `tearDown` follows every run whose `setUp` succeeded, a failing
 one too. Every faulted run must make the same calls as the clean run up to its
 fault, or `everyFault` fails as `Nondeterministic` and names the first record
 that differed. It therefore never reports a pass for a run that tested
-something else. A cancel that cannot land, under blocked protection, leaves its
+something else. A call still waiting when the fault came, and one that never
+returned because its process was killed, is excused how it ended and counted in
+`EveryFaultReport.excused`. A cancel that cannot land, under blocked protection, leaves its
 run clean, and `check` is told no fault was injected. `options.lost_answers`
 tries each of its errors after the call, at every step that can lose its answer.
 Every run's `io.random` draws from `options.random_seed`, so a temp name drawn
@@ -275,8 +278,8 @@ A context that also declares `writeState(ctx, io, writer)` has its object held t
 more. `setUp` makes the object, `run` is one call on it, and only the steps `run`
 makes are faulted. `writeState` writes what a failed call must leave alone, in any
 form in which equal states are equal bytes. After each fault that failed the call,
-what it writes must equal what it wrote before the call, or the sweep fails with
-`error.StateChanged` and shows where the two part; then `run` is made again on the
+what it writes must equal what it wrote before the call, or the sweep fails, its
+report's error `StateChanged` and its trace ending with where the two part; then `run` is made again on the
 same object, with no fault, and must succeed and pass `check` as a clean run does
 (`Failure.retry` marks a failure there). `EveryFaultReport.retried` counts the
 calls that passed both. A call failed by a lost answer is held to the same,
@@ -631,7 +634,8 @@ at once, as std allows, and `concurrent` returns `error.ConcurrencyUnavailable`.
 
 A run ends `finished`, `failed` with the root task's error, `deadlock` with a
 report of every task still waiting (what it waits on, where it was started and
-its stack), at a step or time limit, or `stuck`: a watchdog thread notices a
+its stack), at a step or time limit, `double_close` where a task closed a handle a
+second time, `unmodeled` at a call the simulation has no model of, or `stuck`: a watchdog thread notices a
 task that runs ten seconds without an `Io` call (its thread's time on a CPU or
 blocked in the kernel; time waiting for a CPU on a loaded host does not count)
 and ends the run at its next call, or aborts the process with the report
@@ -702,7 +706,7 @@ every call boundary and after return, then runs `ctx.recover(io, gpa)` and
 match the clean trace. Each run's simulation has memory of its own over `gpa`,
 counted and without a stack trace per allocation (`alloc.Untraced`), and
 `recover` and `check` are handed an allocator of the recovery's own: what they
-allocate they free. A leak fails the sweep with `error.Leaked` at its crash
+allocate they free. A leak fails the sweep, its report's error `Leaked` at that crash
 point, after the point runs again on traced allocators whose report names each
 leaked block. Every point's states are recovered, those an earlier point left too,
 since `check` may judge them otherwise by then: the old file is right while a write
@@ -749,7 +753,7 @@ seldom repeat each other's recoveries (a state two ranges reach is recovered in
 each). `lying_syncs = k` also explores, at every point, the images left if
 its last 1 to k `data` or `full` syncs lied: a point after `m` syncs runs
 `1 + min(m, k)` times, each with up to `max_states` images. `diagnostics` records a failed recovery's crash point, error and trace. Optional `ctx.tearDown()` releases state
-owned by the context. Abandoned tasks do not execute defers, including with an
+owned by the context. Abandoned tasks do not execute defers, including with a
 root-namespace `IoFault.crash` plan, which requires its filesystem enabled.
 Explicit nodes use cooperative cancellation through their crash/kill lifecycle.
 Application heap state that must survive abandonment belongs to the context.
@@ -923,6 +927,47 @@ signal would; `poll(child)` is a wait that does not wait and `waitFor(child,
 timeout)` one with a deadline on the simulation's clock. conduit's simulated
 route is built on these.
 
+## Stateful models and concurrent histories
+
+`Machine(Model)` generates commands from a `Source`, checks preconditions, calls
+a driver and checks responses against pure model transitions. Use `case.source`
+inside `check` so inputs, commands and simulated schedules share replay and
+shrinking. The caller creates and cleans up a fresh driver per case. The model
+declares `State`, `Command`, `Response`, `GenerateError`,
+`generate(gpa, source, state)`, `precondition`, `transition`
+and `postcondition`; a driver declares `Error` and `run(io, command)`.
+
+`Machine.replay` validates an explicit command trace before side effects. An
+invalid shrink candidate returns `InvalidTrace`; a property can translate this
+into `Unsatisfiable` to discard it. Generation retries invalid commands within
+`max_tries`, then returns `Unsatisfiable`. Exceeding `max_commands` returns
+`LimitExceeded`, so a caller must choose whether to discard that case or report
+insufficient coverage. Optional caller-owned trace storage retains executed
+commands and responses, including a postcondition failure. Model state advances
+only on success. Model values and retained responses borrow immutable data; the
+caller owns their lifetimes. No allocations occur in Machine itself. Generation receives an explicit
+allocator and propagates its declared errors; use `case.gpa` or a caller-owned
+arena for command arguments, cleaning up the arena on every outcome.
+
+`linearizable.Operation(Input, Output)` records invocation, input and optional
+response timestamp/output. `linearizable.check(io, gpa, Model, initial, history,
+options)` checks a pure `Model.step(state, input, output) ?State`. It returns
+`linearizable` with a witness of input indices, `violation` only after complete
+search, or `unknown` with a limit reason. Free the result with `deinit`.
+
+Closed intervals allow overlap at equal timestamps; use unique event ordinals
+when the observation gives exact ordering. Pending operations produce unknown;
+this version does not infer their responses or drop them. Search is iterative
+and deterministic, with operation, candidate-examination and workspace byte
+bounds. A bounded cache remembers fully rejected prefixes; hash matches are
+confirmed by the exact placed set and model equality. `Model.equal` may define
+state equivalence; otherwise `std.meta.eql` is used. Cache capacity reduces to
+fit the byte budget, and saturation affects speed only. Cancellation and allocation failure are errors with full workspace
+cleanup. Model callbacks must terminate and keep their snapshots immutable.
+Large ambiguous histories can exhaust the search budget; this checker does not
+implement automatic partitioning or schedule exploration, which is
+`explore`'s.
+
 ## Scope
 
 - Writes to the test's own stdout and stderr reach the real process.
@@ -931,7 +976,7 @@ route is built on these.
   simulation.
 - Memory maps synchronize with files only at their explicit `read` and `write`
   calls. Native page faults and implicit mapped-write coherence are outside the
-  model. Its name dialects do not model a particular volume's Unicode version.
+  model. The disk's name dialects do not model a particular volume's Unicode version.
 - It does not reach code that bypasses `Io`: `std.Thread`, spin loops on atomics
   and raw system calls run for real, and a task waiting on them waits in real
   time. Switches happen only at `Io` calls, so a race between two calls is not
@@ -993,8 +1038,8 @@ and riscv64, Windows included, and on threads elsewhere; the threads executor
 runs wherever threads do, and gives the same run of a seed. Each fiber's stack
 has an inaccessible guard below it. The simulation's
 fixed-address allocator reserves its region with `mmap` or `NtAllocateVirtualMemory`.
-`Quarantine` closes memory with `madvise` and `mprotect` on Linux, macOS and the
-BSDs, and with a decommit on Windows. Elsewhere it hands out plain pages and
+`Quarantine` closes memory with `madvise` and `mprotect` on Linux, macOS, the
+BSDs, illumos and Haiku, and with a decommit on Windows. Elsewhere it hands out plain pages and
 quarantines nothing; `Quarantine.supported` says which.
 
 ## Built with
@@ -1016,8 +1061,8 @@ quarantines nothing; `Quarantine.supported` says which.
 
 `bay test` runs the unit suite, the death tests and the example. The
 conformance checks run on std's threaded `Io`, through an empty `Layer` and an
-empty `FaultIo`, and on simulations on both executors, all three schedules and
-eight seeds. A thousand seeds of that workload each repeat their run, and a
+empty `FaultIo`, and on simulations on both executors, under the `fifo`, `random`
+and `pct` schedules, from eight seeds each. A thousand seeds of that workload each repeat their run, and a
 digest of their trace hashes is fixed in the test, so a change to what a
 simulation decides, or in what order, fails until it is made on purpose; twenty
 seeds give the same run on fibers and on threads. Four planted bugs must be
@@ -1048,16 +1093,21 @@ cancel on a task that holds its protection blocked and on one that does not, and
 re-arm one through std's `Queue`, which takes a cancel after a partial put. The
 batch tests count each operation once however often it is awaited, and wait out a
 stalled read's deadline on a clock. `bay check` compiles the tests, programs
-and example without running them. `bay bench` builds the benchmarks in
+and example without running them, the suite again for 32-bit x86 Linux, and a
+program with a simulation for 32-bit Windows. `bay bench` builds the benchmarks in
 ReleaseFast and runs them, by hand; `bay test` runs each row once at its
 smallest, and nothing times them in CI.
 
-[CI](.github/workflows/ci.yml) runs the source checks and the Linux Debug suite
-on every push it is asked for, and before a merge the Debug suite on macOS and
-Windows as well, plus the Linux Debug suite on Zig master, which never blocks. `bay check` cross-compiles for `x86_64-linux-gnu`,
-`aarch64-linux-gnu`, `x86_64-linux-musl`, `x86_64-windows-gnu`,
-`aarch64-windows-gnu`, `x86_64-macos` and `aarch64-macos`.
-
+[CI](.github/workflows/ci.yml) runs the source checks, the documented snippet and
+the Debug suite on Linux, macOS and Windows on every pull request and before a
+change lands on main. Before a release the suite also runs in ReleaseSafe on all
+three, in ReleaseFast on Linux, and there once more with safety on and its test
+allocator over `alloc.Quarantine`; and everything `bay check` compiles is compiled
+for `x86_64-linux-gnu`, `aarch64-linux-gnu`, `x86_64-linux-musl`,
+`x86_64-windows-gnu`, `aarch64-windows-gnu`, `x86_64-macos` and `aarch64-macos`.
+Every night the release suites run again, with others on aarch64 Linux and Windows, on
+musl, on FreeBSD and on riscv64 Linux in virtual machines, under ThreadSanitizer,
+with coverage, and on Zig master, which never blocks.
 
 `crashreplay/` checks `Sim.Fs`'s crash model against real file systems, by hand
 before a cut and never in CI (Linux, as root): `bay crash-replay`, then
@@ -1069,47 +1119,7 @@ mounted, recovered by the file system, and read. Every state it recovers to must
 be one `everyCrash` reaches from the same workload on `Sim.Fs`, and the replay
 must rebuild the disk the run left. Crash points are the log's prefixes, in
 order, as xfstests replays them.
+
 ## Licence
 
 MIT. See [LICENSE](LICENSE).
-
-## Stateful models and concurrent histories
-
-`Machine(Model)` generates commands from a `Source`, checks preconditions, calls
-a driver and checks responses against pure model transitions. Use `case.source`
-inside `check` so inputs, commands and simulated schedules share replay and
-shrinking. The caller creates and cleans up a fresh driver per case. The model
-declares `State`, `Command`, `Response`, `GenerateError`,
-`generate(gpa, source, state)`, `precondition`, `transition`
-and `postcondition`; a driver declares `Error` and `run(io, command)`.
-
-`Machine.replay` validates an explicit command trace before side effects. An
-invalid shrink candidate returns `InvalidTrace`; a property can translate this
-into `Unsatisfiable` to discard it. Generation retries invalid commands within
-`max_tries`, then returns `Unsatisfiable`. Exceeding `max_commands` returns
-`LimitExceeded`, so a caller must choose whether to discard that case or report
-insufficient coverage. Optional caller-owned trace storage retains executed
-commands and responses, including a postcondition failure. Model state advances
-only on success. Model values and retained responses borrow immutable data; the
-caller owns their lifetimes. No allocations occur in Machine itself. Generation receives an explicit
-allocator and propagates its declared errors; use `case.gpa` or a caller-owned
-arena for command arguments, cleaning up the arena on every outcome.
-
-`linearizable.Operation(Input, Output)` records invocation, input and optional
-response timestamp/output. `linearizable.check(io, gpa, Model, initial, history,
-options)` checks a pure `Model.step(state, input, output) ?State`. It returns
-`linearizable` with a witness of input indices, `violation` only after complete
-search, or `unknown` with a limit reason. Free the result with `deinit`.
-
-Closed intervals allow overlap at equal timestamps; use unique event ordinals
-when the observation gives exact ordering. Pending operations produce unknown;
-this version does not infer their responses or drop them. Search is iterative
-and deterministic, with operation, candidate-examination and workspace byte
-bounds. A bounded cache remembers fully rejected prefixes; hash matches are
-confirmed by the exact placed set and model equality. `Model.equal` may define
-state equivalence; otherwise `std.meta.eql` is used. Cache capacity reduces to
-fit the byte budget, and saturation affects speed only. Cancellation and allocation failure are errors with full workspace
-cleanup. Model callbacks must terminate and keep their snapshots immutable.
-Large ambiguous histories can exhaust the search budget; this checker does not
-implement automatic partitioning or exhaustive schedule exploration. Independent
-journal and ledger fixtures test contracts, without claiming consumer adoption.
