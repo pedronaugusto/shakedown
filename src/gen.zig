@@ -92,7 +92,7 @@ pub fn float(s: *Source, comptime T: type) T {
     const wholes: u64 = comptime if (exponent < 63)
         2 * ((1 << (exponent + 1)) - (1 << (exponent - std.math.floatFractionalBits(T))))
     else
-        std.math.maxInt(u64) - specials.len;
+        std.math.maxInt(u64) - @as(u64, specials.len);
     const top = wholes + specials.len;
     const choice = s.integer(top);
     if (choice > wholes) return specials[@intCast(top - choice)];
