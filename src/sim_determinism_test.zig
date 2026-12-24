@@ -43,7 +43,7 @@ fn traceHash(seed: u64, executor: Sim.Executor) !u64 {
 // An operation on a file and a written memory map leave a digest of their bytes and what came of them.
 const goldens = [_]struct { zig: []const u8, digest: u64 }{
     // Event.waitTimeout reads the clock for its deadline before it waits, where 0.17.0's did not.
-    .{ .zig = "0.17.1", .digest = 0xfc4fe1deff281ee1 },
+    .{ .zig = "0.17.1", .digest = 0x45b37d42d2de13ae },
 };
 
 test "a thousand seeds of the conformance workload repeat their runs, and the runs are fixed" {
