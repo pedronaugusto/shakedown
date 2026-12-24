@@ -1317,6 +1317,8 @@ test "a process killed in a call for the fault, or in the clean run alone, made 
             return err;
         };
         try testing.expect(done.excused > 0);
+        // Killed in the clean run, the reader leaves a call no fault is tried at, and the report says so.
+        try testing.expect((done.untried > 0) == (ending == .killed));
     }
 }
 

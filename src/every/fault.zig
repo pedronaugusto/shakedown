@@ -157,6 +157,10 @@ pub const EveryFaultReport = struct {
     /// fault's step, that were still waiting when the fault fired, so their
     /// outcomes were not compared (an accept, a read another task waits on).
     excused: u64 = 0,
+    /// everyFault: calls of the clean run that never returned, since their
+    /// process was killed. They have no record to say what could fail, so no
+    /// fault was tried at them. Every shard counts them all.
+    untried: u64 = 0,
     /// everyFault, for a context with `writeState`: calls their fault failed
     /// that left the state as it was and succeeded when made again.
     retried: u64 = 0,
@@ -165,7 +169,9 @@ pub const EveryFaultReport = struct {
     gpa: ?Allocator = null,
 
     pub const Failure = struct {
-        /// Null when the clean run failed its check.
+        /// Null when the clean run failed its check, and at a point of
+        /// `everyCrash` before a call that never returned, since its process
+        /// was killed: no record says which it was.
         injected: ?Injected,
         /// What `check` (or `setUp`) returned, or `error.Nondeterministic`,
         /// or `error.StateChanged`: the call failed and `writeState` wrote
@@ -265,6 +271,7 @@ pub fn everyFault(gpa: Allocator, base: Io, ctx: anytype, options: EveryFaultOpt
     defer gpa.free(by_step);
     // Each call has a step of its own.
     std.mem.sortUnstable(Entry, by_step, {}, earlier);
+    for (clean.unreturned()) |call| report.untried += @intFromBool(call.step >= swept.first and call.step < swept.end);
     var faults: std.ArrayList(IoFault) = .empty;
     defer faults.deinit(gpa);
     var silent: [2]IoFault = undefined;

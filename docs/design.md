@@ -703,8 +703,8 @@ process cannot.
 ## Where systems differ
 
 A call that does one thing on Linux and another on macOS or Windows is answered by a draw where the seed can show
-both, so code that holds on one alone fails some seed; the draw is in the call's record. The simplest choice, 0, is
-the answer such code expects.
+both, so code that holds on one alone fails some seed; the draw is in the call's record, but for a call that waits after
+it, whose record has what was drawn since. The simplest choice, 0, is the answer such code expects.
 
 - `Dir.createFile` with `lock` and `truncate`, on a file whose lock another holds: as Linux and Windows have it, which
   truncate as they open and lock in a second call, the file is emptied under the holder, though the create then waits
