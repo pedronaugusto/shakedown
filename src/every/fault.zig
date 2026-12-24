@@ -342,19 +342,28 @@ const Run = struct {
                 out.* = onceOn(g, c, fio, on.io(), on, o, into, k, l);
             }
         };
-        const err: anyerror = switch (sim.run(Root.root, .{ gpa, ctx, r.fio, sim, options, report, kind, &verdict, &left })) {
+        const err = switch (sim.run(Root.root, .{ gpa, ctx, r.fio, sim, options, report, kind, &verdict, &left })) {
             .finished => return verdict,
             .step_limit => return error.TooManySteps,
-            .failed => |err| err,
-            .deadlock => error.Deadlock,
-            .time_limit => error.TimeLimit,
-            .stuck => error.Stuck,
-            .double_close => error.DoubleClose,
-            .unmodeled => error.Unmodeled,
+            else => |outcome| outcomeError(outcome),
         };
         return fail(gpa, options, r.fio, report.*, .{ .injected = if (kind.fault()) |f| f.injected else null, .err = err, .trace = "" });
     }
 };
+
+/// How a run that did not finish ended, as a report's error.
+pub fn outcomeError(outcome: Sim.Outcome) anyerror {
+    return switch (outcome) {
+        .finished => unreachable, // unreachable: asked of a run that did not finish
+        .failed => |err| err,
+        .step_limit => error.TooManySteps,
+        .deadlock => error.Deadlock,
+        .time_limit => error.TimeLimit,
+        .stuck => error.Stuck,
+        .double_close => error.DoubleClose,
+        .unmodeled => error.Unmodeled,
+    };
+}
 
 /// What a run holds until it is over, however it ends.
 const Left = struct {

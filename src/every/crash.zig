@@ -15,7 +15,11 @@ pub const EveryCrashOptions = struct {
     /// each state it may have if those are more, and has not come to the end.
     max_states: u32 = 256,
     max_steps: u64 = 100_000,
-    /// Filled with the crash point, recovery error and trace on failure.
+    /// Filled with the crash point, the error and the trace on failure: a
+    /// recovery's, or, with no crash point, that of `setUp` or of the run
+    /// itself. A run the simulation ended is named by how it ended
+    /// (`error.Deadlock`, `error.TimeLimit`, `error.Stuck`,
+    /// `error.DoubleClose`, `error.Unmodeled`).
     diagnostics: ?*reports.EveryFaultReport = null,
     /// The crash points this call explores: one of `count` contiguous
     /// ranges of them, so a long operation's sweep runs as several tests.
@@ -131,29 +135,39 @@ fn sweepAll(gpa: std.mem.Allocator, ctx: anytype, options: EveryCrashOptions, sk
     const done = try swept;
     if (leaks == 0) return done;
     var loud: Memory = .init(gpa, true);
-    if (cleanRun(loud.allocator(), ctx, config)) |again| again.deinit() else |err| Untraced.rerunFailed(err);
+    if (cleanRun(gpa, loud.allocator(), ctx, unreported(options), config)) |again| again.deinit() else |err| Untraced.rerunFailed(err);
     _ = loud.deinit();
     return leaked(gpa, options, done.report, null);
 }
 
-/// The clean run, on `a`: the simulation it returns holds its trace.
-fn cleanRun(a: std.mem.Allocator, ctx: anytype, config: Sim.Options) Error!*Sim {
+/// The options for a run made again, to name what leaked: the report is of
+/// the leak, so nothing else fills it.
+fn unreported(options: EveryCrashOptions) EveryCrashOptions {
+    var quiet = options;
+    quiet.diagnostics = null;
+    return quiet;
+}
+
+/// The clean run, on `a`: the simulation it returns holds its trace. The
+/// report of one that failed is `gpa`'s.
+fn cleanRun(gpa: std.mem.Allocator, a: std.mem.Allocator, ctx: anytype, options: EveryCrashOptions, config: Sim.Options) Error!*Sim {
     const clean = try Sim.init(a, config);
     errdefer clean.deinit();
-    try setup(ctx, clean);
+    try setup(gpa, ctx, options, clean, .{});
     defer teardown(ctx);
-    switch (clean.run(Root(@TypeOf(ctx)).run, .{ clean.io(), ctx })) {
+    const err = switch (clean.run(Root(@TypeOf(ctx)).run, .{ clean.io(), ctx })) {
         .finished => return clean,
         .step_limit => return error.TooManySteps,
-        .failed => |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.CheckFailed,
-        else => return error.CheckFailed,
-    }
+        else => |outcome| reports.outcomeError(outcome),
+    };
+    if (err == error.OutOfMemory) return error.OutOfMemory;
+    return fail(gpa, options, clean, .{ .steps = clean.steps(), .runs = 1 }, null, err);
 }
 
 /// The sweep after a clean run on `clean_memory`; the points' memory is
 /// their own, over `gpa`.
 fn sweepFrom(gpa: std.mem.Allocator, clean_memory: std.mem.Allocator, ctx: anytype, options: EveryCrashOptions, config: Sim.Options, skip: bool) Error!Swept {
-    const clean = try cleanRun(clean_memory, ctx, config);
+    const clean = try cleanRun(gpa, clean_memory, ctx, options, config);
     defer clean.deinit();
     // One run of a point per lie count: the honest one, then 1 to `lying_syncs` lies.
     const runs_per_point = @as(usize, options.lying_syncs) + 1;
@@ -305,15 +319,18 @@ const Sweep = struct {
     /// name a leak: every state is recovered, none skipped as seen before,
     /// on traced allocators.
     fn pointOn(sweep: *Sweep, ctx: anytype, at: usize, lie_from: ?u32, slot: usize, a: std.mem.Allocator, loud: bool, leaks: *usize) Error!u32 {
+        const options = if (loud) unreported(sweep.options) else sweep.options;
         var config = sweep.config;
         config.max_steps = at;
         const stopped = try Sim.init(a, config);
         defer stopped.deinit();
         stopped.fs().model.lie_from = lie_from;
-        try setup(ctx, stopped);
+        try setup(sweep.gpa, ctx, options, stopped, sweep.report);
         defer teardown(ctx);
         const outcome = stopped.run(Root(@TypeOf(ctx)).run, .{ stopped.io(), ctx });
-        if (outcome != .step_limit and outcome != .finished) return error.CheckFailed;
+        if (outcome != .step_limit and outcome != .finished) {
+            return fail(sweep.gpa, options, stopped, sweep.report, sweep.injectedAt(at), reports.outcomeError(outcome));
+        }
         const prefix = stopped.trace().records();
         if (prefix.len > sweep.baseline.len) return error.Nondeterministic;
         for (prefix, sweep.baseline[0..prefix.len]) |actual, expected| {
@@ -337,17 +354,17 @@ const Sweep = struct {
             sweep.skipped += 1;
             return syncs;
         };
-        var states: States(@TypeOf(ctx)) = try .init(stopped.fs().model, ctx, &images, sweep.options.max_states +| 1);
+        var states: States(@TypeOf(ctx)) = try .init(stopped.fs().model, ctx, &images, options.max_states +| 1);
         defer states.deinit();
         var count: u32 = 0;
         var bounded = false;
         while (states.next() catch |err| return switch (@as(anyerror, err)) {
             error.OutOfMemory => error.OutOfMemory,
-            else => |e| fail(sweep.gpa, sweep.options, stopped, sweep.report, sweep.injectedAt(at), e),
+            else => |e| fail(sweep.gpa, options, stopped, sweep.report, sweep.injectedAt(at), e),
         }) |found| {
             const snap = found.snap;
             defer snap.deinit();
-            if (count == sweep.options.max_states) {
+            if (count == options.max_states) {
                 sweep.report.bounded += 1;
                 bounded = true;
                 break;
@@ -365,7 +382,7 @@ const Sweep = struct {
                     sweep.report.last += 1;
                 } else if (met) sweep.report.rejudged += 1;
             }
-            var recovery_options = sweep.options.sim;
+            var recovery_options = options.sim;
             recovery_options.faults = &.{};
             const recovery = try Sim.init(a, recovery_options);
             defer recovery.deinit();
@@ -375,8 +392,7 @@ const Sweep = struct {
             leaks.* += own.deinit();
             sweep.report.runs += 1;
             if (recovered != .finished) {
-                const err = if (recovered == .failed) recovered.failed else error.CheckFailed;
-                return fail(sweep.gpa, sweep.options, recovery, sweep.report, sweep.injectedAt(at), err);
+                return fail(sweep.gpa, options, recovery, sweep.report, sweep.injectedAt(at), reports.outcomeError(recovered));
             }
         }
         if (states.bounded and !bounded) {
@@ -422,16 +438,17 @@ fn States(comptime Ctx: type) type {
         }
     };
 }
-fn setup(ctx: anytype, sim: *Sim) Error!void {
+fn setup(gpa: std.mem.Allocator, ctx: anytype, options: EveryCrashOptions, sim: *Sim, report: Report) Error!void {
     ctx.setUp(sim) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
-        return error.CheckFailed;
+        return fail(gpa, options, sim, report, null, err);
     };
 }
 fn teardown(ctx: anytype) void {
     if (@hasDecl(@typeInfo(@TypeOf(ctx)).pointer.child, "tearDown")) ctx.tearDown();
 }
 
+/// Fails the sweep, with `err` and `sim`'s trace in the report.
 fn fail(gpa: std.mem.Allocator, options: EveryCrashOptions, sim: *Sim, report: Report, injected: ?reports.Injected, err: anyerror) Error {
     const diagnostics = options.diagnostics orelse return error.CheckFailed;
     var writer: Io.Writer.Allocating = .init(gpa);

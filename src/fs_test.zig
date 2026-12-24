@@ -406,6 +406,33 @@ test "a constant promise of a check that compares the disk with what returned fa
     }
 }
 
+test "a crash sweep whose set up or run fails says how, with the trace" {
+    const Broken = struct {
+        how: enum { set_up, returned, deadlock },
+
+        pub fn setUp(ctx: *@This(), _: *Sim) !void {
+            if (ctx.how == .set_up) return error.NotReady;
+        }
+        pub fn run(ctx: *@This(), io: Io) !void {
+            try io.sleep(.zero, .awake);
+            if (ctx.how == .returned) return error.Broken;
+            var never: Io.Event = .unset;
+            try never.wait(io);
+        }
+        pub fn recover(_: *@This(), _: Io, _: std.mem.Allocator) !void {}
+        pub fn check(_: *@This(), _: Io, _: std.mem.Allocator) !void {}
+    };
+    for ([_]Broken{ .{ .how = .set_up }, .{ .how = .returned }, .{ .how = .deadlock } }, [_]anyerror{ error.NotReady, error.Broken, error.Deadlock }) |broken, wanted| {
+        var ctx = broken;
+        var report: shakedown.EveryFaultReport = .{};
+        defer report.deinit();
+        try expect.failure(error.CheckFailed, shakedown.everyCrash(t.allocator, &ctx, .{ .sim = .{ .watchdog = null }, .diagnostics = &report }));
+        try expect.equal(wanted, report.failure.?.err);
+        try t.expect(report.failure.?.injected == null);
+        try expect.equal(broken.how == .set_up, report.failure.?.trace.len == 0);
+    }
+}
+
 /// One task waits from the first calls on while another writes; no recovery
 /// is right once `second` is there.
 const Overlapping = struct {
