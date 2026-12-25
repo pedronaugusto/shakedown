@@ -348,7 +348,9 @@ fn benchImports(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.l
 fn copyPackage(b: *std.Build, packages: *std.Build.Step.WriteFile, dependency: *std.Build.Dependency) void {
     const io = b.graph.io;
     const package = dependency.builder;
-    b.dependOnDirectoryContents(package.path("."));
+    // By its path from the working directory, as Zig finds every other file of a package: it looks for `package.path(".")`
+    // of a fetched one below the build file's directory, which bay keeps in the cache.
+    b.dependOnDirectoryContents(b.graph.cwdRelativePath(package.root.toString(b.graph.arena) catch @panic("OOM")));
     var dir = package.root.openDir(io, ".", .{ .iterate = true }) catch |err| std.debug.panic("{s}: {t}", .{ package.pkg_hash, err });
     defer dir.close(io);
     var entries = dir.iterate();
