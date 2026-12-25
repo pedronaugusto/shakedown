@@ -1804,12 +1804,16 @@ fn baseConcurrent(f: *FaultIo, b: *Io.Batch, state: ?*Batched, timeout: Io.Timeo
 }
 
 /// Makes the batch's submissions those of the ones from `first` on that the
-/// base neither completed nor keeps as pending, in their order.
+/// base neither completed, nor keeps as pending, nor let go, in their order.
+/// std's Threaded on Windows lets an operation go when it cannot wait for it
+/// (`error.ConcurrencyUnavailable`), and leaves it named as submitted.
 fn keepSubmitted(b: *Io.Batch, state: *Batched, first: Io.Operation.OptionalIndex) void {
     var completed = b.completed.head;
     while (completed != .none) : (completed = b.storage[completed.toIndex()].completion.node.next) state.ops[completed.toIndex()].submitted = false;
     var pending = b.pending.head;
     while (pending != .none) : (pending = b.storage[pending.toIndex()].pending.node.next) state.ops[pending.toIndex()].submitted = false;
+    var unused = b.unused.head;
+    while (unused != .none) : (unused = b.storage[unused.toIndex()].unused.next) state.ops[unused.toIndex()].submitted = false;
     b.submitted = .empty;
     var index = first;
     while (index != .none) : (index = state.ops[index.toIndex()].next) {

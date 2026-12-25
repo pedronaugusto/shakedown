@@ -1162,6 +1162,57 @@ test "a datagram a batch sends without a wait is complete, and submitted no more
     try expect.equal(@as(u64, 3), fio.count(.net_send));
 }
 
+test "a batch's operation the base lets go as it refuses a wait is submitted no more, and the ones after it are" {
+    // What std's Threaded does on Windows, on every system: it begins the
+    // first operation, cannot wait for it, and gives it back as unused while
+    // the batch still names it as submitted.
+    const Refusing = struct {
+        fn await_(_: ?*anyopaque, b: *Io.Batch, _: Io.Timeout) Io.Batch.AwaitConcurrentError!void {
+            const index = b.submitted.head;
+            const last = b.unused.tail;
+            b.storage[index.toIndex()] = .{ .unused = .{ .prev = last, .next = .none } };
+            switch (last) {
+                .none => b.unused.head = index,
+                else => b.storage[last.toIndex()].unused.next = index,
+            }
+            b.unused.tail = index;
+            return error.ConcurrencyUnavailable;
+        }
+    };
+    var vtable = testing.io.vtable.*;
+    vtable.batchAwaitConcurrent = Refusing.await_;
+    const fio = try FaultIo.init(testing.allocator, .{ .userdata = testing.io.userdata, .vtable = &vtable }, .{});
+    defer fio.deinit();
+    const io = fio.io();
+    const here: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    const socket = try here.bind(testing.io, .{ .mode = .dgram });
+    defer socket.close(testing.io);
+    const soon: Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(60), .clock = .awake } };
+    var messages: [3][1]Io.net.OutgoingMessage = undefined;
+    for (&messages) |*m| m[0] = .{ .address = &socket.address, .data_ptr = "ping", .data_len = 4 };
+    // Alone, as `operateTimeout` makes it.
+    try expect.failure(error.ConcurrencyUnavailable, io.operateTimeout(.{ .net_send = .{ .socket_handle = socket.handle, .messages = &messages[0], .flags = .{} } }, soon));
+    var storage: [3]Io.Operation.Storage = undefined;
+    var batch: Io.Batch = .init(&storage);
+    defer batch.cancel(io);
+    for (&messages, 0..) |*m, i| batch.addAt(@intCast(i), .{ .net_send = .{ .socket_handle = socket.handle, .messages = m, .flags = .{} } });
+    // Each wait lets one go, in their order, and the batch holds the rest.
+    for (1..4) |gone| {
+        try expect.failure(error.ConcurrencyUnavailable, batch.awaitConcurrent(io, soon));
+        var free: usize = 0;
+        var unused = batch.unused.head;
+        while (unused != .none) : (unused = storage[unused.toIndex()].unused.next) free += 1;
+        try expect.equal(gone, free);
+        try expect.equal(.none, batch.submitted.head);
+    }
+    try expect.equal(.none, batch.pending.head);
+    try testing.expect(batch.next() == null);
+    // Each index is free to be used again.
+    batch.addAt(1, .{ .net_send = .{ .socket_handle = socket.handle, .messages = &messages[1], .flags = .{} } });
+    try batch.awaitAsync(io);
+    try expect.equal(@as(u32, 1), batch.next().?.index);
+}
+
 test "a cancel planned on a batched operation is recorded only where it lands" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
