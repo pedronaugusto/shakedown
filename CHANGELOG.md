@@ -6,14 +6,17 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Breaking
+
+- `Sim.Net.link`'s error set has `NetworkUnreachable`, as every call of the simulated network shares one set. `link` does not return it; a `switch` over its errors with no `else` needs the case.
+
 ### Removed
 
 - `Exploration.redundant`: no run is cut short as a repeat any more.
-- `Sim.Fs.ImageDigests`: a file's image keeps its own digest, so `Sim.Fs.Snapshot.digest` takes no argument.
+- `Sim.Fs.ImageDigests`: a file's image keeps its own digest, so `Sim.Fs.Snapshot.digest` takes no argument, and `Sim.Fs.Snapshot.digestAs` the contents alone. With it go `Sim.Fs.ImageDigests.init`, `Sim.Fs.ImageDigests.of`, `Sim.Fs.ImageDigests.deinit` and its fields, `Sim.Fs.ImageDigests.gpa` and `Sim.Fs.ImageDigests.held`.
 
 ### Changed
 
-- `Sim.Net.link`'s error set has `NetworkUnreachable`, as every call of the simulated network shares one set. `link` does not return it; a `switch` over its errors with no `else` needs the case.
 - On a simulated disk, iterating `Dir.cwd()` itself fails with `AccessDenied`, as any directory opened without `iterate` does. std calls it illegal, and Linux has no listing for it; it listed the root, whatever the process's working directory was. Open `"."` with `.iterate = true`.
 
 ### Fixed
