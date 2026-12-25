@@ -354,7 +354,7 @@ fn copyPackage(b: *std.Build, packages: *std.Build.Step.WriteFile, dependency: *
     var entries = dir.iterate();
     while (entries.next(io) catch |err| std.debug.panic("{s}: {t}", .{ package.pkg_hash, err })) |entry| {
         if (entry.name[0] == '.' or std.mem.eql(u8, entry.name, "zig-pkg") or std.mem.eql(u8, entry.name, "zig-out")) continue;
-        const name = b.dupe(entry.name);
+        const name = b.graph.dupeString(entry.name);
         const to = b.pathJoin(&.{ package.pkg_hash, name });
         switch (entry.kind) {
             .directory => _ = packages.addCopyDirectory(package.path(name), to, .{}),
