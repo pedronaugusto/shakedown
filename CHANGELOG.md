@@ -6,6 +6,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-25
+
 ### Breaking
 
 - `Sim.Net.link`'s error set has `NetworkUnreachable`, as every call of the simulated network shares one set. `link` does not return it; a `switch` over its errors with no `else` needs the case.
@@ -17,6 +19,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- Pins aegis 0.6.0 and shuttle 0.7.0.
 - On a simulated disk, iterating `Dir.cwd()` itself fails with `AccessDenied`, as any directory opened without `iterate` does. std calls it illegal, and Linux has no listing for it; it listed the root, whatever the process's working directory was. Open `"."` with `.iterate = true`.
 
 ### Fixed
