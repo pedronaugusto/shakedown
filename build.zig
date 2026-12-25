@@ -102,8 +102,8 @@ pub fn dev(b: *std.Build, tools: type) void {
     // artifact, using only a path dependency and with package fetching off.
     const empty_packages = b.addWriteFiles();
     _ = empty_packages.add("README", "No packages.\n");
-    _ = empty_packages.addCopyDirectory(aegis_dependency.path(""), aegis_dependency.builder.pkg_hash, .{});
-    _ = empty_packages.addCopyDirectory(shuttle_dependency.path(""), shuttle_dependency.builder.pkg_hash, .{});
+    copyPackage(b, empty_packages, aegis_dependency);
+    copyPackage(b, empty_packages, shuttle_dependency);
     const comparison_consumer = b.addSystemCommand(&.{ b.graph.zig_exe, "build", "--build-file", "ci/bench-consumer/build.zig", "--system" });
     comparison_consumer.addDirectoryArg2(empty_packages.getDirectory(), .{});
     comparison_consumer.setEnvironmentVariable("ZIG_GLOBAL_CACHE_DIR", ".zig-cache/bench-consumer-global");
@@ -340,4 +340,26 @@ fn benchImports(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.l
         .{ .name = "measuring", .module = b.createModule(.{ .root_source_file = p.path("src/bench.zig"), .target = target, .optimize = optimize, .imports = &.{.{ .name = "aegis", .module = aegis }} }) },
         .{ .name = "aegis", .module = aegis },
     }) catch @panic("OOM");
+}
+
+/// Copies `dependency`'s package to its hash in `packages`, but for what a build left beside its
+/// files: a workspace's member stands in for its release as the tree it is worked on in, whose
+/// `zig-pkg` may hold a whole Zig, and goes and comes with its own builds.
+fn copyPackage(b: *std.Build, packages: *std.Build.Step.WriteFile, dependency: *std.Build.Dependency) void {
+    const io = b.graph.io;
+    const package = dependency.builder;
+    b.dependOnDirectoryContents(package.path("."));
+    var dir = package.root.openDir(io, ".", .{ .iterate = true }) catch |err| std.debug.panic("{s}: {t}", .{ package.pkg_hash, err });
+    defer dir.close(io);
+    var entries = dir.iterate();
+    while (entries.next(io) catch |err| std.debug.panic("{s}: {t}", .{ package.pkg_hash, err })) |entry| {
+        if (entry.name[0] == '.' or std.mem.eql(u8, entry.name, "zig-pkg") or std.mem.eql(u8, entry.name, "zig-out")) continue;
+        const name = b.dupe(entry.name);
+        const to = b.pathJoin(&.{ package.pkg_hash, name });
+        switch (entry.kind) {
+            .directory => _ = packages.addCopyDirectory(package.path(name), to, .{}),
+            .file => _ = packages.addCopyFile(package.path(name), to),
+            else => {},
+        }
+    }
 }
