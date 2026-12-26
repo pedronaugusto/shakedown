@@ -23,12 +23,6 @@
             .hash = "shuttle-0.7.0-0xOo5tuNBABEizZVzLnW51RR__9Chh1g1GVFqf9TwoeA",
         },
     },
-    .dev_dependencies = .{
-        .airlock = .{
-            .url = "git+https://github.com/pedronaugusto/airlock?ref=v0.9.0#6a0baea58fe3d6323495536fa51c86e8f6c671d9",
-            .hash = "airlock-0.9.0-rfvu6JoxDAC8n0oqBiDjZTfDhPCSf5pcJ57uXaWyNmqE",
-        },
-    },
     .tools = .{
         .preflight = .{
             .url = "git+https://github.com/pedronaugusto/preflight?ref=v0.24.1#1f2cb52261adf74a8c02c32b41ce00439a30de64",

@@ -17,11 +17,7 @@
     "zig build docs -- usage": {
       "source": "examples/usage.zig",
       "region": "usage",
-      "imports": [
-        "shakedown",
-        "airlock",
-        "airlock_testing"
-      ]
+      "want_import": false
     }
   },
   "extra_checks": [

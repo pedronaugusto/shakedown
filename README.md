@@ -39,79 +39,94 @@ patch release never breaks.
 
 ## Usage
 
-[examples/usage.zig](examples/usage.zig) tests a retry loop that backs off one second, then two,
-and counts its attempts in `Tried`, an aegis `Atomic` of a count.
+[examples/usage.zig](examples/usage.zig) is a whole program, on shakedown and std alone.
+It tests a retry loop that backs off one second, then two.
 The task sleeps on the clock, and the test lets exactly each backoff pass. A
-`FaultIo` then fails the first sync of a file made durable through
-[airlock](https://github.com/pedronaugusto/airlock), whose seam turns each of
-its raw syncs into a step of the `FaultIo`. The
+`FaultIo` then fails the first sync of a file, and lets the second through. The
 same retry then runs on a simulation, where time jumps to each timer with no
 one moving it, and `check` runs a property, that a number printed and parsed
 back is the same number, over a hundred cases.
 
 <!-- BEGIN GENERATED zig build docs -- usage -->
 ```zig
+const std = @import("std");
+const Io = std.Io;
 const shakedown = @import("shakedown");
-const airlock = @import("airlock");
-const airlock_testing = @import("airlock.testing");
 
-var clock: shakedown.Clock = .init(init.io, .{});
-const io = clock.io();
-const start = Io.Timestamp.now(io, .awake);
+/// The code under test: tries until the attempt numbered `succeeds`, sleeping
+/// one second, then two, then four between tries.
+fn retry(io: Io, succeeds: u32, attempts: *u32) Io.Cancelable!void {
+    var seconds: i64 = 1;
+    while (true) : (seconds *= 2) {
+        attempts.* += 1;
+        if (attempts.* == succeeds) return;
+        try io.sleep(.fromSeconds(seconds), .awake);
+    }
+}
 
-var attempts: Tried = .init(.fromRaw(0));
-var task = try io.concurrent(retry, .{ io, Attempts.fromRaw(3), &attempts });
+/// The property: a number printed and parsed back is the same number.
+fn roundTrip(_: void, c: *shakedown.Case) !void {
+    const x = shakedown.gen.int(c.source, u64);
+    var buffer: [20]u8 = undefined;
+    const text = try std.mem.print(&buffer, "{d}", .{x});
+    if (try std.fmt.parseUnsigned(u64, text, 10) != x) return error.RoundTrip;
+}
 
-// Wait until the task sleeps, then let exactly its backoff pass. Both
-// waits share one deadline in real time, on the base.
-const patience: Io.Timeout = .{ .deadline = .fromNow(init.io, .{ .raw = .fromSeconds(10), .clock = .awake }) };
-try clock.awaitArmed(1, patience);
-clock.advance(.fromSeconds(1));
-try clock.awaitArmed(1, patience);
-std.debug.assert(clock.advanceToNext().?.nanoseconds == Io.Duration.fromSeconds(2).nanoseconds);
-try task.await(io);
+pub fn main(init: std.process.Init) !void {
+    var clock: shakedown.Clock = .init(init.io, .{});
+    const io = clock.io();
+    const start = Io.Timestamp.now(io, .awake);
 
-std.debug.assert(attempts.load(.acquire).eql(.fromRaw(3)));
-std.debug.assert(start.durationTo(.now(io, .awake)).nanoseconds == Io.Duration.fromSeconds(3).nanoseconds);
+    var attempts: u32 = 0;
+    var task = try io.concurrent(retry, .{ io, 3, &attempts });
 
-// An allocator that counts, for a test that bounds what code allocates.
-var counting: shakedown.alloc.Counting = .init(std.heap.page_allocator);
-const gpa = counting.allocator();
-const bytes = try gpa.alloc(u8, 100);
-gpa.free(bytes);
-std.debug.assert(counting.peak_bytes == 100);
-std.debug.assert(counting.live_bytes == 0);
+    // Wait until the task sleeps, then let exactly its backoff pass. Both
+    // waits share one deadline in real time, on the base.
+    const patience: Io.Timeout = .{ .deadline = .fromNow(init.io, .{ .raw = .fromSeconds(10), .clock = .awake }) };
+    try clock.awaitArmed(1, patience);
+    clock.advance(.fromSeconds(1));
+    try clock.awaitArmed(1, patience);
+    std.debug.assert(clock.advanceToNext().?.nanoseconds == Io.Duration.fromSeconds(2).nanoseconds);
+    try task.await(io);
 
-// Fail the first sync of a file made durable through airlock, and count
-// every call on the way. airlock's syncs go past the Io they are given;
-// its seam over a FaultIo makes each one a step a plan can fail.
-const dir = try Io.Dir.cwd().createDirPathOpen(init.io, ".zig-cache/shakedown-example", .{});
-defer dir.close(init.io);
-const fio = try shakedown.FaultIo.init(init.gpa, init.io, .{ .trace = .all });
-defer fio.deinit();
-const seam = try airlock_testing.Seam.over(init.gpa, fio, .{ .plan = &.{
-    airlock_testing.fail(airlock_testing.data_sync, 1, airlock_testing.io_error),
-} });
-defer seam.destroy();
-const head = try dir.createFile(seam.io(), "HEAD", .{});
-defer head.close(seam.io());
-try head.writePositionalAll(seam.io(), "ref", 0);
-if (airlock.syncFile(seam.io(), head, .{})) |_| unreachable else |err| std.debug.assert(err == error.InputOutput);
-std.debug.assert(seam.syncs() == 1);
-std.debug.assert(fio.count(.dirCreateFile) == 1);
+    std.debug.assert(attempts == 3);
+    std.debug.assert(start.durationTo(.now(io, .awake)).nanoseconds == Io.Duration.fromSeconds(3).nanoseconds);
 
-// The retry on a simulation: its tasks, its sleeps and its every
-// choice are the simulation's, so no test thread moves time.
-const sim = try shakedown.Sim.init(init.gpa, .{ .seed = 1 });
-defer sim.deinit();
-var tries: Tried = .init(.fromRaw(0));
-const began = sim.now(.awake);
-std.debug.assert(sim.run(retry, .{ sim.io(), Attempts.fromRaw(3), &tries }) == .finished);
-std.debug.assert(began.durationTo(sim.now(.awake)).nanoseconds == Io.Duration.fromSeconds(3).nanoseconds);
+    // An allocator that counts, for a test that bounds what code allocates.
+    var counting: shakedown.alloc.Counting = .init(std.heap.page_allocator);
+    const gpa = counting.allocator();
+    const bytes = try gpa.alloc(u8, 100);
+    gpa.free(bytes);
+    std.debug.assert(counting.peak_bytes == 100);
+    std.debug.assert(counting.live_bytes == 0);
 
-// A property over a hundred cases. It holds, so `check` returns; one
-// that failed would be shrunk, and printed with the tape that replays it.
-try shakedown.check(init.gpa, {}, roundTrip, .{ .cases = 100 });
+    // Fail the first sync of a file, and count every call on the way.
+    const dir = try Io.Dir.cwd().createDirPathOpen(init.io, ".zig-cache/shakedown-example", .{});
+    defer dir.close(init.io);
+    const fio = try shakedown.FaultIo.init(init.gpa, init.io, .{ .plan = &.{
+        .{ .at = .{ .nth = .{ .call = .fileSync, .n = 1 } }, .fault = .{ .fail = error.InputOutput } },
+    } });
+    defer fio.deinit();
+    const head = try dir.createFile(fio.io(), "HEAD", .{});
+    defer head.close(fio.io());
+    try head.writePositionalAll(fio.io(), "ref", 0);
+    if (head.sync(fio.io())) |_| unreachable else |err| std.debug.assert(err == error.InputOutput);
+    try head.sync(fio.io());
+    std.debug.assert(fio.count(.fileSync) == 2);
+
+    // The retry on a simulation: its tasks, its sleeps and its every
+    // choice are the simulation's, so no test thread moves time.
+    const sim = try shakedown.Sim.init(init.gpa, .{ .seed = 1 });
+    defer sim.deinit();
+    var tries: u32 = 0;
+    const began = sim.now(.awake);
+    std.debug.assert(sim.run(retry, .{ sim.io(), 3, &tries }) == .finished);
+    std.debug.assert(began.durationTo(sim.now(.awake)).nanoseconds == Io.Duration.fromSeconds(3).nanoseconds);
+
+    // A property over a hundred cases. It holds, so `check` returns; one
+    // that failed would be shrunk, and printed with the tape that replays it.
+    try shakedown.check(init.gpa, {}, roundTrip, .{ .cases = 100 });
+}
 ```
 <!-- END GENERATED -->
 
@@ -1056,9 +1071,6 @@ quarantines nothing; `Quarantine.supported` says which.
   built on. A consumer fetches it with shakedown.
 - [preflight](https://github.com/pedronaugusto/preflight) runs the source checks,
   the tests and CI: a dev dependency, which a project depending on shakedown never sees.
-- [airlock](https://github.com/pedronaugusto/airlock) makes the example's file
-  durable, and its `airlock.testing` seam, built on this shakedown, fails the
-  sync: a dev dependency too.
 
 ## Testing
 
