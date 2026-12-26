@@ -41,7 +41,8 @@ pub const Error = lin.Error || sd.Machine(Model).Error || error{UnexpectedResult
 pub fn trace(ctx: *Context, count: u64) Error!void {
     var commands: [64]Model.Command = undefined;
     for (&commands, 0..) |*command, i| command.* = if (i % 2 == 0) .increment else .read;
-    for (0..count) |_| {
+    var done: u64 = 0;
+    while (done < count) : (done += 1) {
         var driver: Driver = .{};
         var machine: sd.Machine(Model) = .init(0);
         try machine.replay(ctx.io, &driver, &commands, .{});
@@ -49,7 +50,8 @@ pub fn trace(ctx: *Context, count: u64) Error!void {
     }
 }
 pub fn generate(ctx: *Context, count: u64) Error!void {
-    for (0..count) |_| {
+    var done: u64 = 0;
+    while (done < count) : (done += 1) {
         ctx.source.restart(.{ .prng = 61 });
         var driver: Driver = .{};
         var machine: sd.Machine(Model) = .init(0);
@@ -65,7 +67,8 @@ pub fn search(ctx: *Context, count: u64) Error!void {
     var history: [9]Op = undefined;
     for (&history) |*op| op.* = .{ .invocation = 0, .input = .read, .response = .{ .at = 10, .output = 0 } };
     history[8].response.?.output = 1;
-    for (0..count) |_| {
+    var done: u64 = 0;
+    while (done < count) : (done += 1) {
         var result = try lin.check(ctx.io, ctx.gpa, Model, 0, &history, .{});
         defer result.deinit();
         if (result.status != .violation) return error.UnexpectedResult;
@@ -76,7 +79,8 @@ pub fn ordered(ctx: *Context, count: u64) Error!void {
     const Op = lin.Operation(Model.Input, Model.Output);
     var history: [64]Op = undefined;
     for (&history, 0..) |*op, i| op.* = .{ .invocation = i * 2, .input = .increment, .response = .{ .at = i * 2 + 1, .output = @intCast(i + 1) } };
-    for (0..count) |_| {
+    var done: u64 = 0;
+    while (done < count) : (done += 1) {
         var result = try lin.check(ctx.io, ctx.gpa, Model, 0, &history, .{});
         defer result.deinit();
         if (result.status != .linearizable) return error.UnexpectedResult;

@@ -1,4 +1,9 @@
 {
+  "profile": "strict",
+  "rules": [
+    {"id": "A004", "level": "gate"},
+    {"id": "P003", "level": "gate"}
+  ],
   "seams": [
     { "module": "src/sim/", "rules": ["A007", "A009", "A011", "A015", "P007"], "reason": "shakedown implements std.Io; these are std.Io's own types, and the reads its simulated Io answers and forwards are the Io's own, which its callers take in through their seams" },
     { "file": "src/Clock.zig", "rules": ["A007", "A011", "A015", "P007"], "reason": "shakedown implements std.Io; these are std.Io's own types" },
@@ -14,5 +19,6 @@
     { "file": "src/fuzz/main.zig", "rules": ["A009"], "reason": "the fuzz campaign's driver: runs the package's own fuzz step and reads its result" },
     { "file": "src/bench/compare.zig", "rules": ["A009"], "reason": "the benchmark comparison tool: reads the two result files named on its command line" },
     { "file": "bench/main.zig", "rules": ["A007", "A009", "A011", "A015"], "reason": "the benchmarks time std.Io's own calls under shakedown's simulated Io and std's: the atomics, futex words, locks, durations, handles and reads they make are the workload measured, as conformance.zig's are its subject" }
-  ]
+  ],
+  "sources": ["src", "bench"]
 }

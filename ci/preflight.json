@@ -1,17 +1,6 @@
 {
   "site": {"description": "Test doubles and deterministic simulation for Zig", "category": "testing", "license": "MIT"},
   "policy": "family",
-  "sources": [
-    "src",
-    "bench"
-  ],
-  "test_roots": [
-    "src/tests.zig"
-  ],
-  "test_support": [
-    "src/testing/**"
-  ],
-  "function_exceptions": {},
   "layout_exceptions": {},
   "docs": {
     "zig build docs -- usage": {
@@ -20,37 +9,5 @@
       "want_import": false
     }
   },
-  "extra_checks": [
-    [
-      "zig",
-      "build",
-      "check-consumer"
-    ],
-    [
-      "zig",
-      "build",
-      "check-source32"
-    ],
-    [
-      "zig",
-      "build",
-      "check-bench-consumer"
-    ]
-  ],
-  "glint": {
-    "rules": [{"id": "P003", "level": "gate"}, 
-      {
-        "id": "A001",
-        "level": "gate"
-      },
-      {
-        "id": "A004",
-        "level": "gate"
-      },
-      {
-        "id": "Z026",
-        "level": "gate"
-      }
-    ]
-  }
+  "checks": ["check-source32", "check-bench-consumer"]
 }

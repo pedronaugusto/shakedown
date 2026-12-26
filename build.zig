@@ -274,6 +274,9 @@ pub fn dev(b: *std.Build, tools: type) void {
     // which this build holds as the package itself.
     //=====================================================================
 
+    // A project that depends on shakedown by path, with the packages its
+    // manifest depends on: the build a consumer gets.
+    tools.preflight.addConsumerCheck(b, p, .{ .package = "shakedown", .program = p.path("ci/consumer.zig") });
     tools.preflight.addCi(b, p, .{
         .tests = test_step,
         // The release tier runs the suite with safety on, fuzzes its
@@ -295,9 +298,6 @@ pub fn dev(b: *std.Build, tools: type) void {
             .optimize = optimize,
         },
     });
-    // A project that depends on shakedown by path, with the packages its
-    // manifest depends on: the build a consumer gets.
-    tools.preflight.addConsumerCheck(b, p, .{ .package = "shakedown", .program = p.path("ci/consumer.zig") });
 }
 
 /// The benchmarks' own modules in the mode a benchmark builds in: an imported

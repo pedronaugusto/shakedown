@@ -115,7 +115,8 @@ pub fn main(init: std.process.Init) !void {
 
 fn nowLoop(ctx: *Context, io: Io, ops: u64) void {
     var sum: i96 = 0;
-    for (0..ops) |_| {
+    var done: u64 = 0;
+    while (done < ops) : (done += 1) {
         const timestamp = Io.Timestamp.now(io, .awake).nanoseconds;
         std.mem.doNotOptimizeAway(timestamp);
         sum +%= timestamp;
@@ -148,7 +149,8 @@ fn nowFaultIo(ctx: *Context, ops: u64) !void {
 // Cancelation points: the cheapest call that can be canceled.
 
 fn checkCancelLoop(io: Io, ops: u64) !void {
-    for (0..ops) |_| try io.checkCancel();
+    var done: u64 = 0;
+    while (done < ops) : (done += 1) try io.checkCancel();
 }
 
 fn checkCancelThreaded(ctx: *Context, ops: u64) !void {
@@ -165,7 +167,8 @@ fn checkCancelFaultIo(ctx: *Context, ops: u64) !void {
 
 fn preadLoop(ctx: *Context, io: Io, ops: u64) !void {
     var buffer: [4096]u8 = undefined;
-    for (0..ops) |_| {
+    var done: u64 = 0;
+    while (done < ops) : (done += 1) {
         const n = try ctx.file.readPositional(io, &.{&buffer}, 0);
         ctx.sink +%= n;
     }
@@ -212,7 +215,8 @@ fn preadFaultPlan(ctx: *Context, ops: u64) !void {
 // Allocation.
 
 fn allocLoop(ctx: *Context, gpa: std.mem.Allocator, ops: u64, len: usize) !void {
-    for (0..ops) |_| {
+    var done: u64 = 0;
+    while (done < ops) : (done += 1) {
         const block = try gpa.alloc(u8, len);
         ctx.sink +%= @intFromPtr(block.ptr); // safe: an address folded into the sink, never used again
         gpa.free(block);
@@ -249,7 +253,8 @@ fn allocQuarantine(ctx: *Context, ops: u64) !void {
 
 fn randomLoop(ctx: *Context, io: Io, ops: u64) void {
     var buffer: [16]u8 = undefined;
-    for (0..ops) |_| {
+    var done: u64 = 0;
+    while (done < ops) : (done += 1) {
         io.random(&buffer);
         ctx.sink +%= std.mem.readInt(u64, buffer[0..8], .little);
     }
@@ -278,7 +283,8 @@ fn randomFaultSeeded(ctx: *Context, ops: u64) !void {
 fn batchLoop(ctx: *Context, io: Io, ops: u64) !void {
     var buffer: [4096]u8 = undefined;
     var storage: [1]Io.Operation.Storage = undefined;
-    for (0..ops) |_| {
+    var round: u64 = 0;
+    while (round < ops) : (round += 1) {
         var batch: Io.Batch = .init(&storage);
         defer batch.cancel(io);
         batch.addAt(0, .{ .file_read_streaming = .{ .file = ctx.file, .data = &.{&buffer} } });
@@ -332,7 +338,8 @@ pub const Sweep = struct {
 
 fn everyFaultSweep(ctx: *Context, ops: u64) !void {
     var sweep: Sweep = .{};
-    for (0..ops) |_| {
+    var done: u64 = 0;
+    while (done < ops) : (done += 1) {
         const report = try shakedown.everyFault(ctx.gpa, ctx.io, &sweep, .{});
         ctx.sink +%= report.runs;
     }
@@ -356,7 +363,8 @@ const quiet: shakedown.Sim.Options = .{ .schedule = .fifo, .spurious_wake_per_mi
 
 fn nowCalls(ops: u64, io: Io) void {
     var sum: i96 = 0;
-    for (0..ops) |_| {
+    var done: u64 = 0;
+    while (done < ops) : (done += 1) {
         const timestamp = Io.Timestamp.now(io, .awake).nanoseconds;
         std.mem.doNotOptimizeAway(timestamp);
         sum +%= timestamp;
@@ -372,7 +380,8 @@ fn simNow(ctx: *Context, ops: u64) !void {
 fn pingPong(ops: u64, io: Io) !void {
     const Side = struct {
         fn run(mine: *std.atomic.Value(u32), theirs: *std.atomic.Value(u32), rounds: u64, inner: Io) Io.Cancelable!void {
-            for (0..rounds) |_| {
+            var done: u64 = 0;
+            while (done < rounds) : (done += 1) {
                 while (mine.load(.acquire) == 0) try inner.futexWait(u32, &mine.raw, 0);
                 mine.store(0, .release);
                 theirs.store(1, .release);
@@ -404,7 +413,8 @@ fn square(x: u64) u64 {
 /// Start a task and await it, ops times: tasks come from the pool.
 fn spawnAwait(ops: u64, io: Io) !void {
     var sum: u64 = 0;
-    for (0..ops) |i| {
+    var i: u64 = 0;
+    while (i < ops) : (i += 1) {
         var task = try io.concurrent(square, .{i});
         sum +%= task.await(io);
     }
@@ -423,7 +433,8 @@ fn contend(ops: u64, io: Io) !void {
         count: u64 = 0,
 
         fn add(s: *@This(), times: u64, inner: Io) Io.Cancelable!void {
-            for (0..times) |_| {
+            var done: u64 = 0;
+            while (done < times) : (done += 1) {
                 try s.mutex.lock(inner);
                 defer s.mutex.unlock(inner);
                 try inner.sleep(.fromNanoseconds(1), .awake);
@@ -452,7 +463,8 @@ fn sleepers(ops: u64, io: Io) !void {
     const Sleeper = struct {
         fn run(seed: u64, times: u64, inner: Io) Io.Cancelable!void {
             var prng: std.Random.DefaultPrng = .init(seed);
-            for (0..times) |_| try inner.sleep(.fromMilliseconds(prng.random().intRangeAtMost(i64, 1, 3_600_000)), .awake);
+            var done: u64 = 0;
+            while (done < times) : (done += 1) try inner.sleep(.fromMilliseconds(prng.random().intRangeAtMost(i64, 1, 3_600_000)), .awake);
         }
     };
     var group: Io.Group = .init;
@@ -469,7 +481,8 @@ fn nothing(_: Io) void {}
 /// A simulation made, run on one task and torn down, ops times: what each
 /// case of a property over a simulation pays before its body.
 fn simNew(ctx: *Context, ops: u64) !void {
-    for (0..ops) |_| try simRun(ctx, quiet, nothing, .{});
+    var done: u64 = 0;
+    while (done < ops) : (done += 1) try simRun(ctx, quiet, nothing, .{});
 }
 
 /// The contention workload recorded on a tape, then replayed from it.
@@ -603,7 +616,8 @@ fn reportersProperty(_: void, c: *shakedown.Case) !void {
 }
 
 fn exploreReduced(ctx: *Context, ops: u64) !void {
-    for (0..ops) |_| {
+    var done: u64 = 0;
+    while (done < ops) : (done += 1) {
         const result = try shakedown.explore(ctx.gpa, {}, reportersProperty, .{ .preemptions = 1, .memory = .per_process });
         if (!result.complete) return error.BenchFailed;
         ctx.sink +%= result.runs;
@@ -619,7 +633,8 @@ fn distinctBelowThree(_: void, c: *shakedown.Case) !void {
 
 /// A failing property found and shrunk to [0, 1, -1], ops times.
 fn checkShrink(ctx: *Context, ops: u64) !void {
-    for (0..ops) |seed| {
+    var seed: u64 = 0;
+    while (seed < ops) : (seed += 1) {
         var report: shakedown.CheckReport = undefined;
         shakedown.check(ctx.gpa, {}, distinctBelowThree, .{ .seed = seed, .diagnostics = &report }) catch |err| switch (err) {
             error.PropertyFailed => {
@@ -722,7 +737,8 @@ const Queue = struct {
 /// Checks `body` on a new seed per unit, each of which must find its
 /// failure within `cases`.
 fn finds(ctx: *Context, comptime body: fn (void, *shakedown.Case) anyerror!void, cases: u32, ops: u64) !void {
-    for (0..ops) |_| {
+    var done: u64 = 0;
+    while (done < ops) : (done += 1) {
         const seed = ctx.seed;
         ctx.seed += 1;
         var report: shakedown.CheckReport = undefined;
@@ -753,7 +769,8 @@ fn targetQueue(ctx: *Context, ops: u64) !void {
 fn fsCycleRoot(io: Io, sim: *shakedown.Sim, ops: u64) !void {
     const cwd = Io.Dir.cwd();
     const page: [4096]u8 = @splat(0x5a);
-    for (0..ops) |_| {
+    var done: u64 = 0;
+    while (done < ops) : (done += 1) {
         const file = try cwd.createFile(io, "temp", .{});
         try file.writePositionalAll(io, &page, 0);
         try file.sync(io);
@@ -770,7 +787,8 @@ fn fsCycleSim(ctx: *Context, ops: u64) !void {
 }
 fn fsCycleThreaded(ctx: *Context, ops: u64) !void {
     const page: [4096]u8 = @splat(0x5a);
-    for (0..ops) |_| {
+    var done: u64 = 0;
+    while (done < ops) : (done += 1) {
         const file = try ctx.dir.createFile(ctx.io, "temp", .{});
         try file.writePositionalAll(ctx.io, &page, 0);
         try file.sync(ctx.io);
@@ -799,7 +817,8 @@ fn fsCrashStates(ctx: *Context, ops: u64) !void {
         }
     };
     if (sim.run(Work.run, .{sim.io()}) != .finished) return error.SimulationFailed;
-    for (0..ops) |_| {
+    var done: u64 = 0;
+    while (done < ops) : (done += 1) {
         var states = try fs.crashStates(256);
         defer states.deinit();
         while (try states.next()) |snap| {
@@ -811,7 +830,8 @@ fn fsCrashStates(ctx: *Context, ops: u64) !void {
 fn fsSnapshot(ctx: *Context, ops: u64) !void {
     const sim = try shakedown.Sim.init(ctx.gpa, .{ .watchdog = null, .trace = .off });
     defer sim.deinit();
-    for (0..ops) |_| {
+    var done: u64 = 0;
+    while (done < ops) : (done += 1) {
         const snap = try sim.fs().snapshot();
         std.mem.doNotOptimizeAway(snap.root);
         snap.deinit();
@@ -828,7 +848,8 @@ fn preadSim(ctx: *Context, ops: u64) !void {
             const file = try Io.Dir.cwd().openFile(io, "data", .{});
             defer file.close(io);
             var buffer: [4096]u8 = undefined;
-            for (0..count) |_| {
+            var done: u64 = 0;
+            while (done < count) : (done += 1) {
                 if (try file.readPositionalAll(io, &buffer, 0) != buffer.len) return error.ShortRead;
                 sink.* +%= buffer[0];
             }
@@ -843,7 +864,8 @@ fn simDeterminism(ctx: *Context, ops: u64) !void {
             try io.sleep(.fromMilliseconds(1), .awake);
         }
     };
-    for (0..ops) |_| try shakedown.expectDeterministic(ctx.gpa, {}, Work.run, .{ .sim = .{ .watchdog = null } });
+    var done: u64 = 0;
+    while (done < ops) : (done += 1) try shakedown.expectDeterministic(ctx.gpa, {}, Work.run, .{ .sim = .{ .watchdog = null } });
 }
 
 fn netRpc(ctx: *Context, ops: u64) !void {
@@ -854,7 +876,8 @@ fn netRpc(ctx: *Context, ops: u64) !void {
             defer pair[1].close(io);
             var bytes: [32]u8 = @splat(42);
             var vectors = [_][]u8{&bytes};
-            for (0..count) |_| {
+            var done: u64 = 0;
+            while (done < count) : (done += 1) {
                 _ = try (try io.operate(.{ .net_write = .{ .socket_handle = pair[0].handle, .header = &bytes, .data = &.{} } })).net_write;
                 const received = try (try io.operate(.{ .net_read = .{ .socket_handle = pair[1].handle, .data = &vectors } })).net_read;
                 _ = try (try io.operate(.{ .net_write = .{ .socket_handle = pair[1].handle, .header = bytes[0..received.data_len], .data = &.{} } })).net_write;
@@ -881,7 +904,8 @@ fn netGossip(ctx: *Context, ops: u64) !void {
             defer for (sockets, peers) |socket, node| socket.close(node.io());
             var bytes: [32]u8 = @splat(42);
             var messages = [_]Io.net.IncomingMessage{.init};
-            for (0..count) |_| {
+            var done: u64 = 0;
+            while (done < count) : (done += 1) {
                 for (sockets, peers, 0..) |socket, node, i| try socket.send(node.io(), &addr[(i + 1) % 3], &bytes);
                 for (sockets, peers) |socket, node| {
                     const err, const n = (try node.io().operate(.{ .net_receive = .{ .socket_handle = socket.handle, .message_buffer = &messages, .data_buffer = &bytes, .flags = .{} } })).net_receive;

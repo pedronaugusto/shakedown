@@ -6,7 +6,8 @@ const bench = @import("measuring");
 const Context = struct { model: Model, pair: [2]*Model.Socket, checksum: u64 = 0 };
 fn message(ctx: *Context, count: u64) Model.Error!void {
     var bytes: [32]u8 = @splat(42);
-    for (0..count) |_| {
+    var done: u64 = 0;
+    while (done < count) : (done += 1) {
         _ = try ctx.model.write(ctx.pair[0], &bytes);
         ctx.model.pump();
         const n = (try ctx.model.read(ctx.pair[1], &bytes)).?;
