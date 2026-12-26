@@ -62,7 +62,10 @@ pub fn main(init: std.process.Init) !void {
     // The simulation's time jumps to the end of each sleep, so this returns at once.
     if (sim.run(retry, .{ sim.io(), 3, &attempts }) != .finished) return error.NotFinished;
     const slept = began.durationTo(sim.now(.awake));
-    std.debug.print("{d} attempts over {d} seconds\n", .{ attempts, slept.toSeconds() });
+    var buffer: [64]u8 = undefined;
+    var stdout = std.Io.File.stdout().writerStreaming(init.io, &buffer);
+    try stdout.interface.print("{d} attempts over {d} seconds\n", .{ attempts, slept.toSeconds() });
+    try stdout.interface.flush();
 }
 ```
 <!-- END GENERATED -->

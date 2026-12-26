@@ -270,7 +270,7 @@ pub fn dev(b: *std.Build, tools: type) void {
         .root_module = b.createModule(.{ .root_source_file = p.path("examples/quickstart.zig"), .target = target, .optimize = optimize, .imports = &.{.{ .name = "shakedown", .module = module }} }),
     });
     const run_quickstart = b.addRunArtifact(quickstart);
-    run_quickstart.expectStdErrEqual("3 attempts over 3 seconds\n");
+    run_quickstart.expectStdOutEqual("3 attempts over 3 seconds\n");
     examples_step.dependOn(&run_quickstart.step);
     check_step.dependOn(&quickstart.step);
 
