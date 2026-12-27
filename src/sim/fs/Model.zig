@@ -1463,12 +1463,13 @@ pub const CrashStateIterator = struct {
         return it.search.next();
     }
 };
-/// The search behind `CrashStateIterator`.
+/// The search behind `CrashStateIterator`, which owns it: a program asks the
+/// iterator.
 ///
 /// What some units leave is gone on from only if no earlier subset leaves the
 /// same and can go on as far: whatever could still be made of it is made of
 /// that. The cost is that of the trees that differ, not of the subsets.
-const CrashSearch = struct {
+pub const CrashSearch = struct {
     fs: *Model,
     before: Snapshot,
     units: []Unit,
@@ -1506,6 +1507,7 @@ const CrashSearch = struct {
         /// Another subset that leaves the same.
         other: ?usize,
     };
+    /// Frees the subsets, the trees and the units.
     pub fn deinit(it: *CrashSearch) void {
         for (it.trees.items) |tree| if (tree.snap) |snap| snap.deinit();
         it.trees.deinit(it.fs.gpa);
@@ -1648,6 +1650,8 @@ const CrashSearch = struct {
             else => false,
         };
     }
+    /// The next state no earlier subset left, the caller's to release; null
+    /// after the last, or at a bound.
     pub fn next(it: *CrashSearch) error{OutOfMemory}!?Snapshot {
         if (it.emitted >= it.limit or it.bounded) return null;
         if (it.subsets.items.len == 0) {
