@@ -132,6 +132,16 @@ index beside a log that was cut. A file with two paths is not classed, since
 each path could class it otherwise. The tests hold the product to the states
 the undivided enumeration finds, on random disks with barriers.
 
+A state is recovered again at a later crash point although the storage is the
+same, because `check` may hold it to more by then: the old file is right while a
+write is under way, and a loss once the write has returned. A sweep that
+recovers each storage once passes over exactly the missing last sync. Where most
+points promise nothing new, a context says what `check` compares with
+(`promised`, a number), and a state is recovered once for each number. The last
+point, after the run returned, recovers all of its states whatever the number
+says, so a number that leaves out a returned call still fails where its loss is
+possible at the end.
+
 What the model rests on, and where it is taken from: device read errors that
 persist until the sector is rewritten, and silent corruption, as field
 studies of disk fleets report them (Bairavasundaram et al., SIGMETRICS 2007
@@ -687,6 +697,12 @@ process cannot.
   algorithm on one tape. A `Source` can be backed by `std.testing.Smith`, so one property runs as seeded cases
   under `zig build test` and coverage-guided under `--fuzz`, and a fuzzer's crash prints as a tape the test then
   shrinks.
+- **A simulation's memory lies at one address in every run.** Code under test may key a map by pointer, so
+  addresses decide an order, and a seed that did not repeat them would not repeat the run. `Sim.allocator()`
+  hands out one region, asked for at a fixed address that lies clear of heaps and mappings, on 32-bit systems
+  as well, and the same allocations and frees give the same addresses. Where the address is taken, by a second
+  simulation alive at once, the region goes elsewhere and such a map may iterate in another order. A trace's
+  hash takes lengths as 64 bits on every target, so a seed has one hash on all of them.
 - **Fibers where shuttle can switch, baton-passing threads elsewhere**, with the same trace for the same seed on
   both executors (tested). shuttle switches on x86_64, aarch64 and riscv64, Windows included; a switch between
   threads takes about 100 times as long.
