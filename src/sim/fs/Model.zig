@@ -1335,7 +1335,7 @@ pub const Snapshot = struct {
             for (w.sorted[w.first[dir]..w.first[dir + 1]]) |index| {
                 const e = entries[index];
                 if (e.inode == dir) continue;
-                w.h.update(std.mem.asBytes(&e.name.bytes.len));
+                w.h.update(std.mem.asBytes(&@as(u64, e.name.bytes.len)));
                 w.h.update(e.name.bytes);
                 const new = w.order[e.inode] == std.math.maxInt(u32);
                 if (new) {
@@ -1358,7 +1358,7 @@ pub const Snapshot = struct {
             w.h.add(n.meta);
             w.snap.badRanges(id, &w.h);
             const target = if (n.target) |t| t.bytes else "";
-            w.h.update(std.mem.asBytes(&target.len));
+            w.h.update(std.mem.asBytes(&@as(u64, target.len)));
             w.h.update(target);
             const stands = if (w.contents) |c| c.get(id) else null;
             const bytes = stands orelse n.live.digest();

@@ -371,10 +371,10 @@ pub fn ClassedStates(comptime Ctx: type) type {
                     return std.mem.lessThan(u8, x.name.bytes, y.name.bytes);
                 }
             }.less);
-            h.update(std.mem.asBytes(&below.items.len));
+            h.update(std.mem.asBytes(&@as(u64, below.items.len)));
             for (below.items) |e| {
                 const n = root.nodes.items[e.inode];
-                h.update(std.mem.asBytes(&e.name.bytes.len));
+                h.update(std.mem.asBytes(&@as(u64, e.name.bytes.len)));
                 h.update(e.name.bytes);
                 h.update(std.mem.asBytes(&e.inode));
                 h.add(n.live.digest());

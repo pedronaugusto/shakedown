@@ -10,6 +10,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - The README opens its usage with a short whole program, `examples/quickstart.zig`, which the tests run.
 
+### Fixed
+
+- On a 32-bit system a simulation's `allocator()` lays memory out the same way in every run of a seed, as on a 64-bit one: its region asks for a fixed address there too, so maps keyed by pointer iterate alike and `expectDeterministic` holds for them. Where the address is taken the region goes elsewhere, as before.
+- A file call's lengths count in a trace's hash as 64 bits on every target. On a 32-bit system a seed that writes files had another hash than on a 64-bit one; hashes taken on 64-bit systems stay.
+
 ## [0.10.0] - 2026-12-25
 
 ### Breaking

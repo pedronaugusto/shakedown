@@ -51,7 +51,9 @@ fn inputDigest(comptime name: []const u8, fs: *Fs, args: anytype) u64 {
             // What a map holds is the program's until it is written.
             if (comptime std.mem.eql(u8, name, "fileMemoryMapWrite")) hash.update(arg.memory);
         } else switch (@typeInfo(T)) {
-            .int, .bool => hash.update(std.mem.asBytes(&arg)),
+            // A length counts as 64 bits on every target, so a seed's trace is one on all of them.
+            .int => if (T == usize) hash.update(std.mem.asBytes(&@as(u64, arg))) else hash.update(std.mem.asBytes(&arg)),
+            .bool => hash.update(std.mem.asBytes(&arg)),
             else => {},
         }
     }
