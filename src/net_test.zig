@@ -1425,7 +1425,17 @@ test "a system's own connection that was reset no longer holds its port" {
         .linux, .macos => {},
         else => return error.SkipZigTest,
     }
-    for ([_]ResetEnd{ .accepted, .client }) |end| try listenAfterReset(t.io, end);
+    // The port is one the system gives out, and anybody's from the reset on: another program or test may
+    // have it before the second listen. A connection that still held it would hold it every time.
+    const tries = 5;
+    for ([_]ResetEnd{ .accepted, .client }) |end| for (1..tries + 1) |attempt| {
+        listenAfterReset(t.io, end) catch |err| {
+            if (err == error.AddressInUse and attempt < tries) continue;
+            std.debug.print("the {t} end, attempt {d}: {t}\n", .{ end, attempt, err });
+            return err;
+        };
+        break;
+    };
 }
 
 test "Net a listener takes a port that a connect is still on its way to" {
