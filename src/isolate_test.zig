@@ -4,6 +4,9 @@
 //! A test with `isolate` runs in the child too, up to its `check`, which gives it
 //! nothing to assert there: what follows the check fails or passes in the child
 //! and nobody asks.
+//!
+//! A case that ends its process costs a new one, and most of them print a trace, so
+//! the tapes given begin near the least that fails.
 const std = @import("std");
 const expect = @import("expect.zig");
 const sd = @import("shakedown.zig");
@@ -88,7 +91,7 @@ fn expectWay(src: std.lang.SourceLocation, tape: []const u8, err: anyerror, leas
 }
 
 test "a crash does not shrink into another failure" {
-    try expectWay(@src(), "384", error.Crashed, 501);
+    try expectWay(@src(), "1f8", error.Crashed, 501);
 }
 
 test "an error does not shrink into a crash" {
@@ -102,7 +105,7 @@ fn keeps(_: void, c: *sd.Case) !void {
 test "a case that leaves memory live is shrunk, which it is not in the test's own process" {
     if (!isolate.supported) return error.SkipZigTest;
     var report: sd.CheckReport = undefined;
-    try expect.failure(error.PropertyFailed, sd.check(t.allocator, {}, keeps, .{ .regressions = &.{"190"}, .cases = 0, .src = @src(), .isolate = patient, .diagnostics = &report, .fuzz = false }));
+    try expect.failure(error.PropertyFailed, sd.check(t.allocator, {}, keeps, .{ .regressions = &.{"19"}, .cases = 0, .src = @src(), .isolate = patient, .diagnostics = &report, .fuzz = false }));
     defer report.deinit();
     try expect.equal(error.Leaked, report.err);
     try expect.equal(10, try minimal(&report));
@@ -112,7 +115,7 @@ test "what the test does after its check in that process is not in the report, a
     if (!isolate.supported) return error.SkipZigTest;
     var report: sd.CheckReport = undefined;
     // `check` returns nothing there, so only that process comes to the panic.
-    expect.failure(error.PropertyFailed, sd.check(t.allocator, {}, failsTwoWays, .{ .regressions = &.{"190"}, .cases = 0, .src = @src(), .isolate = patient, .diagnostics = &report, .fuzz = false })) catch @panic("after the check");
+    expect.failure(error.PropertyFailed, sd.check(t.allocator, {}, failsTwoWays, .{ .regressions = &.{"c"}, .cases = 0, .src = @src(), .isolate = patient, .diagnostics = &report, .fuzz = false })) catch @panic("after the check");
     defer report.deinit();
     try expect.equal(error.TooMany, report.err);
     try expect.equal(11, try minimal(&report));
@@ -123,7 +126,7 @@ test "what the test does after its check in that process is not in the report, a
 test "a limit may be the longest a duration holds" {
     if (!isolate.supported) return error.SkipZigTest;
     var report: sd.CheckReport = undefined;
-    try expect.failure(error.PropertyFailed, sd.check(t.allocator, {}, failsTwoWays, .{ .regressions = &.{"384"}, .cases = 0, .src = @src(), .isolate = .{ .limit = .max, .shrink_for = .max, .start = .max }, .diagnostics = &report, .fuzz = false }));
+    try expect.failure(error.PropertyFailed, sd.check(t.allocator, {}, failsTwoWays, .{ .regressions = &.{"1f8"}, .cases = 0, .src = @src(), .isolate = .{ .limit = .max, .shrink_for = .max, .start = .max }, .diagnostics = &report, .fuzz = false }));
     defer report.deinit();
     try expect.equal(501, try minimal(&report));
 }

@@ -39,6 +39,8 @@ spans: std.ArrayList(Tape.Span) = .empty,
 depth: u16 = 0,
 /// Private: whether this source keeps a tape.
 recording: bool = false,
+/// Private: the tape's storage is the caller's, and `deinit` leaves it as it is.
+borrowed: bool = false,
 /// Private: a recording ran past its limit; every later draw was 0.
 overran: bool = false,
 /// Private: see `setGrowth`.
@@ -158,6 +160,22 @@ pub fn initRecording(gpa: Allocator, backend: Backend, options: RecordOptions) I
     return s;
 }
 
+/// Private, for `isolate`: a recording source whose tape is kept in the caller's
+/// storage, three slices of one length, for another process to read there. Only
+/// a draw writes to it: an allocator fills what it gives and what it takes back
+/// with undefined bytes, over what is to be read.
+pub fn recordingIn(backend: Backend, choices: []u64, bounds: []u64, spans: []Tape.Span) Source {
+    return .{
+        .gpa = .failing,
+        .from = fromBackend(backend),
+        .choices = .initBuffer(choices),
+        .bounds = .initBuffer(bounds),
+        .spans = .initBuffer(spans),
+        .recording = true,
+        .borrowed = true,
+    };
+}
+
 /// Draws from `backend` from here on, and forgets the tape: a recording
 /// source reused for another run without allocating.
 pub fn restart(s: *Source, backend: Backend) void {
@@ -181,9 +199,11 @@ fn fromBackend(backend: Backend) From {
 }
 
 pub fn deinit(s: *Source) void {
-    s.choices.deinit(s.gpa);
-    s.bounds.deinit(s.gpa);
-    s.spans.deinit(s.gpa);
+    if (!s.borrowed) {
+        s.choices.deinit(s.gpa);
+        s.bounds.deinit(s.gpa);
+        s.spans.deinit(s.gpa);
+    }
     s.* = undefined;
 }
 

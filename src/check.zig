@@ -270,7 +270,7 @@ pub fn check(
     var bound: Body = .{ .ctx = ctx };
     runner.body = .{ .ctx = &bound, .run = Body.run };
     const h = hand orelse return cases(&runner) catch |err| return runner.ended(err);
-    const shared = try h.source();
+    const shared = h.source();
     runner.source.deinit();
     runner.source = shared;
     runner.hand = h;
@@ -444,8 +444,8 @@ fn unisolated(given: Allocator, options: CheckOptions, why: []const u8, cause: ?
 }
 
 /// The shrinker's replay in another process: fails the same way when the
-/// child's case ends as the first did. Once the time to shrink is over, no
-/// candidate is tried.
+/// child's case ends as the first did. Once the time to shrink is over, so is
+/// the shrinking.
 const Again = struct {
     child: *isolate.Parent,
     first: isolate.Answer,
@@ -454,7 +454,7 @@ const Again = struct {
 
     fn run(ctx: *anyopaque, choices: []const u64) Allocator.Error!shrinker.Verdict {
         const self: *Again = @ptrCast(@alignCast(ctx)); // `shrink` hands back the context `isolated` gave it
-        if (isolate.awake(self.child.io).compare(self.until) != .lt) return .other;
+        if (isolate.awake(self.child.io).compare(self.until) != .lt) return .over;
         self.runs += 1;
         const answer = try self.child.ask(.replay, choices);
         return if (answer.same(self.first)) .{ .fails = try self.child.tape() } else .other;

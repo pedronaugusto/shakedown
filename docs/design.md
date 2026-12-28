@@ -786,10 +786,14 @@ Linux, macOS, FreeBSD and Windows alike. The child never starts another.
 **What the two share** is a mapped file: the request, the outcome, and the
 storage of the case's `Source`. A draw writes where the parent can read it, so
 however the case ends its process, by a panic, a signal or the parent's kill, the
-tape is there, and a draw costs what it did. The first request is all of the
-run's cases, in one child, at the speed they have without `isolate`; only
-a case that ends the process costs a new one. The parent shrinks: each replay is
-a request to the child, or to a new one after a death.
+tape is there, and a draw costs what it did. Only a draw writes there: storage
+taken from an allocator would be filled with undefined bytes when it is given and
+again when it is let go, in a safe build, and the parent would read those as the
+tape. The first request is all of the run's cases, in one child, at the speed they
+have without `isolate`; only a case that ends the process costs a new one. The
+parent shrinks: each replay is a request to the child, or to a new one after a
+death. Once `shrink_for` is over the shrinker stops where it is, with the least
+tape it has.
 
 **The same failure** is the same error; or the same way of ending (the exit
 code or the signal) with the same panic message, the words that hold a digit left out
@@ -891,9 +895,10 @@ branch a task that runs its own in order, and gives the history of what was
 called and answered to `linearizable.check` under the same model: the response
 of each must be one that some order of the commands, true to which ended before
 which began, gives. It draws no schedule. In a simulation under `check` each case
-is one order from its seed. `replayConcurrently` takes the commands from the test:
-under `explore`, where a drawn command would be one more thing to search, it runs
-them in every order within the bound. A command some order of the others does not
+is one order from its seed, whose tasks overlap where one waits or where
+`yield_per_million` has it yield. `replayConcurrently` takes the commands from the
+test: under `explore`, where a drawn command would be one more thing to search, it
+runs them in every order within the bound. A command some order of the others does not
 allow would be run against its precondition, so one is drawn only when every
 order allows them all, which is looked at over the states the orders can be in
 and not order by order. Several orders may explain what was answered and leave

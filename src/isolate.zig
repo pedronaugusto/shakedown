@@ -220,7 +220,6 @@ fn callOf(src: std.lang.SourceLocation, request: u32) u32 {
 /// The child's end: what `check` reads a request from and answers it to.
 pub const Hand = struct {
     view: View,
-    storage: std.heap.FixedBufferAllocator,
 
     /// Whether the request is for the check at `src` called now.
     pub fn asks(h: *const Hand, src: std.lang.SourceLocation) bool {
@@ -236,11 +235,12 @@ pub const Hand = struct {
         return h.view.request[0..@min(h.view.shared.choices, h.view.request.len)];
     }
 
-    /// The source of a run's cases, recording where the parent can read it.
-    pub fn source(h: *Hand) Source.InitError!Source {
+    /// The source of a run's cases, recording where the parent can read it. The
+    /// tape stays there once the source is let go: the parent reads it later.
+    pub fn source(h: *const Hand) Source {
         @memset(h.view.recording, 0);
-        h.storage = .init(h.view.recording);
-        return .initRecording(h.storage.allocator(), .{ .prng = 0 }, .{ .max_choices = h.view.shared.capacity });
+        const recorded = h.view.recorded();
+        return .recordingIn(.{ .prng = 0 }, recorded.choices, recorded.bounds, recorded.spans);
     }
 
     /// A case from `origin` begins; `last` is the source as the case before left it.
@@ -302,7 +302,7 @@ pub fn role(gpa: Allocator) Allocator.Error!Role {
         else => return .parent,
     };
     defer gpa.free(path);
-    hand = .{ .view = openView(path) catch return .{ .child = null }, .storage = .init(&.{}) };
+    hand = .{ .view = openView(path) catch return .{ .child = null } };
     // glint-ignore: Z026 -- without its guard the process still runs its cases, and the parent still ends one that hangs
     if (std.Thread.spawn(.{}, guard, .{hand.?.view.shared})) |thread| {
         thread.detach();
@@ -900,12 +900,18 @@ test "the shared file's parts lie apart, each as large as it must be" {
     try std.testing.expect(@intFromPtr(view.request.ptr) >= @intFromPtr(memory.ptr) + @sizeOf(Shared));
     try expect.equal(@intFromPtr(memory.ptr) + size, @intFromPtr(recorded.spans.ptr + 100));
     // A source records where the parent looks for it.
-    var h: Hand = .{ .view = view, .storage = .init(&.{}) };
-    var source = try h.source();
-    defer source.deinit();
+    const h: Hand = .{ .view = view };
+    @memset(view.recording, 0xaa);
+    var source = h.source();
     const mark = source.begin();
     _ = source.below(9);
     source.end(mark);
-    try expect.equal(9, recorded.bounds[0]);
-    try expect.equal(1, recorded.spans[0].end);
+    // The tape is there, and ends where the draws did, after the source too.
+    for (0..2) |i| {
+        try expect.equal(9, recorded.bounds[0]);
+        try expect.equal(1, recorded.spans[0].end);
+        try std.testing.expect(std.mem.allEqual(u64, recorded.bounds[1..], 0));
+        for (recorded.spans[1..]) |span| try expect.equal(0, span.end);
+        if (i == 0) source.deinit();
+    }
 }
