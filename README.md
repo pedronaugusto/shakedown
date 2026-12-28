@@ -1137,17 +1137,28 @@ options)` checks a pure `Model.step(state, input, output) ?State`. It returns
 search, or `unknown` with a limit reason. Free the result with `deinit`.
 
 Closed intervals allow overlap at equal timestamps; use unique event ordinals
-when the observation gives exact ordering. Pending operations produce unknown;
-this version does not infer their responses or drop them. Search is iterative
-and deterministic, with operation, candidate-examination and workspace byte
-bounds. A bounded cache remembers fully rejected prefixes; hash matches are
-confirmed by the exact placed set and model equality. `Model.equal` may define
-state equivalence; otherwise `std.meta.eql` is used. Cache capacity reduces to
-fit the byte budget, and saturation affects speed only. Cancellation and allocation failure are errors with full workspace
-cleanup. Model callbacks must terminate and keep their snapshots immutable.
-Large ambiguous histories can exhaust the search budget; this checker does not
-implement automatic partitioning or schedule exploration, which is
-`explore`'s.
+when the observation gives exact ordering.
+
+A model of many independent objects, a register or a queue per name, also declares
+`key(input)`: each key's part is then ordered by itself, `State` being the state
+of one object. The limits on operations and memory are each part's, so a history
+of thousands of operations over many keys is checked where the whole would end as
+`unknown`.
+
+An operation that never answered, its client gone or its wait over, has no
+`response`. A model that declares `unanswered(state, input) ?State`, what such an
+operation leaves behind when it took effect, has it placed anywhere after its
+invocation, or nowhere. For a model that does not, a history with one is `unknown`.
+
+Search is iterative and deterministic, with operation, candidate-examination
+and workspace byte bounds. A bounded cache remembers fully rejected prefixes;
+hash matches are confirmed by the exact placed set and model equality.
+`Model.equal` may define state equivalence; otherwise `std.meta.eql` is used.
+Cache capacity reduces to fit the byte budget, and saturation affects speed
+only. Cancellation and allocation failure are errors with full workspace
+cleanup. Model callbacks must terminate and keep their snapshots immutable. A
+large ambiguous history can exhaust the search budget. Which schedules are run is
+`explore`'s to say, or `check`'s seed's.
 
 ## Scope
 

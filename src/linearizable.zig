@@ -1,4 +1,5 @@
-//! Bounded model-based linearizability checking of completed operations.
+//! Bounded model-based linearizability checking of a concurrent history: whole or
+//! one key at a time, of completed operations and of those that never answered.
 const std = @import("std");
 
 /// Closed invocation/response intervals: equal timestamps may overlap.
@@ -8,20 +9,25 @@ pub fn Operation(comptime Input: type, comptime Output: type) type {
     return struct {
         invocation: u64,
         input: Input,
+        /// Null for an operation that never answered.
         response: ?struct { at: u64, output: Output } = null,
     };
 }
 
 pub const Options = struct {
+    /// Of a history; of each key's part, for a model with keys.
     max_operations: usize = 256,
     /// Failed (placed-set, model-state) memo entries. Zero disables caching.
     /// Capacity is reduced to fit max_bytes; a full cache only costs speed.
     /// Room for this many states already rejected, a quarter of it kept free
     /// so that a lookup stays short.
     max_cache_entries: usize = 1024,
-    /// Candidate examinations, including candidates rejected by ordering.
+    /// Candidate examinations, including candidates rejected by ordering, for
+    /// the whole history whatever its keys.
     max_steps: u64 = 1_000_000,
     /// Bound on allocated workspace and witness payload (allocator overhead excluded).
+    /// For a model with keys it bounds each part's, beside some words an
+    /// operation to divide the history and join the witness.
     max_bytes: usize = 16 * 1024 * 1024,
 };
 pub const Status = enum { linearizable, violation, unknown };
@@ -35,6 +41,8 @@ pub const Result = struct {
     max_depth: usize = 0,
     cache_hits: u64 = 0,
     /// Input indices in one legal sequential ordering; empty unless linearizable.
+    /// An operation that never answered is in it where it took effect, and
+    /// absent where it need not have.
     order: []const usize = &.{},
     allocator: ?std.mem.Allocator = null,
 
@@ -50,11 +58,21 @@ pub const Result = struct {
 /// The caller owns model resources; callbacks must terminate and allocate no
 /// checker-owned storage. No globals, wall clock or randomness affect search.
 ///
+/// A model that also declares key(input) says which of many independent objects
+/// an operation is of: a number, an enum, another plain value, or text. Each
+/// key's part is then searched by itself, State and `initial` being those of one
+/// object, which a history of many keys needs to be searched at all.
+///
+/// A model that also declares unanswered(state, input) ?State says what an
+/// operation without a response leaves behind when it took effect: null where it
+/// cannot have. The search then places it anywhere after its invocation, or
+/// nowhere. Without it a history with such an operation is unknown, as only the
+/// model knows what a call that never answered may have done.
+///
 /// Iterative depth-first search respects response-before-invocation ordering.
 /// A candidate is eligible only when its invocation is no later than the first
 /// remaining response. Exhausting all legal branches proves violation; budgets
-/// and pending calls produce unknown. Pending operations are never silently
-/// dropped. Cancellation is checked between candidate examinations.
+/// produce unknown. Cancellation is checked between candidate examinations.
 /// Failed states are memoized with exact placed sets and Model.equal, or
 /// std.meta.eql for value models. Equal states must admit the same future
 /// responses. Hash collisions are confirmed by equality; a full cache cannot
@@ -62,8 +80,8 @@ pub const Result = struct {
 /// sizeof(State))); native stack usage is independent of n.
 pub fn check(io: std.Io, gpa: std.mem.Allocator, comptime Model: type, initial: Model.State, history: []const Operation(Model.Input, Model.Output), options: Options) Error!Result {
     try io.checkCancel();
-    const n = history.len;
-    if (n > options.max_operations) return .{ .status = .unknown, .limit = .operations };
+    const keyed = comptime @hasDecl(Model, "key");
+    if (!keyed and history.len > options.max_operations) return .{ .status = .unknown, .limit = .operations };
     var pending = false;
     for (history) |op| {
         try io.checkCancel();
@@ -71,8 +89,159 @@ pub fn check(io: std.Io, gpa: std.mem.Allocator, comptime Model: type, initial: 
             if (response.at < op.invocation) return error.InvalidHistory;
         } else pending = true;
     }
-    if (pending) return .{ .status = .unknown, .limit = .incomplete_history };
-    if (n == 0) return .{ .status = .linearizable };
+    if (pending and !@hasDecl(Model, "unanswered")) return .{ .status = .unknown, .limit = .incomplete_history };
+    if (history.len == 0) return .{ .status = .linearizable };
+    if (keyed) return byKey(io, gpa, Model, initial, history, options);
+    return search(io, gpa, Model, initial, .{ .history = history }, options);
+}
+
+/// Each key's part of a history searched by itself. A history is linearizable
+/// exactly when every part is (Herlihy and Wing).
+fn byKey(io: std.Io, gpa: std.mem.Allocator, comptime Model: type, initial: Model.State, history: []const Operation(Model.Input, Model.Output), options: Options) Error!Result {
+    const parts = try Parts.divide(gpa, Model, history);
+    defer parts.deinit(gpa);
+    const placed = try gpa.alloc(Placed, history.len);
+    defer gpa.free(placed);
+    var filled: usize = 0;
+    var result: Result = .{ .status = .linearizable };
+    var from: usize = 0;
+    for (parts.ends) |end| {
+        var with = options;
+        with.max_steps = options.max_steps - result.steps;
+        var part = try search(io, gpa, Model, initial, .{ .history = history, .members = parts.members[from..end] }, with);
+        defer part.deinit();
+        from = end;
+        result.steps += part.steps;
+        result.cache_hits += part.cache_hits;
+        result.max_depth = @max(result.max_depth, part.max_depth);
+        switch (part.status) {
+            .linearizable => {
+                // The earliest each can have taken effect: no earlier than those
+                // before it, and never after its own response, or the search had
+                // not placed it there.
+                var at: u64 = 0;
+                for (part.order) |index| {
+                    at = @max(at, history[index].invocation);
+                    placed[filled] = .{ .at = at, .index = index };
+                    filled += 1;
+                }
+            },
+            // One part no order explains is enough, whatever the others are.
+            .violation => {
+                result.status = .violation;
+                result.limit = null;
+                return result;
+            },
+            .unknown => {
+                result.status = .unknown;
+                result.limit = result.limit orelse part.limit;
+            },
+        }
+    }
+    if (result.status != .linearizable) return result;
+    // Two parts' operations of which one answered before the other began are in
+    // that order by their times, and a stable sort keeps each part's own.
+    std.mem.sort(Placed, placed[0..filled], {}, Placed.before);
+    const order = try gpa.alloc(usize, filled);
+    for (order, placed[0..filled]) |*index, one| index.* = one.index;
+    result.order = order;
+    result.allocator = gpa;
+    return result;
+}
+
+/// An operation of the witness and the earliest it can have taken effect.
+const Placed = struct {
+    at: u64,
+    index: usize,
+
+    fn before(_: void, a: Placed, b: Placed) bool {
+        return a.at < b.at;
+    }
+};
+
+/// A history's indices, each key's together, the keys in the order they first occur.
+const Parts = struct {
+    members: []const usize,
+    /// Where each part ends in `members`.
+    ends: []const usize,
+
+    fn divide(gpa: std.mem.Allocator, comptime Model: type, history: []const Operation(Model.Input, Model.Output)) error{OutOfMemory}!Parts {
+        const Key = @typeInfo(@TypeOf(Model.key)).@"fn".return_type.?;
+        const Numbers = if (Key == []const u8) std.array_hash_map.String(usize) else std.array_hash_map.Auto(Key, usize);
+        // Per key: the operations it has, then where the next of them goes.
+        var next: Numbers = .empty;
+        defer next.deinit(gpa);
+        for (history) |op| {
+            const slot = try next.getOrPutValue(gpa, Model.key(op.input), 0);
+            slot.value_ptr.* += 1;
+        }
+        const ends = try gpa.alloc(usize, next.count());
+        errdefer gpa.free(ends);
+        const members = try gpa.alloc(usize, history.len);
+        var total: usize = 0;
+        for (next.values(), ends) |*slot, *end| {
+            const count = slot.*;
+            slot.* = total;
+            total += count;
+            end.* = total;
+        }
+        for (history, 0..) |op, index| {
+            const slot = next.getPtr(Model.key(op.input)) orelse continue; // every key was put there above
+            members[slot.*] = index;
+            slot.* += 1;
+        }
+        return .{ .members = members, .ends = ends };
+    }
+
+    fn deinit(p: Parts, gpa: std.mem.Allocator) void {
+        gpa.free(p.members);
+        gpa.free(p.ends);
+    }
+};
+
+/// The operations a search is of: a history, or some of it.
+fn Operations(comptime Model: type) type {
+    return struct {
+        history: []const Operation(Model.Input, Model.Output),
+        members: ?[]const usize = null,
+
+        const Self = @This();
+
+        fn len(o: Self) usize {
+            return if (o.members) |members| members.len else o.history.len;
+        }
+
+        fn indexOf(o: Self, position: usize) usize {
+            return if (o.members) |members| members[position] else position;
+        }
+
+        fn at(o: Self, position: usize) Operation(Model.Input, Model.Output) {
+            return o.history[o.indexOf(position)];
+        }
+
+        /// The first response among those not `used`: none may be placed that
+        /// began after it.
+        fn firstResponse(o: Self, used: []const bool) u64 {
+            var first: u64 = std.math.maxInt(u64);
+            for (used, 0..) |done, position| {
+                if (done) continue;
+                if (o.at(position).response) |response| first = @min(first, response.at);
+            }
+            return first;
+        }
+    };
+}
+
+/// The state after `op`, or null when it cannot have gone so from `state`.
+fn stepped(comptime Model: type, state: Model.State, op: Operation(Model.Input, Model.Output)) ?Model.State {
+    if (op.response) |response| return Model.step(state, op.input, response.output);
+    // `check` lets no unanswered operation past a model without a word on it.
+    return if (comptime @hasDecl(Model, "unanswered")) Model.unanswered(state, op.input) else null;
+}
+
+fn search(io: std.Io, gpa: std.mem.Allocator, comptime Model: type, initial: Model.State, operations: Operations(Model), options: Options) Error!Result {
+    const n = operations.len();
+    if (n > options.max_operations) return .{ .status = .unknown, .limit = .operations };
     const per_op = @sizeOf(Model.State) + @sizeOf(usize) * 2 + @sizeOf(u64) + @sizeOf(bool);
     const extra = @sizeOf(Model.State) + @sizeOf(usize) + @sizeOf(u64);
     if (options.max_bytes < extra or n > (options.max_bytes - extra) / per_op)
@@ -98,16 +267,20 @@ pub fn check(io: std.Io, gpa: std.mem.Allocator, comptime Model: type, initial: 
     @memset(used, false);
     states[0] = initial;
     cursors[0] = 0;
-    barriers[0] = firstResponse(Model, history, used);
+    barriers[0] = operations.firstResponse(used);
+    // The answered operations not placed yet; the others may stay out.
+    var left: usize = 0;
+    for (0..n) |position| left += @intFromBool(operations.at(position).response != null);
     var depth: usize = 0;
     var result: Result = .{ .status = .violation };
     while (true) {
         try io.checkCancel();
-        if (depth == n) {
-            result.status = .linearizable;
-            result.order = order;
-            result.allocator = gpa;
+        if (left == 0) {
+            for (order[0..depth]) |*index| index.* = operations.indexOf(index.*);
+            result.order = if (depth == n) order else try gpa.realloc(order, depth);
             keep_order = true;
+            result.status = .linearizable;
+            result.allocator = gpa;
             return result;
         }
         if (cursors[depth] == n) {
@@ -115,6 +288,7 @@ pub fn check(io: std.Io, gpa: std.mem.Allocator, comptime Model: type, initial: 
             try cache.insert(gpa, states[depth], used, placed_hash);
             depth -= 1;
             used[order[depth]] = false;
+            left += @intFromBool(operations.at(order[depth]).response != null);
             placed_hash ^= choiceHash(order[depth]);
             continue;
         }
@@ -127,9 +301,9 @@ pub fn check(io: std.Io, gpa: std.mem.Allocator, comptime Model: type, initial: 
         cursors[depth] += 1;
         result.steps += 1;
         if (used[candidate]) continue;
-        const op = history[candidate];
+        const op = operations.at(candidate);
         if (op.invocation > barriers[depth]) continue;
-        const next = Model.step(states[depth], op.input, op.response.?.output) orelse continue;
+        const next = stepped(Model, states[depth], op) orelse continue;
         used[candidate] = true;
         const next_hash = placed_hash ^ choiceHash(candidate);
         if (cache.contains(next, used, next_hash)) {
@@ -139,20 +313,13 @@ pub fn check(io: std.Io, gpa: std.mem.Allocator, comptime Model: type, initial: 
         }
         placed_hash = next_hash;
         order[depth] = candidate;
+        left -= @intFromBool(op.response != null);
         depth += 1;
         states[depth] = next;
         cursors[depth] = 0;
-        barriers[depth] = firstResponse(Model, history, used);
+        barriers[depth] = operations.firstResponse(used);
         result.max_depth = @max(result.max_depth, depth);
     }
-}
-
-fn firstResponse(comptime Model: type, history: []const Operation(Model.Input, Model.Output), used: []const bool) u64 {
-    var first: u64 = std.math.maxInt(u64);
-    for (history, used) |op, done| if (!done) {
-        first = @min(first, op.response.?.at);
-    };
-    return first;
 }
 
 // A stable, order-independent fingerprint of the placed operation indices.
