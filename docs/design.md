@@ -808,6 +808,14 @@ runner may itself keep the tests in one more process and take its ending, so
 after a kill the parent also waits, two seconds at most, for the child's output to
 end: until then something may still write to the file they share.
 
+**An answer stands whatever the test does next.** `check` returns nothing in the
+child, so the test may fail, panic or hang after it there. Once the request is
+answered none of that is the property's: the parent takes the answer and ends
+the child. The child ends what it says to standard error with a line of its own,
+written before the answer; the report is what stands before that line, and the
+parent waits for it, two seconds at most, where a runner forwards the output of
+the tests and is still to do so.
+
 **Where it cannot be done** the cases run in this process as without the
 option, and a panic prints its tape as it always has: a system without processes,
 a build without threads, a compiler back end whose test runner has no server mode,

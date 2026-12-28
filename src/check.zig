@@ -1017,7 +1017,12 @@ pub const Runner = struct {
     /// A run whose every case passed fails with `err`, its report `text`: printed, or kept in
     /// the options' diagnostics with an empty tape.
     fn runFailed(r: *Runner, text: *std.Io.Writer.Allocating, err: anyerror) CheckError!void {
-        if (r.hand) |h| h.answer(.ended, err);
+        if (r.hand) |h| {
+            // The parent reads the report off this process's standard error.
+            say(text.written());
+            h.answer(.ended, err);
+            return error.PropertyFailed;
+        }
         return conclude(r.gpa, r.report_gpa, r.options.diagnostics, .{ .err = err, .text = text.written() });
     }
 

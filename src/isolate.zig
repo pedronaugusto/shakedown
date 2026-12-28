@@ -56,9 +56,13 @@ const variable = "SHAKEDOWN_ISOLATED";
 const directory = ".zig-cache/shakedown/isolated";
 /// What a shared file begins with.
 const stamp: u64 = 0x5348_414b_4544_4f31;
+/// What the child writes to its standard error before it answers: what the case
+/// wrote is all before it.
+const answered_line = "shakedown: request {d} is answered\n";
 /// The most of a child's standard error a report shows.
 const most_said = 64 * 1024;
-/// How long a killed child's output may take to end.
+/// How long a killed child's output may take to end, and an answered request's
+/// to be in the log.
 const drain: Io.Duration = .fromSeconds(2);
 /// The longest message a test runner may send: the names of its tests.
 const most_message = 64 * 1024 * 1024;
@@ -88,6 +92,8 @@ pub const Outcome = enum(u32) {
 /// A count that goes up by one with each case begun.
 const CaseNumber = enum(u32) { _ };
 const Running = enum(u32) { no, yes, _ };
+/// The number of a request, from 1.
+const RequestNumber = enum(u32) { none, _ };
 
 /// The head of the shared file. One executable writes and reads it, so its layout
 /// is its own.
@@ -102,7 +108,7 @@ const Shared = struct {
     request: u32,
     choices: u32,
     /// The number of the request answered last.
-    answered: u32,
+    answered: aegis.Atomic(RequestNumber),
     outcome: u32,
     err: u32,
     begun: aegis.Atomic(CaseNumber),
@@ -110,6 +116,10 @@ const Shared = struct {
     /// Where the case running came from, as the report says it.
     origin_len: u32,
     origin: [240]u8,
+
+    fn isAnswered(s: *const Shared) bool {
+        return s.answered.load(.acquire) == @as(RequestNumber, @fromBackingInt(s.number));
+    }
 };
 
 /// The shared file's parts: its head, the request's choices, and what the child's
@@ -175,7 +185,7 @@ pub const Hand = struct {
     /// Whether the request is for the check at `src` called now.
     pub fn asks(h: *const Hand, src: std.lang.SourceLocation) bool {
         const s = h.view.shared;
-        return callOf(src, s.number) == s.call and s.answered != s.number;
+        return callOf(src, s.number) == s.call and !s.isAnswered();
     }
 
     pub fn request(h: *const Hand) Request {
@@ -212,14 +222,23 @@ pub const Hand = struct {
     }
 
     pub fn answered(h: *const Hand) bool {
-        return h.view.shared.answered == h.view.shared.number;
+        return h.view.shared.isAnswered();
     }
 
+    /// Answers the request. What the parent is to read of this process is
+    /// written before: a runner may forward it later than the answer arrives, so
+    /// the parent waits for the line that ends it.
     pub fn answer(h: *Hand, outcome: Outcome, err: ?anyerror) void {
         const s = h.view.shared;
         s.outcome = @backingInt(outcome);
         s.err = if (err) |e| @intFromError(e) else 0;
-        s.answered = s.number;
+        {
+            var buffer: [64]u8 = undefined;
+            const stderr = std.debug.lockStderr(&buffer).terminal();
+            defer std.debug.unlockStderr();
+            stderr.writer.print(answered_line, .{s.number}) catch {}; // the parent then waits its longest for it
+        }
+        s.answered.store(@fromBackingInt(s.number), .release);
     }
 };
 
@@ -375,7 +394,7 @@ pub const Parent = struct {
             .number = 0,
             .request = 0,
             .choices = 0,
-            .answered = 0,
+            .answered = .init(.none),
             .outcome = 0,
             .err = 0,
             .begun = .init(@fromBackingInt(0)),
@@ -425,7 +444,9 @@ pub const Parent = struct {
 
         var seen = s.begun.load(.acquire);
         var since = Io.Clock.awake.now(p.io);
-        while (true) {
+        // Whether the process, its answer given, ended or hangs in what the test
+        // does after the property: the answer stands.
+        const over = while (true) {
             const message = p.receive(process, p.pace()) catch |err| switch (err) {
                 error.OutOfMemory, error.Lost => |e| return e,
                 error.TimedOut => {
@@ -448,17 +469,20 @@ pub const Parent = struct {
                         return .{ .died = .{ .term = term, .said = try p.saidHash() } };
                     }
                     if (stood < p.isolation.start.nanoseconds) continue;
+                    if (s.isAnswered()) break true;
                     return p.lose("the test did not come to the property in time", error.Timeout);
                 },
                 error.Ended => {
                     const term = p.end();
+                    if (s.isAnswered()) break true;
                     if (s.running.load(.acquire) != .yes) return p.lose("its process ended outside a case", null);
                     return .{ .died = .{ .term = term, .said = try p.saidHash() } };
                 },
             };
-            if (message.tag == @backingInt(std.zig.Server.Message.Tag.test_results)) break;
-        }
-        if (s.answered != s.number) return p.lose("the test ended and had not come to the property", null);
+            if (message.tag == @backingInt(std.zig.Server.Message.Tag.test_results)) break false;
+        };
+        if (!s.isAnswered()) return p.lose("the test ended and had not come to the property", null);
+        if (!over) try p.heard();
         const answer: Answer = switch (std.enums.fromInt(Outcome, s.outcome) orelse .none) {
             .none => return p.lose("it gave no answer", null),
             .passed => .passed,
@@ -467,8 +491,22 @@ pub const Parent = struct {
             .ended => .{ .ended = p.givenError() },
         };
         // What the case kept went with its allocator: nothing runs after it there.
-        if (answer == .failed and answer.failed == error.Leaked) _ = p.end();
+        if (over or answer == .failed and answer.failed == error.Leaked) _ = p.end();
         return answer;
+    }
+
+    /// Waits until the log has what the child wrote before its answer, two
+    /// seconds at most: a runner that keeps the tests in one more process has it
+    /// from there, and may write it after the test's result.
+    fn heard(p: *Parent) Allocator.Error!void {
+        const from = Io.Clock.awake.now(p.io);
+        const look: Io.Clock.Duration = .{ .raw = .fromMilliseconds(1), .clock = .awake };
+        while (from.durationTo(Io.Clock.awake.now(p.io)).nanoseconds < drain.nanoseconds) {
+            const text = try p.logged(p.gpa);
+            defer p.gpa.free(text);
+            if (beforeAnswer(text, p.view.shared.number) != null) return;
+            look.sleep(p.io) catch return; // canceled: the report goes without what is late
+        }
     }
 
     fn givenError(p: *const Parent) anyerror {
@@ -501,9 +539,16 @@ pub const Parent = struct {
         return s.origin[0..@min(s.origin_len, s.origin.len)];
     }
 
-    /// What the child wrote to its standard error in the last request, its end
-    /// where that is long. The caller frees it.
+    /// What the child wrote to its standard error in the last request, up to its
+    /// answer; the end of it where that is long. The caller frees it.
     pub fn said(p: *Parent, gpa: Allocator) Allocator.Error![]u8 {
+        const text = try p.logged(p.gpa);
+        defer p.gpa.free(text);
+        return gpa.dupe(u8, beforeAnswer(text, p.view.shared.number) orelse text);
+    }
+
+    /// The log's part of the last request.
+    fn logged(p: *Parent, gpa: Allocator) Allocator.Error![]u8 {
         var bytes: std.ArrayList(u8) = .empty;
         defer bytes.deinit(gpa);
         try bytes.ensureTotalCapacityPrecise(gpa, most_said);
@@ -649,6 +694,14 @@ pub const Parent = struct {
     }
 };
 
+/// The part of a request's log that was written before its answer; null where
+/// `text` has no answer to it.
+fn beforeAnswer(text: []const u8, number: u32) ?[]const u8 {
+    var buffer: [64]u8 = undefined;
+    const line = std.mem.print(&buffer, answered_line, .{number}) catch unreachable; // unreachable: 42 bytes at most
+    return text[0 .. std.mem.find(u8, text, line) orelse return null];
+}
+
 /// Whether the parent's own signal ended the child, or nothing says what did.
 fn killed(term: ?std.process.Child.Term) bool {
     if (comptime is_windows) return true; // which has no such signal, and says nothing
@@ -754,6 +807,13 @@ test "two panics are one when only their numbers differ" {
     try std.testing.expect(panicHash(a) != panicHash("thread 71 panic: integer overflow\n"));
     try expect.equal(panicHash("Segmentation fault at address 0x7fab\n"), panicHash("Segmentation fault at address 0x0\n"));
     try expect.equal(panicHash(""), panicHash("nothing of the kind\n"));
+}
+
+test "what a request's process wrote ends where it answered that request" {
+    const log = "a note\nshakedown: request 12 is answered\nthe test goes on\n";
+    try std.testing.expectEqualStrings("a note\n", beforeAnswer(log, 12).?);
+    try std.testing.expect(beforeAnswer(log, 1) == null);
+    try std.testing.expect(beforeAnswer("a note\nshakedown: request 12", 12) == null);
 }
 
 test "the shared file's parts lie apart, each as large as it must be" {

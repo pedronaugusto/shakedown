@@ -95,6 +95,18 @@ test "an error does not shrink into a crash" {
     try expectWay(@src(), "190", error.TooMany, 11);
 }
 
+test "what the test does after its check in that process is not in the report, and undoes nothing" {
+    if (!isolate.supported) return error.SkipZigTest;
+    var report: sd.CheckReport = undefined;
+    // `check` returns nothing there, so only that process comes to the panic.
+    expect.failure(error.PropertyFailed, sd.check(t.allocator, {}, failsTwoWays, .{ .regressions = &.{"190"}, .cases = 0, .src = @src(), .isolate = patient, .diagnostics = &report, .fuzz = false })) catch @panic("after the check");
+    defer report.deinit();
+    try expect.equal(error.TooMany, report.err);
+    try expect.equal(11, try minimal(&report));
+    try t.expect(std.mem.find(u8, report.text, "after the check") == null);
+    try t.expect(std.mem.find(u8, report.text, "is answered") == null);
+}
+
 fn holds(_: void, c: *sd.Case) !void {
     if (gen.intRange(c.source, u32, 0, 1000) > 1000) return error.OutOfRange;
 }
