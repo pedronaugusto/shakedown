@@ -442,6 +442,13 @@ test "a run ends at the number of failures asked for, the first by default" {
     try expect.equalSlices(u64, report.tape, one.tape);
 }
 
+test "a run that found failures and ends otherwise gives nothing to free" {
+    var ctx: ThreeWays = .{};
+    var report: shakedown.CheckReport = undefined;
+    // Two failures are kept, then a tape that is none ends the run.
+    try expect.failure(error.InvalidTape, shakedown.check(testing.allocator, &ctx, ThreeWays.body, .{ .regressions = &.{ "384", "2bc", "x" }, .max_failures = 3, .diagnostics = &report, .fuzz = false }));
+}
+
 test "a run with several failures and no memory left gives nothing to free" {
     try testing.checkAllAllocationFailures(testing.allocator, struct {
         fn run(gpa: std.mem.Allocator) !void {

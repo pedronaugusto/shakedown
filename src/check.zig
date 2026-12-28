@@ -810,11 +810,19 @@ pub const Runner = struct {
         if (r.reach) |*reach| reach.deinit();
         if (r.shares) |*shares| shares.deinit();
         r.failures.deinit(r.gpa);
-        for (r.more.items) |*report_| report_.deinit();
+        for (r.more.items) |*report_| r.drop(report_);
         r.more.deinit(r.gpa);
         if (r.points) |*p| p.deinit();
         if (r.leaked) |l| r.gpa.free(l.choices);
         r.* = undefined;
+    }
+
+    /// Frees a report the caller is not to have. While the run lasts
+    /// `report_gpa` may be another allocator than the one it was made with
+    /// (`PerCase`).
+    fn drop(r: *Runner, report_: *CheckReport) void {
+        report_.gpa = r.gpa;
+        report_.deinit();
     }
 
     /// A note or a score `Case` could not keep: the case goes on, and
@@ -933,7 +941,7 @@ pub const Runner = struct {
                 return err;
             } else |_| {}
         }
-        out.deinit();
+        r.drop(out);
         return if (err == error.PropertyFailed) error.OutOfMemory else err;
     }
 
