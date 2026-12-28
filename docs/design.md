@@ -789,8 +789,8 @@ a case that ends the process costs a new one. The parent shrinks: each replay is
 a request to the child, or to a new one after a death.
 
 **The same failure** is the same error; or the same way of ending (the exit
-code or the signal) with the same panic message, its digits left out since a
-length or an address in it changes as the case shrinks; or a hang.
+code or the signal) with the same panic message, the words that hold a digit left out
+since a length or an address in it changes as the case shrinks; or a hang.
 
 **A hang is told by a limit the caller gives**, `Isolation.limit`, and has no
 default: only the test's author knows a slow case from a stuck one. It is one
@@ -876,10 +876,13 @@ branch a task that runs its own in order, and gives the history of what was
 called and answered to `linearizable.check` under the same model: the response
 of each must be one that some order of the commands, true to which ended before
 which began, gives. It draws no schedule. In a simulation under `check` each case
-is one order from its seed; under `explore` the same property runs in every order
-within the bound. A command that no order of the drawn ones allows would make a
-precondition fail, so a command is drawn only where it is allowed after every
-order of the branches' commands before it.
+is one order from its seed. `replayConcurrently` takes the commands from the test:
+under `explore`, where a drawn command would be one more thing to search, it runs
+them in every order within the bound. A command some order of the others does not
+allow would be run against its precondition, so one is drawn only when every
+order allows them all, which is looked at over the states the orders can be in
+and not order by order. Several orders may explain what was answered and leave
+different states, so nothing is asked of the machine afterwards.
 
 ## Histories by key, and calls without an answer
 
