@@ -85,7 +85,9 @@ const Drawn = struct {
 
     fn body(locked: bool, c: *Case) !void {
         var driver: Driver = .{ .locked = locked };
-        const sim = try c.sim(.{});
+        // A command waits for nothing but the lock: with no yields each task
+        // would run all of its own before the next began, and none at once.
+        const sim = try c.sim(.{ .yield_per_million = 250_000 });
         var trace: [8]Machine.Operation = undefined;
         var machine: Machine = .init(0);
         // `take` of an empty counter is the driver's error: none was drawn where

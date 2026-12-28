@@ -1135,8 +1135,10 @@ run at once: it draws up to `max_commands`, divides them among `branches` tasks,
 and fails with `NotLinearizable` when no order of them, true to which ended before
 which began, gives the responses they had. The model is the one `run` uses. It
 draws only commands every order allows, and it is the last thing asked of a
-machine in a case. In a `Case.sim` under `check` each case is one schedule. To look
-at every schedule of a few commands, name them, under `explore`:
+machine in a case. In a `Case.sim` under `check` each case is one schedule, in which
+a task runs until it waits unless `Sim.Options.yield_per_million` lets another in
+before that: set it for a driver that seldom waits. To look at every schedule of a
+few commands, name them, under `explore`:
 
 ```zig
 fn addsAndTakes(io: Io, gpa: Allocator, driver: *Driver) !void {

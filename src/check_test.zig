@@ -439,7 +439,13 @@ test "a run ends at the number of failures asked for, the first by default" {
     defer one.deinit();
     try expect.equal(0, one.more.len);
     try expect.equal(report.err, one.err);
-    try expect.equalSlices(u64, report.tape, one.tape);
+    // Both begin with the same case. A run that finds several holds each to the
+    // place it was returned from while it shrinks; one that finds a single
+    // failure takes the least that returns its error. Without error return traces
+    // the two places are one failure.
+    const least: u64 = if (@errorReturnTrace() != null) 700 else 500;
+    try expect.equalSlices(u64, &.{least}, report.tape);
+    try expect.equalSlices(u64, &.{500}, one.tape);
 }
 
 test "a run that found failures and ends otherwise gives nothing to free" {
