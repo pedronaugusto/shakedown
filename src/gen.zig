@@ -100,6 +100,40 @@ pub fn float(s: *Source, comptime T: type) T {
     const halvings = s.integer(@min(std.math.floatMantissaBits(T), 63));
     return std.math.ldexp(whole, -@as(i32, @intCast(halvings)));
 }
+/// A finite value in `[min, max]`, shrinking toward 0 when the range holds it
+/// and toward the end nearer 0 otherwise: whole steps from there first, then
+/// halves, quarters and so on between them. A step is 1, or less in a range
+/// shorter than that. Both ends, and the values just inside them, are among its
+/// edges. `min` and `max` are finite.
+pub fn floatRange(s: *Source, comptime T: type, min: T, max: T) T {
+    aegis.assert.invariant(std.math.isFinite(min) and std.math.isFinite(max), "the range's ends are finite");
+    aegis.assert.invariant(min <= max, "min <= max");
+    if (min == max) return min;
+    const mark = s.begin();
+    defer s.end(mark);
+    const towards: T = if (min <= 0 and 0 <= max) 0 else if (min > 0) min else max;
+    // Each is finite: a side lies within one sign.
+    const up = max - towards;
+    const down = towards - min;
+    const rises = down == 0 or (up > 0 and s.below(1) == 0);
+    const length = if (rises) up else down;
+    const far = if (rises) max else min;
+    // The step is a power of two, so many of it that a u64 counts them.
+    const exponent = std.math.ilogb(length);
+    const step = std.math.ldexp(@as(T, 1), if (exponent < 0) exponent else @max(0, exponent - 62));
+    const steps: u64 = @intFromFloat(@floor(length / step)); // safe: below 2^63 by the step's choice
+    const choice = s.integer(steps + 2);
+    if (choice == steps + 2) return far;
+    if (choice == steps + 1) return std.math.nextAfter(T, far, towards);
+    const halvings: u6 = @intCast(s.integer(@min(std.math.floatMantissaBits(T), 63))); // safe: at most 63
+    const between = s.below((@as(u64, 1) << halvings) - 1);
+    const whole: T = @floatFromInt(choice);
+    const fraction = std.math.ldexp(@as(T, @floatFromInt(between)), -@as(i32, halvings));
+    const offset = (whole + fraction) * step;
+    // Rounding, or the part of a step past the last whole one, may pass the end.
+    return if (rises) @min(towards + offset, max) else @max(towards - offset, min);
+}
+
 pub fn boolean(s: *Source) bool {
     return s.below(1) == 1;
 }
@@ -414,6 +448,202 @@ fn anySlice(s: *Source, comptime T: type, comptime p: std.lang.Type.Pointer, gpa
     const out = try gpa.allocWithOptions(Elem, list.items.len, comptime alignmentOf(p), comptime p.sentinel());
     @memcpy(out, list.items);
     return out;
+}
+
+/// `any` for a struct, the fields `with` names drawn by the test's own
+/// functions, each `fn (*Source) F` or `fn (*Source, Allocator) !F`, and the rest
+/// as `any` draws them:
+///
+///     const user = try gen.anyWith(s, User, gpa, .{ .age = age });
+///
+/// A field of a field is reached by a function that calls `anyWith` again.
+pub fn anyWith(s: *Source, comptime T: type, gpa: Allocator, comptime with: anytype) WithErrors(with)!T {
+    const With = @TypeOf(with);
+    comptime for (@typeInfo(With).@"struct".field_names) |name| {
+        if (!@hasField(T, name)) @compileError("anyWith: " ++ @typeName(T) ++ " has no field " ++ name);
+    };
+    const st = @typeInfo(T).@"struct";
+    var out: T = undefined;
+    const mark = s.begin();
+    defer s.end(mark);
+    inline for (st.field_names, st.field_types) |name, F| {
+        @field(out, name) = if (comptime @hasField(With, name)) try part(s, @field(with, name), gpa) else try any(s, F, gpa);
+    }
+    return out;
+}
+
+fn WithErrors(comptime with: anytype) type {
+    var Errors = error{OutOfMemory};
+    for (@typeInfo(@TypeOf(with)).@"struct".field_names) |name| Errors = Errors || Part(@field(with, name)).Error;
+    return Errors;
+}
+
+/// What a function that draws a part of a value gives: `Value`, or one of
+/// `Error`. The function is `fn (*Source) T` or `fn (*Source, Allocator) !T`.
+fn Part(comptime draw: anytype) type {
+    const Return = @typeInfo(@TypeOf(draw)).@"fn".return_type.?;
+    return switch (@typeInfo(Return)) {
+        .error_union => |e| struct {
+            const Value = e.payload;
+            const Error = e.error_set;
+        },
+        else => struct {
+            const Value = Return;
+            const Error = error{};
+        },
+    };
+}
+
+fn part(s: *Source, comptime draw: anytype, gpa: Allocator) Part(draw).Error!Part(draw).Value {
+    return if (comptime @typeInfo(@TypeOf(draw)).@"fn".param_types.len == 2) draw(s, gpa) else draw(s);
+}
+
+/// `slice` for elements that allocate: a list of lists, or of strings. `elem`
+/// is `fn (*Source, Allocator) !T`. What an element allocated is let go with
+/// `gpa`, an arena as `Case.gpa` is: a list that fails part way frees only itself.
+pub fn sliceAlloc(
+    s: *Source,
+    comptime elem: anytype,
+    gpa: Allocator,
+    options: SliceOptions,
+) (error{OutOfMemory} || Part(elem).Error)![]Part(elem).Value {
+    aegis.assert.invariant(options.min_len <= options.max_len, "options.min_len <= options.max_len");
+    var list: std.ArrayList(Part(elem).Value) = .empty;
+    errdefer list.deinit(gpa);
+    const mark = s.begin();
+    defer s.end(mark);
+    while (list.items.len < options.max_len) {
+        const item = s.begin();
+        defer s.end(item);
+        if (list.items.len >= options.min_len and !s.more(options.average)) break;
+        try list.append(gpa, try part(s, elem, gpa));
+    }
+    return list.toOwnedSlice(gpa);
+}
+
+/// The map `map` gives: std's, in the order its keys were drawn.
+pub fn Map(comptime K: type, comptime V: type) type {
+    return if (K == []const u8 or K == []u8) std.array_hash_map.String(V) else std.array_hash_map.Auto(K, V);
+}
+
+/// Why a collection of distinct values was not drawn, besides an error of its
+/// parts' own: its draws repeated until it could not be `min_len` long.
+pub const DistinctError = error{ OutOfMemory, Unsatisfiable };
+
+/// How many draws in a row may repeat a value the collection holds before it
+/// is taken to hold all it can.
+const most_repeats = 100;
+
+/// A list of distinct values, in the order they were drawn. `elem` is
+/// `fn (*Source) T` or `fn (*Source, Allocator) !T`, and `T` a string or a type
+/// `std.array_hash_map.Auto` takes as a key. A draw that repeats one is left
+/// out, so the values stay distinct however the tape is edited.
+pub fn distinct(
+    s: *Source,
+    comptime elem: anytype,
+    gpa: Allocator,
+    options: SliceOptions,
+) (DistinctError || Part(elem).Error)![]Part(elem).Value {
+    var held = try map(s, elem, nothing, gpa, options);
+    defer held.deinit(gpa);
+    const out = try gpa.alloc(Part(elem).Value, held.count());
+    // safe: a key of the type `[]u8` was put in the map as one; the map alone calls its bytes constant.
+    for (out, held.keys()) |*value, key| value.* = if (comptime Part(elem).Value == []u8) @constCast(key) else key;
+    return out;
+}
+
+fn nothing(_: *Source) void {}
+
+/// A map with distinct keys, `options` its size. `key` and `value` are
+/// `fn (*Source) T` or `fn (*Source, Allocator) !T`; a key is a string or a type
+/// `std.array_hash_map.Auto` takes. An entry whose key repeats one is left out,
+/// its value not drawn, so the keys stay distinct however the tape is edited.
+pub fn map(
+    s: *Source,
+    comptime key: anytype,
+    comptime value: anytype,
+    gpa: Allocator,
+    options: SliceOptions,
+) (DistinctError || Part(key).Error || Part(value).Error)!Map(Part(key).Value, Part(value).Value) {
+    aegis.assert.invariant(options.min_len <= options.max_len, "options.min_len <= options.max_len");
+    var out: Map(Part(key).Value, Part(value).Value) = .empty;
+    errdefer out.deinit(gpa);
+    const mark = s.begin();
+    defer s.end(mark);
+    var repeats: u32 = 0;
+    while (out.count() < options.max_len) {
+        const item = s.begin();
+        defer s.end(item);
+        if (out.count() >= options.min_len and !s.more(options.average)) break;
+        const k = try part(s, key, gpa);
+        if (out.contains(k)) {
+            repeats += 1;
+            if (repeats < most_repeats) continue;
+            if (out.count() < options.min_len) return error.Unsatisfiable;
+            break;
+        }
+        repeats = 0;
+        try out.put(gpa, k, try part(s, value, gpa));
+    }
+    return out;
+}
+
+/// Puts `items` in any order, in place, the order they came in simplest.
+/// Every tape gives a permutation: no item is lost or repeated by shrinking.
+pub fn shuffle(s: *Source, comptime T: type, items: []T) void {
+    if (items.len < 2) return;
+    const mark = s.begin();
+    defer s.end(mark);
+    for (0..items.len - 1) |i| std.mem.swap(T, &items[i], &items[i + s.belowIndex(items.len - 1 - i)]);
+}
+
+/// Some of `items`, in the order they came in, each in or out by a choice of
+/// its own; none of them simplest.
+pub fn subset(s: *Source, comptime T: type, items: []const T, gpa: Allocator) error{OutOfMemory}![]T {
+    var out: std.ArrayList(T) = .empty;
+    errdefer out.deinit(gpa);
+    const mark = s.begin();
+    defer s.end(mark);
+    for (items) |item| if (boolean(s)) try out.append(gpa, item);
+    return out.toOwnedSlice(gpa);
+}
+
+/// A string of characters of `alphabet`, which is UTF-8 and not empty; its first
+/// character is the simplest. The lengths of `options` are in characters.
+pub fn stringOf(s: *Source, alphabet: []const u8, gpa: Allocator, options: SliceOptions) error{OutOfMemory}![]u8 {
+    aegis.assert.invariant(options.min_len <= options.max_len, "options.min_len <= options.max_len");
+    aegis.assert.invariant(alphabet.len > 0 and std.unicode.utf8ValidateSlice(alphabet), "the alphabet is UTF-8 and not empty");
+    var count: usize = 0;
+    for (alphabet) |byte| count += @intFromBool(!continues(byte));
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    const mark = s.begin();
+    defer s.end(mark);
+    var len: usize = 0;
+    while (len < options.max_len) : (len += 1) {
+        const item = s.begin();
+        defer s.end(item);
+        if (len >= options.min_len and !s.more(options.average)) break;
+        try out.appendSlice(gpa, character(alphabet, s.belowIndex(count - 1)));
+    }
+    return out.toOwnedSlice(gpa);
+}
+
+/// Whether `byte` goes on with a character of UTF-8 begun before it.
+fn continues(byte: u8) bool {
+    return (byte & 0xc0) == 0x80;
+}
+
+/// The `index`th character of `text`, valid UTF-8 with more than `index` of them.
+fn character(text: []const u8, index: usize) []const u8 {
+    var start: usize = 0;
+    for (0..index) |_| {
+        start += 1;
+        while (continues(text[start])) start += 1;
+    }
+    var end = start + 1;
+    while (end < text.len and continues(text[end])) end += 1;
+    return text[start..end];
 }
 
 /// A `draw` that `keep` accepts, trying `tries` times; each rejected try

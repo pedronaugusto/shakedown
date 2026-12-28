@@ -377,6 +377,31 @@ spread over magnitudes, small as often as large. Only the drawing leans: the
 choice recorded is the value, so an edge shrinks toward its neighbours like
 any other.
 
+A generator of parts takes functions of your own, `fn (*Source) T`, or
+`fn (*Source, Allocator) !T` for a part that allocates. Lists are `slice` and
+`sliceAlloc`, `distinct` and `map` keep their values and keys apart, `shuffle`
+puts items in any order, `subset` leaves some out, `floatRange` draws within two
+ends, `stringOf` writes in an alphabet, and `anyWith` is `any` with some fields
+drawn your way:
+
+```zig
+fn age(s: *Source) u8 {
+    return gen.intRange(s, u8, 18, 99);
+}
+fn login(s: *Source, gpa: Allocator) ![]const u8 {
+    return gen.stringOf(s, "abcxyz", gpa, .{ .min_len = 1, .max_len = 12 });
+}
+fn accounts(_: void, case: *shakedown.Case) !void {
+    const user = try gen.anyWith(case.source, User, case.gpa, .{ .age = age, .login = login });
+    const ages = try gen.map(case.source, login, age, case.gpa, .{ .max_len = 20 });
+    // ...
+}
+```
+
+However a tape is edited while it shrinks, a map's keys stay distinct and a
+shuffle loses nothing. What the parts allocate goes with the allocator you give,
+the case's arena here.
+
 `check(gpa, ctx, body, options)` runs the committed regressions, then
 `options.cases` fresh cases, each from its own seed mixed from the run's.
 Collections grow over the first half of the cases, so the first failure found is

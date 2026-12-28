@@ -47,6 +47,7 @@ test {
     _ = @import("every.zig");
     _ = @import("every/crash.zig");
     _ = @import("gen.zig");
+    _ = @import("gen_test.zig");
     _ = @import("shrink.zig");
     _ = @import("check.zig");
     _ = @import("target.zig");

@@ -6,6 +6,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- `gen.sliceAlloc`, a list whose elements allocate; `gen.distinct` and `gen.map`, whose values and keys stay distinct however a tape is shrunk; `gen.shuffle`, `gen.subset`, `gen.floatRange`, `gen.stringOf` (text in an alphabet of the caller's), and `gen.anyWith`, `gen.any` with some fields drawn by the test's own functions.
+
 ## [0.10.1] - 2026-12-27
 
 ### Changed
