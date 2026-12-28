@@ -398,6 +398,10 @@ fn accounts(_: void, case: *shakedown.Case) !void {
 }
 ```
 
+`pattern` draws text of a shape, a small part of the usual regular expressions
+that `Pattern` lists: `gen.pattern(s, gpa, "[a-z]{1,8}@[a-z]+\\.(com|org)")`.
+`*` and `+` stand for at most 64, and a pattern that is none does not compile.
+
 However a tape is edited while it shrinks, a map's keys stay distinct and a
 shuffle loses nothing. What the parts allocate goes with the allocator you give,
 the case's arena here.

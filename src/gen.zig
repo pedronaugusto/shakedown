@@ -18,6 +18,8 @@ const expect = @import("expect.zig");
 const Allocator = std.mem.Allocator;
 const Source = @import("Source.zig");
 const aegis = @import("aegis");
+const Pattern = @import("Pattern.zig");
+const utf8 = @import("utf8.zig");
 
 /// Any value of `T`, shrinking toward 0, the positive side first.
 /// Integers up to 128 bits.
@@ -283,7 +285,7 @@ pub fn string(s: *Source, gpa: Allocator, options: StringOptions) error{OutOfMem
             .ascii => try out.append(gpa, ascii(s)),
             .utf8 => {
                 var buffer: [4]u8 = undefined;
-                try out.appendSlice(gpa, encode(codePoint(s), &buffer));
+                try out.appendSlice(gpa, utf8.encode(codePoint(s), &buffer));
             },
         }
     }
@@ -295,47 +297,6 @@ fn ascii(s: *Source) u8 {
     return @intCast((s.below(127) + '0') % 128);
 }
 
-/// `c` as UTF-8, in `buffer`. `c` is a scalar value, as `codePoint` draws
-/// one: no surrogate, nothing past U+10FFFF, which leaves `std.unicode`'s
-/// encoder nothing to refuse.
-fn encode(c: u21, buffer: *[4]u8) []const u8 {
-    aegis.assert.invariant(c <= 0x10ffff and (c < 0xd800 or c > 0xdfff), "a scalar value");
-    if (c < 0x80) {
-        buffer[0] = @intCast(c);
-        return buffer[0..1];
-    }
-    if (c < 0x800) {
-        buffer[0] = 0xc0 | @as(u8, @intCast(c >> 6));
-        buffer[1] = continuation(c, 0);
-        return buffer[0..2];
-    }
-    if (c < 0x10000) {
-        buffer[0] = 0xe0 | @as(u8, @intCast(c >> 12));
-        buffer[1] = continuation(c, 6);
-        buffer[2] = continuation(c, 0);
-        return buffer[0..3];
-    }
-    buffer[0] = 0xf0 | @as(u8, @intCast(c >> 18));
-    buffer[1] = continuation(c, 12);
-    buffer[2] = continuation(c, 6);
-    buffer[3] = continuation(c, 0);
-    return buffer[0..4];
-}
-
-/// The UTF-8 continuation byte of `c`'s six bits from `shift` up.
-fn continuation(c: u21, comptime shift: u5) u8 {
-    return 0x80 | @as(u8, @truncate((c >> shift) & 0x3f));
-}
-
-test "encode writes each scalar value as std.unicode does" {
-    for ([_]u21{ 0, 0x7f, 0x80, 0x7ff, 0x800, 0xd7ff, 0xe000, 0xfffd, 0xffff, 0x10000, 0x10ffff }) |c| {
-        var ours: [4]u8 = undefined;
-        var theirs: [4]u8 = undefined;
-        const n = try std.unicode.utf8Encode(c, &theirs);
-        try expect.equalSlices(u8, theirs[0..n], encode(c, &ours));
-    }
-}
-
 fn codePoint(s: *Source) u21 {
     const mode = s.below(7);
     if (mode < 5) return ascii(s);
@@ -345,6 +306,15 @@ fn codePoint(s: *Source) u21 {
         return if (c >= 0xd800) c + 0x800 else c;
     }
     return @intCast(0x10000 + s.below(0x10ffff - 0x10000));
+}
+
+/// Text of `text`, a pattern (`Pattern`, which says what one may hold): an id, a
+/// version, a header line. The first alternative, the fewest repeats and the
+/// first character a class names are the simplest.
+///
+///     const version = try gen.pattern(s, gpa, "[0-9]{1,3}(\\.[0-9]{1,3}){2}(-rc)?");
+pub fn pattern(s: *Source, gpa: Allocator, comptime text: []const u8) error{OutOfMemory}![]u8 {
+    return Pattern.compile(text).draw(s, gpa);
 }
 
 /// Any value of `T` by reflection: integers, floats, booleans, enums,
@@ -614,7 +584,7 @@ pub fn stringOf(s: *Source, alphabet: []const u8, gpa: Allocator, options: Slice
     aegis.assert.invariant(options.min_len <= options.max_len, "options.min_len <= options.max_len");
     aegis.assert.invariant(alphabet.len > 0 and std.unicode.utf8ValidateSlice(alphabet), "the alphabet is UTF-8 and not empty");
     var count: usize = 0;
-    for (alphabet) |byte| count += @intFromBool(!continues(byte));
+    for (alphabet) |byte| count += @intFromBool(!utf8.continues(byte));
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
     const mark = s.begin();
@@ -624,26 +594,9 @@ pub fn stringOf(s: *Source, alphabet: []const u8, gpa: Allocator, options: Slice
         const item = s.begin();
         defer s.end(item);
         if (len >= options.min_len and !s.more(options.average)) break;
-        try out.appendSlice(gpa, character(alphabet, s.belowIndex(count - 1)));
+        try out.appendSlice(gpa, utf8.character(alphabet, s.belowIndex(count - 1)));
     }
     return out.toOwnedSlice(gpa);
-}
-
-/// Whether `byte` goes on with a character of UTF-8 begun before it.
-fn continues(byte: u8) bool {
-    return (byte & 0xc0) == 0x80;
-}
-
-/// The `index`th character of `text`, valid UTF-8 with more than `index` of them.
-fn character(text: []const u8, index: usize) []const u8 {
-    var start: usize = 0;
-    for (0..index) |_| {
-        start += 1;
-        while (continues(text[start])) start += 1;
-    }
-    var end = start + 1;
-    while (end < text.len and continues(text[end])) end += 1;
-    return text[start..end];
 }
 
 /// A `draw` that `keep` accepts, trying `tries` times; each rejected try

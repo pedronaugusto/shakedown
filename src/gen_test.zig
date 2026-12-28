@@ -219,6 +219,24 @@ test "text from an alphabet holds its characters whole, the first simplest" {
     try t.expectEqualStrings("✓aé", text);
 }
 
+fn versions(_: void, c: *sd.Case) !void {
+    const text = try gen.pattern(c.source, c.gpa, "[0-9]{1,3}(\\.[0-9]{1,3}){2}(-rc)?");
+    try t.expect(sd.Pattern.compile("[0-9]{1,3}(\\.[0-9]{1,3}){2}(-rc)?").matches(text));
+    if (std.mem.endsWith(u8, text, "-rc") and text[0] >= '5') return error.Late;
+}
+
+test "text of a pattern shrinks within it" {
+    var report: sd.CheckReport = undefined;
+    try expect.failure(error.PropertyFailed, sd.check(t.allocator, {}, versions, .{ .seed = 2, .diagnostics = &report, .fuzz = false }));
+    defer report.deinit();
+    try expect.equal(error.Late, report.err);
+    var s = try replaying(report.tape);
+    defer s.deinit();
+    const text = try gen.pattern(&s, t.allocator, "[0-9]{1,3}(\\.[0-9]{1,3}){2}(-rc)?");
+    defer t.allocator.free(text);
+    try t.expectEqualStrings("5.0.0-rc", text);
+}
+
 fn drawsAll(gpa: Allocator) !void {
     var s: Source = try .init(gpa, .{ .prng = 3 });
     defer s.deinit();
@@ -230,6 +248,8 @@ fn drawsAll(gpa: Allocator) !void {
     defer gpa.free(some);
     const text = try gen.stringOf(&s, "abc", gpa, .{ .min_len = 9 });
     defer gpa.free(text);
+    const shaped = try gen.pattern(&s, gpa, "[a-z]{20,40}");
+    defer gpa.free(shaped);
 }
 
 test "collections leave nothing behind when memory runs out" {

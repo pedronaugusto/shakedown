@@ -60,6 +60,9 @@ pub const EveryFaultReport = every.fault.EveryFaultReport;
 pub const Injected = every.fault.Injected;
 /// Values drawn from a `Source`, a smaller tape a simpler value.
 pub const gen = @import("gen.zig");
+/// The shape of a text, a small part of the usual regular expressions: texts are
+/// drawn of it (`gen.pattern`) and matched against it.
+pub const Pattern = @import("Pattern.zig");
 /// Sample types with a field of every kind a serializer, a layout or a clone
 /// has a case for, for `gen.any` to draw values of.
 pub const sample = @import("sample.zig");
