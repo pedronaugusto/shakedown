@@ -682,6 +682,218 @@ A process is a memory domain of its own by contract: it shares no memory with
 its parent but through its streams, files, sockets and exit status, as a real
 process cannot.
 
+## Collections, ranges and one field of many
+
+The generators of collections take functions of the test's own for their parts.
+Such a function is `fn (*Source) T` or `fn (*Source, Allocator) !T`: one shape
+of call for an element that allocates and one that does not, so a list of lists
+needs no second family. `slice` stays as it was; `sliceAlloc` is the list whose
+elements allocate.
+
+A list of distinct values and a map draw each element in a span with the choice
+to draw it, as every list does, and leave out an element whose key is there
+already. Distinctness is therefore made as the tape is read and not checked
+after it: a shrunk, edited or fuzzed tape gives distinct keys as a fresh one
+does. A run of a hundred repeats ends the list, and is `error.Unsatisfiable`
+when the list is still shorter than its least length.
+
+A permutation is a Fisher-Yates shuffle whose choices are how far each place
+reaches, so any tape gives a permutation and zeros give the order the items came
+in. A subset is a choice an item, kept in order, zeros the empty one. A float in
+a range is a whole number of steps from the value the range shrinks toward,
+halved some number of times, as `float` is, the range's two ends among its edges.
+
+`anyWith` is `any` for a struct with some fields drawn by the test's functions,
+named in a struct literal: `anyWith(s, User, gpa, .{ .age = age })`. The rest of
+the fields stay `any`'s, so a type that gains a field needs no change in its
+tests. A name that is no field does not compile.
+
+## Text from a pattern
+
+`Pattern` is a small part of the usual regular expressions, read at compile
+time: characters and escapes, classes, groups, `|`, and counted repeats. `*` and
+`+` stand for at most 64, so every pattern has a longest text, and one whose
+longest is past 4096 bytes does not compile. There are no anchors, no
+lookaround, no back-references and no flags: a pattern is for writing text down
+and finding it again, not for parsing.
+
+Drawing walks the pattern, a choice for each alternative, repeat and class, and
+the first alternative, the fewest repeats and the first character a class names
+are the simplest. A negated class and `.` draw printable ASCII and match
+any character but a line's end. Matching steps a set of reached positions through
+the same tree, so it never backtracks: its work is bounded by the pattern's size
+times its longest text, whatever the input. One type serves both, since a test
+that draws an id in a shape and a snapshot that allows an id in that shape say
+the same thing. Patterns are constants of a test, so a wrong one is a compile
+error that names its column and no error at run time.
+
+Text from an alphabet of the caller's own is `stringOf`, a list of characters of
+a UTF-8 string, the first simplest.
+
+## Invariants of a stateful run
+
+A driver that declares `invariant(driver, io, state)` has it run before the
+first command and after every command whose postcondition held, with the model's
+state then. It is the driver's and not the model's because it looks at the real
+system, and it is found by its name because a driver without one pays nothing
+and changes nothing.
+
+## A partition in one direction
+
+The network model keeps a link in each direction already, so
+`Net.partitionOneWay(from, to)` cuts one of the two: what `from` sends is lost
+as in a partition, and what `to` sends arrives. `heal` ends it. A stream needs
+both directions in what TCP needs both for: a connect across the cut times out,
+as its answer or its asking is lost. Bytes sent the open way arrive; the model
+sends no acknowledgements, so the sender is not timed out for the want of them.
+
+## A failing case kept
+
+With `CheckOptions.src`, the test's `@src()`, `check` writes a failure's minimal
+tape to `.zig-cache/shakedown/failing/`, one file a property, and the next run
+tries the tapes there first, then `.regressions`, then fresh cases. It is the text of `.regressions`,
+`SHAKEDOWN_TAPE` and `Tape.format`, so a kept tape becomes a committed one by
+being pasted. The cache is this machine's, and what is worth keeping for others
+is committed by a person: `check` never writes into a source tree.
+
+The place is an option because nothing else names a property: a type's name does
+not say its file, and two properties that share a file would try each other's
+tapes. A property without it runs exactly the cases it ran before. A tape
+that passes stays, one case of cost, until newer ones push it out at sixteen;
+nothing can tell a mended property from one whose failure needs a machine under
+load. A line that is no tape is left out. A cache that cannot be read or written
+costs the kept cases and never the run. The files are replaced whole, by a
+rename, so two test programs of one package never read half of one.
+
+## A case that ends its process
+
+A panic, a fault and a loop without an end take the process with them, so to
+shrink one the cases must run in another. `CheckOptions.isolate` does it.
+
+**How a test program starts itself again.** The program at
+`std.process.executablePathAlloc` is started with `--listen=-` and the run's
+`--seed`, the protocol `zig build` itself speaks with a test program
+(`std.zig.Server`): it is asked for its tests' names, then to run the one that
+`src` names. The test runs from its start in the child, comes to the same
+`check`, and finds in its environment (`SHAKEDOWN_ISOLATED`) the file it shares
+with its parent. This needs nothing of the package's build, no second
+executable, and works under every test runner that speaks Zig's protocol, on
+Linux, macOS, FreeBSD and Windows alike. The child never starts another.
+
+**What the two share** is a mapped file: the request, the outcome, and the
+storage of the case's `Source`. A draw writes where the parent can read it, so
+however the case ends its process, by a panic, a signal or the parent's kill, the
+tape is there, and a draw costs what it did. The first request is all of the
+run's cases, in one child, at the speed they have without `isolate`; only
+a case that ends the process costs a new one. The parent shrinks: each replay is
+a request to the child, or to a new one after a death.
+
+**The same failure** is the same error; or the same way of ending (the exit
+code or the signal) with the same panic message, its digits left out since a
+length or an address in it changes as the case shrinks; or a hang.
+
+**A hang is told by a limit the caller gives**, `Isolation.limit`, and has no
+default: only the test's author knows a slow case from a stuck one. It is one
+case's time on the monotonic clock. The parent watches a counter that each case
+raises, and kills the child when one stays past the limit.
+
+**Nothing is left waiting or behind.** Every wait of the parent has an end. On
+POSIX the child leads a process group of its own and the group is killed with
+SIGKILL and the child reaped, so what a case started dies too, unless it left the
+group; on Windows the child alone is ended. A parent that dies first closes the
+child's standard input, which ends it between requests, and a thread of the
+child ends it when a case has run for twice the limit.
+
+**Where it cannot be done** the cases run in this process as without the
+option, and a panic prints its tape as it always has: a system without processes,
+a build without threads, a compiler back end whose test runner has no server mode,
+and the fuzzer, which has processes of its own. A child that starts and never
+comes to the property (a test that changes from run to run, `@src()` of a helper
+that is no test) fails the run as `error.Unisolated` with what the child wrote:
+a check that silently did not check would be worse.
+
+What the body writes to its context is written in the child, and the test does
+not see it.
+
+## Snapshots
+
+A snapshot is a value printed once, looked at, kept, and compared from then on.
+
+**It is kept in the source**, as an argument of the call: a string literal, or
+`@embedFile` of a file beside the test for a long one. The expected value is then
+an ordinary value of the program: the build sees when it changes, the test runs
+where no source tree is, it is reviewed beside the code it tests, and there is no
+name to choose, no directory of files to go stale.
+
+**It is accepted by a program and never by a test.** A comparison that fails
+fails the test, and shows the difference; it also writes what it got to
+`.zig-cache/shakedown/snapshots/`, one file for each place in the source, so
+tests that run at once write different files. `shakedown-snapshots` lists what
+waits with each difference, and with `--accept` edits the literal, or the file
+the call embeds. It checks first that the call still stands at that place with
+the value the test compared, and otherwise says so and leaves the source alone. No
+environment variable makes a test accept what it got, and where `CI` is set tests
+write nothing down and `--accept` is refused.
+
+**The difference** is by lines, the longest common ones kept, with their
+numbers and three lines around each change; control characters are printed as
+escapes, so two lines that differ only there look different. Two texts too large
+to align are shown as one block replaced by another.
+
+**What may vary is stated**: `Options.vary` names parts, each an exact text the
+test knows (a temporary directory, an id it made) or a `Pattern`, and what
+matches is compared and kept as `[name]`. Nothing is guessed: a rule that finds
+times by itself also finds the one the test was about.
+
+**Systems do not differ.** A line ends in LF or CRLF alike unless `exact` asks,
+since a checkout may turn one into the other, and `Options.paths` compares `\` as
+`/`. A value is printed as ZON by std, whose text is the same everywhere.
+
+## Shares of the cases
+
+`CheckOptions.shares` holds labels, each with the least percentage of passing
+cases that must have been `reached` under it: the same mark as `reach`, counted
+instead of asked once. A property whose generator turned out to give empty lists
+nine times in ten fails, naming the share. A share is compared as counted, with
+no allowance for luck, so one is set well below what the generator gives; a least
+of 0 only counts. The table is part of every failure's report and of a share's,
+and `SHAKEDOWN_SHARES=1` prints it for a run that passes.
+
+## Several failures in one run
+
+`CheckOptions.max_failures` lets a run go on past a failure: fresh cases that
+fail as one already found are passed over, and one that fails otherwise is shrunk
+and reported too. Two failures are one when they return the same error from the
+same place, the first address of the error's trace; a build without traces tells
+them by the error. The first is the report, and the others are in its `more`.
+
+## Commands at once
+
+`Machine.concurrently` draws commands and starts them as tasks of one `Io`, each
+branch a task that runs its own in order, and gives the history of what was
+called and answered to `linearizable.check` under the same model: the response
+of each must be one that some order of the commands, true to which ended before
+which began, gives. It draws no schedule. In a simulation under `check` each case
+is one order from its seed; under `explore` the same property runs in every order
+within the bound. A command that no order of the drawn ones allows would make a
+precondition fail, so a command is drawn only where it is allowed after every
+order of the branches' commands before it.
+
+## Histories by key, and calls without an answer
+
+A history over many independent keys is as hard to order as all of them
+together, and is linearizable exactly when each key's part is (Herlihy and Wing).
+A model that declares `key(input)` has each part searched by itself, the limits
+on operations and memory holding for each part, the steps for all.
+The witness joins the parts' orders by the earliest time each operation can have
+taken effect.
+
+A call that never answered, its client gone or its wait over, may have taken
+effect at any time after it began, or never. A model that declares
+`unanswered(state, input)`, the state after it for whatever answer, has such calls
+placed or left out by the search; one that does not gets `unknown` for them as
+before, since only the model knows what a call without an answer can have done.
+
 ## Why these choices
 
 - **One simulated `Io`, `Sim`.** Time moves only when the test or the simulator says so, and when no task can
@@ -745,5 +957,5 @@ pointer-keyed iteration). Everything that goes through the 0.17 `Io.VTable` is s
 
 Out of scope: running real executables inside a simulation (nondeterministic), memory-model checking, black-box
 fault tools (FUSE, proxies, dm-flakey: they act on other processes), mock-expectation frameworks and HTTP
-mocking (a real server runs on `Sim.Net`), snapshot, coverage and mutation testing, the test runner and its
-timeouts (preflight's), and a simulation across processes.
+mocking (a real server runs on `Sim.Net`), coverage and mutation testing, the test runner and its timeouts
+(preflight's; `isolate` holds one property's cases to a limit, not tests), and a simulation across processes.
