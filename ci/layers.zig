@@ -11,6 +11,7 @@ pub const layers: []const gantry.rules.Layer = &.{
         "src/alloc/Unwiped.zig",
         "src/alloc/Untraced.zig",
         "src/asking.zig",
+        "src/cache.zig",
         "src/corpus.zig",
         "src/CountingWriter.zig",
         "src/expect.zig",
@@ -22,20 +23,27 @@ pub const layers: []const gantry.rules.Layer = &.{
         "src/layer.zig",
         "src/match.zig",
         "src/nanoseconds.zig",
+        "src/Shares.zig",
         "src/sim/executor.zig",
         "src/sim/os_thread.zig",
         "src/sim/Region.zig",
         "src/sim/Watchdog.zig",
+        "src/snapshot/diff.zig",
         "src/Source.zig",
         "src/Steps.zig",
+        "src/utf8.zig",
         "src/wide.zig",
     } },
     .{ .name = "vocabulary", .patterns = &.{
         "src/crash.zig",
         "src/gen.zig",
+        "src/isolate.zig",
+        "src/kept.zig",
+        "src/Pattern.zig",
         "src/plan.zig",
         "src/sample.zig",
         "src/shrink.zig",
+        "src/snapshot/Pending.zig",
         "src/target.zig",
         "src/trace.zig",
     } },
@@ -81,6 +89,9 @@ pub const layers: []const gantry.rules.Layer = &.{
         "src/determinism.zig",
         "src/growth.zig",
         "src/reader.zig",
+        "src/snapshot.zig",
+        "src/snapshots/edit.zig",
+        "src/snapshots/main.zig",
         "src/every/fault.zig",
         "src/every.zig",
         "src/every/crash.zig",
@@ -96,7 +107,7 @@ pub const layers: []const gantry.rules.Layer = &.{
     } },
 };
 
-pub const entries: []const []const u8 = &.{ "src/bench/compare.zig", "src/fuzz/main.zig" };
+pub const entries: []const []const u8 = &.{ "src/bench/compare.zig", "src/fuzz/main.zig", "src/snapshots/main.zig" };
 
 pub const modules: []const gantry.NamedModule = &.{ .{ .name = "measuring", .path = "src/bench.zig" }, .{ .name = "network_model", .path = "src/sim/net/Model.zig" }, .{ .name = "fuzz_findings", .path = "src/fuzz.zig" } };
 

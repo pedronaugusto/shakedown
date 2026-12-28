@@ -17,6 +17,9 @@
     { "module": "src/conformance/", "rules": ["A009"], "reason": "std's file reads are the subject of the conformance checks" },
     { "file": "src/conformance/files.zig", "rules": ["P006"], "reason": "the conformance checks call every file operation std.Io names, sync among them, on the Io under check: what they test is that Io's answer, not what reached a disk" },    { "file": "src/fuzz.zig", "rules": ["A009"], "reason": "the fuzzer's cache: reads what the fuzzer left, to judge the session" },
     { "file": "src/fuzz/main.zig", "rules": ["A009"], "reason": "the fuzz campaign's driver: runs the package's own fuzz step and reads its result" },
+    { "file": "src/isolate.zig", "rules": ["A009", "P007"], "reason": "a property's cases in a process of their own: the file mapped into both processes is read and written through typed views of its bytes, the process group is ended by the OS's own signal, and of the child's log only the end is read" },
+    { "file": "src/kept.zig", "rules": ["A009"], "reason": "the failing tapes kept in the build's cache: reads what an earlier run of the test wrote" },
+    { "file": "src/snapshots/main.zig", "rules": ["A009"], "reason": "the snapshot program: reads what waits in the build's cache, and the sources and embedded files it edits" },
     { "file": "src/bench/compare.zig", "rules": ["A009"], "reason": "the benchmark comparison tool: reads the two result files named on its command line" },
     { "file": "bench/main.zig", "rules": ["A007", "A009", "A011", "A015"], "reason": "the benchmarks time std.Io's own calls under shakedown's simulated Io and std's: the atomics, futex words, locks, durations, handles and reads they make are the workload measured, as conformance.zig's are its subject" }
   ],
