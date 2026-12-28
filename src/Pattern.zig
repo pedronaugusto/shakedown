@@ -364,12 +364,19 @@ const Parser = struct {
             p.at += 1;
             const to = try p.member();
             if (to.len != 1 or to[0].first != to[0].last or to[0].last < one[0].first) return p.refuse("a range runs from a character to one no smaller");
-            ranges = ranges ++ &[_]Range{.{ .first = one[0].first, .last = to[0].last }};
+            ranges = ranges ++ scalars(one[0].first, to[0].last);
         }
         p.at += 1;
         if (negated) return p.others(ranges);
         if (ranges.len == 0) return p.refuse("a class names no character");
         return p.set(ranges);
+    }
+
+    /// The characters from one to another. Between U+D7FF and U+E000 there are
+    /// none: what lies there is UTF-16's.
+    fn scalars(from: u21, to: u21) []const Range {
+        if (from > 0xd7ff or to < 0xe000) return &.{.{ .first = from, .last = to }};
+        return &.{ .{ .first = from, .last = 0xd7ff }, .{ .first = 0xe000, .last = to } };
     }
 
     fn member(p: *Parser) Error![]const Range {
@@ -488,6 +495,17 @@ test "a text is matched whole, and its longest beginning found" {
     try expect.equal(null, number.prefix("x3"));
     try expect.equal(0, Pattern.compile("a*").prefix("b").?);
     try expect.equal(64, Pattern.compile("a+").prefix(&many(100)).?);
+}
+
+test "a range past the surrogates draws none of them" {
+    const p = Pattern.compile("[\u{d7ff}-\u{e000}]");
+    for (0..64) |seed| {
+        var s: Source = try .init(std.testing.allocator, .{ .prng = seed });
+        defer s.deinit();
+        const drawn = try p.draw(&s, std.testing.allocator);
+        defer std.testing.allocator.free(drawn);
+        try std.testing.expect(std.mem.eql(u8, drawn, "\u{d7ff}") or std.mem.eql(u8, drawn, "\u{e000}"));
+    }
 }
 
 fn many(comptime count: usize) [count]u8 {
