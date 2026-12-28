@@ -239,6 +239,24 @@ pub fn dev(b: *std.Build, tools: type) void {
     test_step.dependOn(source32_test_step);
     check_step.dependOn(&source32_tests.step);
 
+    // What does not compile, and says why: each case is a whole program.
+    const declarations_step = b.step("check-declarations", "Reject declarations that mean nothing, with their errors");
+    for (rejected) |case| {
+        const object = b.addObject(.{
+            .name = b.fmt("reject-{s}", .{case.name}),
+            .root_module = b.createModule(.{
+                .root_source_file = p.path(b.fmt("ci/declarations/{s}.zig", .{case.name})),
+                .target = target,
+                .optimize = optimize,
+                .imports = &.{.{ .name = "shakedown", .module = module }},
+            }),
+        });
+        object.expect_errors = .{ .contains = case.error_text };
+        declarations_step.dependOn(&object.step);
+    }
+    check_step.dependOn(declarations_step);
+    test_step.dependOn(declarations_step);
+
     // A use after free and a one-byte overflow on a quarantine must kill the
     // process, so they run in a child: the program spawns itself once per
     // case and passes only when every child died of its access.
@@ -329,6 +347,12 @@ pub fn dev(b: *std.Build, tools: type) void {
         },
     });
 }
+
+/// Each declaration that is refused (`ci/declarations`), and how its compile error ends.
+const rejected = [_]struct { name: []const u8, error_text: []const u8 }{
+    .{ .name = "any_with_unknown_field", .error_text = "has no field b" },
+    .{ .name = "pattern_open_repeat", .error_text = "column 5: a repeat has its most: {m,n}" },
+};
 
 /// The benchmarks' own modules in the mode a benchmark builds in: an imported
 /// module keeps its own mode, so a ReleaseFast benchmark over a Debug module
