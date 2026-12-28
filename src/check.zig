@@ -22,7 +22,8 @@
 //! memory one case keeps for the next, which the test's own check at its end
 //! never sees when the test frees it there. Such a case is reported as it
 //! ran, not shrunk, and no case runs after it: what it kept went with its
-//! allocator.
+//! allocator. With `CheckOptions.isolate` it is shrunk, each replay in a new
+//! process.
 //!
 //! Given the test's place (`CheckOptions.src`), a failure's minimal tape is kept
 //! for the next run to try first (`kept.zig`), and the cases may run in a

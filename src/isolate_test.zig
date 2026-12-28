@@ -95,6 +95,19 @@ test "an error does not shrink into a crash" {
     try expectWay(@src(), "190", error.TooMany, 11);
 }
 
+fn keeps(_: void, c: *sd.Case) !void {
+    if (gen.intRange(c.source, u32, 0, 1000) >= 10) _ = try t.allocator.create(u32);
+}
+
+test "a case that leaves memory live is shrunk, which it is not in the test's own process" {
+    if (!isolate.supported) return error.SkipZigTest;
+    var report: sd.CheckReport = undefined;
+    try expect.failure(error.PropertyFailed, sd.check(t.allocator, {}, keeps, .{ .regressions = &.{"190"}, .cases = 0, .src = @src(), .isolate = patient, .diagnostics = &report, .fuzz = false }));
+    defer report.deinit();
+    try expect.equal(error.Leaked, report.err);
+    try expect.equal(10, try minimal(&report));
+}
+
 test "what the test does after its check in that process is not in the report, and undoes nothing" {
     if (!isolate.supported) return error.SkipZigTest;
     var report: sd.CheckReport = undefined;

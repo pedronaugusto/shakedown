@@ -102,6 +102,7 @@ pub fn float(s: *Source, comptime T: type) T {
     const halvings = s.integer(@min(std.math.floatMantissaBits(T), 63));
     return std.math.ldexp(whole, -@as(i32, @intCast(halvings)));
 }
+
 /// A finite value in `[min, max]`, shrinking toward 0 when the range holds it
 /// and toward the end nearer 0 otherwise: whole steps from there first, then
 /// halves, quarters and so on between them. A step is 1, or less in a range
