@@ -53,6 +53,9 @@ test {
     _ = @import("shrink.zig");
     _ = @import("check.zig");
     _ = @import("kept.zig");
+    _ = @import("snapshot.zig");
+    _ = @import("snapshot/Pending.zig");
+    _ = @import("snapshot/diff.zig");
     _ = @import("isolate.zig");
     _ = @import("isolate_test.zig");
     _ = @import("target.zig");

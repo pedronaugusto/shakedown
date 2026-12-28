@@ -8,6 +8,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `snapshot.value` and `snapshot.text` compare what a test printed with a value kept in its source, a literal or an embedded file, and show what changed by lines. `snapshot.Options` states what may vary. The program `shakedown-snapshots` lists what changed and, with `--accept`, writes it in the source; a test never does.
 - `CheckOptions.isolate` (`Isolation`) runs a property's cases in a process of their own, the test program started again: a case that panics, faults or runs past a limit fails as `error.Crashed` or `error.Hung` and is shrunk, and `shakedown-fuzz` writes such a crash's minimal tape.
 - `CheckOptions.src`, the test's `@src()`: a failure's minimal tape is kept in `.zig-cache/shakedown/failing`, and the next run tries it first.
 - A `Machine` driver that declares `invariant(driver, io, state)` has it called before the first command and after each whose postcondition held.

@@ -82,6 +82,9 @@ pub const CheckOptions = @import("check.zig").CheckOptions;
 pub const CheckError = @import("check.zig").CheckError;
 /// How a property failed: its minimal tape and its report.
 pub const CheckReport = @import("check.zig").CheckReport;
+/// Values printed once, kept in the test's source and compared from then on;
+/// `shakedown-snapshots` accepts what changed.
+pub const snapshot = @import("snapshot.zig");
 /// How `check` runs a property's cases in a process of their own
 /// (`CheckOptions.isolate`), where one that panics or hangs is shrunk.
 pub const Isolation = @import("isolate.zig").Isolation;

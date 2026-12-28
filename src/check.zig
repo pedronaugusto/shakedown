@@ -1094,7 +1094,7 @@ pub const PerCase = struct {
 /// decides where it goes and what a refused write means, and a test that
 /// expects the failure is not failed by the log. The error still fails a
 /// test that does not.
-fn say(text: []const u8) void {
+pub fn say(text: []const u8) void {
     std.log.scoped(.shakedown).warn("{s}", .{std.mem.trimEnd(u8, text, "\n")});
 }
 

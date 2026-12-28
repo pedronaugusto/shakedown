@@ -468,6 +468,44 @@ whose tests have no server mode (the self-hosted aarch64, riscv64, loongarch and
 powerpc ones), and under the fuzzer. A process that starts and does not come to
 the property fails the run as `error.Unisolated`.
 
+### Snapshots
+
+`snapshot` compares what a test printed with what it printed when someone last
+looked. Start with an empty value:
+
+```zig
+test "the tree of an empty file" {
+    try shakedown.snapshot.value(testing.allocator, @src(), "", tree, .{});
+    try shakedown.snapshot.text(testing.allocator, @src(), "", rendered, .{});
+}
+```
+
+`value` prints any value as ZON, `text` takes text. The test fails, shows the
+difference by lines, and writes what it got under `.zig-cache/shakedown/snapshots`.
+`shakedown-snapshots`, an artifact of the package, lists what waits;
+`shakedown-snapshots --accept` puts each value in the source, in place of the
+argument after `@src()`, and `--reject` drops it. `--only <text>` picks by file
+or test, `--package <dir>` names another package. For a long text give
+`@embedFile("tree.txt")` as the argument, and the file is written instead.
+
+A test never changes what it expects, and with `CI` set nothing is written down
+or accepted. A call whose source changed since the test ran is left alone.
+
+State what may vary from run to run; it is compared and kept as `[name]`:
+
+```zig
+try shakedown.snapshot.text(gpa, @src(), "wrote [dir]/log in [n] ms", got, .{
+    .paths = true,
+    .vary = &.{
+        .{ .name = "dir", .what = .{ .text = dir_path } },
+        .{ .name = "n", .what = .{ .pattern = comptime shakedown.Pattern.compile("[0-9]{1,6}") } },
+    },
+});
+```
+
+CRLF and LF are one line end unless `.exact` is set, and `.paths` reads `\` as
+`/`, so one snapshot serves every system.
+
 ### Sample types
 
 `sample` has types for testing code that takes any type apart: a serializer, a

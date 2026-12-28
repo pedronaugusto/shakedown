@@ -10,6 +10,7 @@ const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const aegis = @import("aegis");
+const cache = @import("cache.zig");
 const Source = @import("Source.zig");
 const Tape = Source.Tape;
 const expect = @import("expect.zig");
@@ -88,7 +89,7 @@ pub fn add(gpa: Allocator, io: Io, dir: Io.Dir, place: Place, choices: []const u
     defer text.deinit();
     writeAll(&text.writer, place, choices, before.list.items) catch return error.OutOfMemory;
     var buffer: [directory.len + 17]u8 = undefined;
-    replace(io, dir, place.path(&buffer), text.written()) catch return; // nothing is kept where the cache cannot be written
+    cache.replace(io, dir, place.path(&buffer), text.written()) catch return; // nothing is kept where the cache cannot be written
 }
 
 /// Keeps nothing for `place` any more.
@@ -106,14 +107,6 @@ fn writeAll(w: *Io.Writer, place: Place, newest: []const u64, before: []const []
         try w.print("{f}\n", .{Tape{ .choices = choices }});
         count += 1;
     }
-}
-
-/// Puts `bytes` at `path` whole, making its directories.
-fn replace(io: Io, dir: Io.Dir, path: []const u8, bytes: []const u8) !void {
-    var file = try dir.createFileAtomic(io, path, .{ .make_path = true, .replace = true });
-    defer file.deinit(io);
-    try file.file.writeStreamingAll(io, bytes);
-    try file.replace(io);
 }
 
 fn placeOf(property: []const u8) Place {
@@ -150,7 +143,7 @@ test "a file someone edited gives the tapes that are left in it" {
     const io = std.testing.io;
     const place = placeOf("edited");
     var buffer: [directory.len + 17]u8 = undefined;
-    try replace(io, tmp.dir, place.path(&buffer), "# a note\r\n1:ff\r\n\r\nno tape\n1::2\n3\n");
+    try cache.replace(io, tmp.dir, place.path(&buffer), "# a note\r\n1:ff\r\n\r\nno tape\n1::2\n3\n");
     var tapes = try read(std.testing.allocator, io, tmp.dir, place);
     defer tapes.deinit();
     try expect.equal(2, tapes.list.items.len);
