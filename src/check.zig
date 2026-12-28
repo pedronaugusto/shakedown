@@ -412,7 +412,7 @@ fn isolated(given: Allocator, options: CheckOptions, isolation: isolate.Isolatio
     }
     const origin = try given.dupe(u8, child.origin());
     defer given.free(origin);
-    var again: Again = .{ .child = &child, .first = first, .until = std.Io.Clock.awake.now(std.testing.io).addDuration(child.isolation.shrink_for) };
+    var again: Again = .{ .child = &child, .first = first, .until = isolate.awake(std.testing.io).saturatingAdd(child.waits.shrink_for) };
     const result = try shrinker.shrink(given, try child.tape(), .{ .ctx = &again, .run = Again.run }, options.max_shrink_runs);
     defer given.free(result.choices);
     const last = try child.ask(.report, result.choices);
@@ -449,12 +449,12 @@ fn unisolated(given: Allocator, options: CheckOptions, why: []const u8, cause: ?
 const Again = struct {
     child: *isolate.Parent,
     first: isolate.Answer,
-    until: std.Io.Timestamp,
+    until: isolate.Reading,
     runs: u32 = 0,
 
     fn run(ctx: *anyopaque, choices: []const u64) Allocator.Error!shrinker.Verdict {
         const self: *Again = @ptrCast(@alignCast(ctx)); // `shrink` hands back the context `isolated` gave it
-        if (std.Io.Clock.awake.now(self.child.io).nanoseconds >= self.until.nanoseconds) return .other;
+        if (isolate.awake(self.child.io).compare(self.until) != .lt) return .other;
         self.runs += 1;
         const answer = try self.child.ask(.replay, choices);
         return if (answer.same(self.first)) .{ .fails = try self.child.tape() } else .other;
@@ -936,14 +936,15 @@ pub const Runner = struct {
     fn ended(r: *Runner, err: CheckError) CheckError {
         const out = r.options.diagnostics orelse return err;
         if (r.failures.items.len == 0) return err;
-        if (err == error.PropertyFailed) {
-            if (r.more.toOwnedSlice(r.gpa)) |more| {
-                out.more = more;
-                return err;
-            } else |_| {}
+        if (err != error.PropertyFailed) {
+            r.drop(out);
+            return err;
         }
-        r.drop(out);
-        return if (err == error.PropertyFailed) error.OutOfMemory else err;
+        out.more = r.more.toOwnedSlice(r.gpa) catch |no_memory| {
+            r.drop(out);
+            return no_memory;
+        };
+        return err;
     }
 
     /// Every case passed: fails the run when a share is smaller than asked, and
@@ -980,7 +981,8 @@ pub const Runner = struct {
         var buffer: [256]u8 = undefined;
         const stderr = std.debug.lockStderr(&buffer).terminal();
         defer std.debug.unlockStderr();
-        std.debug.writeErrorReturnTrace(&t, stderr) catch {}; // the report goes without a trace that is not written
+        // glint-ignore: Z026 -- the report goes without a trace that is not written
+        std.debug.writeErrorReturnTrace(&t, stderr) catch {};
     }
 
     /// Every case passed: the counts go to `point_counts`, and the run fails,
@@ -1249,7 +1251,8 @@ fn aside(comptime fmt: []const u8, args: anytype) void {
     var buffer: [256]u8 = undefined;
     const stderr = std.debug.lockStderr(&buffer).terminal();
     defer std.debug.unlockStderr();
-    stderr.writer.print(fmt, args) catch {}; // a note is lost where standard error is
+    // glint-ignore: Z026 -- a note is lost where standard error is, and the case fails or passes without it
+    stderr.writer.print(fmt, args) catch {};
 }
 
 /// The tape, and what may be done with it.

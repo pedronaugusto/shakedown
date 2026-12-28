@@ -21,9 +21,30 @@ const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const aegis = @import("aegis");
+const nanoseconds = @import("nanoseconds.zig");
 const Source = @import("Source.zig");
 const Tape = Source.Tape;
 const expect = @import("expect.zig");
+
+const Span = nanoseconds.Span;
+/// A reading of the clock that the waits of both processes are measured by.
+pub const Reading = nanoseconds.Reading(Io.Clock.awake);
+
+/// The clock's reading now.
+pub fn awake(io: Io) Reading {
+    return nanoseconds.reading(Io.Clock.awake, Io.Clock.awake.now(io));
+}
+
+/// The end of a wait of `span` from now.
+fn after(io: Io, span: Span) Io.Timeout {
+    return .{ .deadline = awake(io).saturatingAdd(span).toIoTimestamp() };
+}
+
+/// `span`, or the end it is past of the range from `least` to `most`.
+fn within(span: Span, least: Span, most: Span) Span {
+    if (span.compare(least) == .lt) return least;
+    return if (span.compare(most) == .gt) most else span;
+}
 
 /// How `check` runs a property's cases in another process (`CheckOptions.isolate`).
 pub const Isolation = struct {
@@ -32,23 +53,27 @@ pub const Isolation = struct {
     limit: Io.Duration,
     /// How long the shrinking of a failure may take: a case that ends its
     /// process costs a new one for each replay.
-    shrink_for: Io.Duration = .fromSeconds(60),
+    shrink_for: Io.Duration = Span.literal("1m").toIoDuration(),
     /// How long the test may take from its start to this `check`, and from one
     /// case to the next; and how long past `limit` a panic may print its trace.
-    start: Io.Duration = .fromSeconds(60),
+    start: Io.Duration = Span.literal("1m").toIoDuration(),
 
-    /// The same with every time one that sums and waits can be made of: a case
-    /// has a millisecond at least, and ten years are as good as no end.
-    fn waited(i: Isolation) Isolation {
-        const least = std.time.ns_per_ms;
-        const most = 3650 * std.time.ns_per_day;
+    /// Its times, each one that sums and waits can be made of: a case has a
+    /// millisecond at least, and ten years are as good as no end.
+    fn waits(i: Isolation) Waits {
         return .{
-            .limit = .fromNanoseconds(std.math.clamp(i.limit.nanoseconds, least, most)),
-            .shrink_for = .fromNanoseconds(std.math.clamp(i.shrink_for.nanoseconds, 0, most)),
-            .start = .fromNanoseconds(std.math.clamp(i.start.nanoseconds, least, most)),
+            .limit = within(nanoseconds.span(i.limit), shortest, longest),
+            .shrink_for = within(nanoseconds.span(i.shrink_for), .fromRaw(0), longest),
+            .start = within(nanoseconds.span(i.start), shortest, longest),
         };
     }
+
+    const shortest: Span = .literal("1ms");
+    const longest: Span = .literal("3650d");
 };
+
+/// An `Isolation`'s times as the parent keeps them.
+const Waits = struct { limit: Span, shrink_for: Span, start: Span };
 
 /// Whether the test runner has a server mode to be started in: the simple one,
 /// which these back ends get, does not.
@@ -75,7 +100,7 @@ const answered_line = "shakedown: request {d} is answered\n";
 const most_said = 64 * 1024;
 /// How long a killed child's output may take to end, and an answered request's
 /// to be in the log.
-const drain: Io.Duration = .fromSeconds(2);
+const drain: Span = .literal("2s");
 /// The longest message a test runner may send: the names of its tests.
 const most_message = 64 * 1024 * 1024;
 
@@ -102,7 +127,7 @@ pub const Outcome = enum(u32) {
 };
 
 /// A count that goes up by one with each case begun.
-const CaseNumber = enum(u32) { _ };
+const CaseNumber = enum(u32) { none, _ };
 const Running = enum(u32) { no, yes, _ };
 /// The number of a request, from 1.
 const RequestNumber = enum(u32) { none, _ };
@@ -123,9 +148,9 @@ const Shared = struct {
     answered: aegis.Atomic(RequestNumber),
     outcome: u32,
     err: u32,
-    /// How long a case may run before the child takes its parent for gone, in
-    /// nanoseconds: longer than this parent lets one.
-    gone_after: u64,
+    /// How long a case may run before the child takes its parent for gone:
+    /// longer than this parent lets one.
+    gone_after: Span,
     begun: aegis.Atomic(CaseNumber),
     running: aegis.Atomic(Running),
     /// Where the case running came from, as the report says it.
@@ -226,7 +251,8 @@ pub const Hand = struct {
         @memset(recorded.bounds[0..last.tape().bounds.len], 0);
         @memset(recorded.spans[0..last.tape().spans.len], .{ .start = 0, .end = 0, .depth = 0 });
         var w: Io.Writer = .fixed(&s.origin);
-        w.print("{f}", .{origin}) catch {}; // a label too long for the room is cut there
+        // glint-ignore: Z026 -- a label too long for the room is cut there
+        w.print("{f}", .{origin}) catch {};
         s.origin_len = @intCast(w.end); // safe: at most the room's 240
         s.begun.store(@fromBackingInt(@backingInt(s.begun.load(.monotonic)) +% 1), .release);
         s.running.store(.yes, .release);
@@ -251,7 +277,8 @@ pub const Hand = struct {
             var buffer: [64]u8 = undefined;
             const stderr = std.debug.lockStderr(&buffer).terminal();
             defer std.debug.unlockStderr();
-            stderr.writer.print(answered_line, .{s.number}) catch {}; // the parent then waits its longest for it
+            // glint-ignore: Z026 -- the answer is given all the same: the parent waits its longest for the line, and goes on
+            stderr.writer.print(answered_line, .{s.number}) catch {};
         }
         s.answered.store(@fromBackingInt(s.number), .release);
     }
@@ -276,9 +303,10 @@ pub fn role(gpa: Allocator) Allocator.Error!Role {
     };
     defer gpa.free(path);
     hand = .{ .view = openView(path) catch return .{ .child = null }, .storage = .init(&.{}) };
+    // glint-ignore: Z026 -- without its guard the process still runs its cases, and the parent still ends one that hangs
     if (std.Thread.spawn(.{}, guard, .{hand.?.view.shared})) |thread| {
         thread.detach();
-    } else |_| {} // the parent still ends a case that hangs
+    } else |_| {}
     return .{ .child = &hand.? };
 }
 
@@ -300,17 +328,19 @@ fn openView(path: []const u8) !View {
 fn guard(shared: *const Shared) void {
     const io = Io.Threaded.global_single_threaded.io();
     const most = shared.gone_after;
-    const wait: Io.Clock.Duration = .{ .raw = .fromNanoseconds(most / 4), .clock = .awake };
+    const quarter = most.divTrunc(4) catch aegis.assert.never("four is neither 0 nor -1");
+    const wait: Io.Clock.Duration = .{ .raw = quarter.toIoDuration(), .clock = .awake };
     var before = shared.begun.load(.acquire);
-    var since = Io.Clock.awake.now(io);
+    var since = awake(io);
     while (true) {
-        wait.sleep(io) catch {}; // this thread is never canceled
+        // glint-ignore: Z026 -- a sleep fails only as canceled, and this thread has nobody to cancel it
+        wait.sleep(io) catch {};
         const begun = shared.begun.load(.acquire);
-        const now = Io.Clock.awake.now(io);
+        const now = awake(io);
         if (begun != before or shared.running.load(.acquire) != .yes) {
             before = begun;
             since = now;
-        } else if (since.durationTo(now).nanoseconds >= most) std.process.abort();
+        } else if (since.saturatingDurationTo(now).compare(most) != .lt) std.process.abort();
     }
 }
 
@@ -351,12 +381,17 @@ const Error = Allocator.Error || error{Lost};
 /// A child and what is read of it. It stays where it is made: its reader's parts
 /// point to one another.
 const Process = struct {
-    child: std.process.Child,
+    /// Killed and reaped by `deinit`, or waited for once taken out.
+    child: aegis.own.OwnedIo(std.process.Child, kill),
     streams: Io.File.MultiReader.Buffer(1),
     reader: Io.File.MultiReader,
-    log: Io.File,
+    log: aegis.own.File,
     /// The test's place among the runner's own.
     index: u32,
+
+    fn kill(child: *std.process.Child, io: Io) void {
+        child.kill(io);
+    }
 };
 
 /// The parent's end. `init` fills it where it stays; `deinit` ends the child.
@@ -364,12 +399,12 @@ pub const Parent = struct {
     gpa: Allocator,
     io: Io,
     src: std.lang.SourceLocation,
-    isolation: Isolation,
-    dir: Io.Dir,
+    waits: Waits,
+    dir: aegis.own.Dir,
     /// The shared file's name in `dir`, and the log's.
     names: [2][20]u8,
     path: [:0]u8,
-    file: Io.File,
+    file: aegis.own.File,
     map: Io.File.MemoryMap,
     view: View,
     spans: std.ArrayList(Tape.Span) = .empty,
@@ -383,7 +418,7 @@ pub const Parent = struct {
     /// `max_choices` is the property's, whose source records in the shared file.
     pub fn init(p: *Parent, gpa: Allocator, src: std.lang.SourceLocation, given: Isolation, max_choices: u32) !void {
         const io = std.testing.io;
-        const isolation = given.waited();
+        const waits = given.waits();
         const size = View.size(max_choices) orelse return error.TooManyChoices;
         const dir = try Io.Dir.cwd().createDirPathOpen(io, directory, .{});
         errdefer dir.close(io);
@@ -394,7 +429,8 @@ pub const Parent = struct {
         const file = try dir.createFile(io, &names[0], .{ .read = true, .exclusive = true });
         errdefer {
             file.close(io);
-            dir.deleteFile(io, &names[0]) catch {}; // a file of the cache is left in it
+            // glint-ignore: Z026 -- what cannot be deleted is a file of the cache, left in it; the caller is told of the first error
+            dir.deleteFile(io, &names[0]) catch {};
         }
         try file.setLength(io, size);
         const path = try dir.realPathFileAlloc(io, &names[0], gpa);
@@ -413,22 +449,22 @@ pub const Parent = struct {
             .answered = .init(.none),
             .outcome = 0,
             .err = 0,
-            .gone_after = @intCast(2 * isolation.limit.nanoseconds + isolation.start.nanoseconds), // safe: thirty years at most
-            .begun = .init(@fromBackingInt(0)),
+            .gone_after = waits.limit.saturatingMul(2).saturatingAdd(waits.start),
+            .begun = .init(.none),
             .running = .init(.no),
             .origin_len = 0,
             .origin = @splat(0),
         };
-        p.* = .{ .gpa = gpa, .io = io, .src = src, .isolation = isolation, .dir = dir, .names = names, .path = path, .file = file, .map = map, .view = view };
+        p.* = .{ .gpa = gpa, .io = io, .src = src, .waits = waits, .dir = .init(dir), .names = names, .path = path, .file = .init(file), .map = map, .view = view };
     }
 
     pub fn deinit(p: *Parent) void {
         _ = p.end();
         p.map.destroy(p.io);
-        p.file.close(p.io);
-        // Files of the cache that cannot be deleted are left in it.
-        for (&p.names) |*name| p.dir.deleteFile(p.io, name) catch {};
-        p.dir.close(p.io);
+        p.file.deinit(p.io);
+        // glint-ignore: Z026 -- what cannot be deleted is a file of the cache, left in it
+        for (&p.names) |*name| p.dir.borrow().deleteFile(p.io, name) catch {};
+        p.dir.deinit(p.io);
         p.gpa.free(p.path);
         p.spans.deinit(p.gpa);
         p.* = undefined;
@@ -454,38 +490,38 @@ pub const Parent = struct {
         s.request = @backingInt(request);
         s.number +%= 1;
         s.running.store(.no, .release);
-        p.log_from = (process.log.stat(p.io) catch |err| return p.lose("its log was not measured", err)).size;
+        p.log_from = (process.log.borrow().stat(p.io) catch |err| return p.lose("its log was not measured", err)).size;
         var index: [4]u8 = undefined;
         std.mem.writeInt(u32, &index, process.index, .little);
         try p.send(process, .run_test, &index);
 
         var seen = s.begun.load(.acquire);
-        var since = Io.Clock.awake.now(p.io);
+        var since = awake(p.io);
         // Whether the process, its answer given, ended or hangs in what the test
         // does after the property: the answer stands.
         const over = while (true) {
             const message = p.receive(process, p.pace()) catch |err| switch (err) {
                 error.OutOfMemory, error.Lost => |e| return e,
                 error.TimedOut => {
-                    const now = Io.Clock.awake.now(p.io);
+                    const now = awake(p.io);
                     const begun = s.begun.load(.acquire);
                     if (begun != seen) {
                         seen = begun;
                         since = now;
                         continue;
                     }
-                    const stood = since.durationTo(now).nanoseconds;
+                    const stood = since.saturatingDurationTo(now);
                     if (s.running.load(.acquire) == .yes) {
-                        if (stood < p.isolation.limit.nanoseconds) continue;
+                        if (stood.compare(p.waits.limit) == .lt) continue;
                         // A panic can take longer to print its trace than a case may run.
-                        if (stood < p.isolation.limit.nanoseconds + p.isolation.start.nanoseconds and try p.panicking()) continue;
+                        if (stood.compare(p.waits.limit.saturatingAdd(p.waits.start)) == .lt and try p.panicking()) continue;
                         // One that ended while something it started kept its
                         // output open died, and did not hang.
                         const term = p.end();
                         if (killed(term)) return .hung;
                         return .{ .died = .{ .term = term, .said = try p.saidHash() } };
                     }
-                    if (stood < p.isolation.start.nanoseconds) continue;
+                    if (stood.compare(p.waits.start) == .lt) continue;
                     if (s.isAnswered()) break true;
                     return p.lose("the test did not come to the property in time", error.Timeout);
                 },
@@ -508,7 +544,7 @@ pub const Parent = struct {
             .ended => .{ .ended = p.givenError() },
         };
         // What the case kept went with its allocator: nothing runs after it there.
-        if (over or answer == .failed and answer.failed == error.Leaked) _ = p.end();
+        if (over or (answer == .failed and answer.failed == error.Leaked)) _ = p.end();
         return answer;
     }
 
@@ -516,13 +552,14 @@ pub const Parent = struct {
     /// seconds at most: a runner that keeps the tests in one more process has it
     /// from there, and may write it after the test's result.
     fn heard(p: *Parent) Allocator.Error!void {
-        const from = Io.Clock.awake.now(p.io);
-        const look: Io.Clock.Duration = .{ .raw = .fromMilliseconds(1), .clock = .awake };
-        while (from.durationTo(Io.Clock.awake.now(p.io)).nanoseconds < drain.nanoseconds) {
+        const from = awake(p.io);
+        const look: Io.Clock.Duration = .{ .raw = Span.literal("1ms").toIoDuration(), .clock = .awake };
+        while (from.saturatingDurationTo(awake(p.io)).compare(drain) == .lt) {
             const text = try p.logged(p.gpa);
             defer p.gpa.free(text);
             if (beforeAnswer(text, p.view.shared.number) != null) return;
-            look.sleep(p.io) catch return; // canceled: the report goes without what is late
+            // glint-ignore: Z026 -- a canceled wait is over: the answer stands, and its report goes without what is late
+            look.sleep(p.io) catch return;
         }
     }
 
@@ -532,8 +569,9 @@ pub const Parent = struct {
     }
 
     /// How often the parent looks at the child: eight times within a case's limit.
-    fn pace(p: *const Parent) Io.Duration {
-        return .{ .nanoseconds = std.math.clamp(@divTrunc(p.isolation.limit.nanoseconds, 8), std.time.ns_per_ms, 100 * std.time.ns_per_ms) };
+    fn pace(p: *const Parent) Span {
+        const eighth = p.waits.limit.divTrunc(8) catch aegis.assert.never("eight is neither 0 nor -1");
+        return within(eighth, .literal("1ms"), .literal("100ms"));
     }
 
     /// The tape of the last case the child ran, as far as it had drawn. Valid
@@ -574,7 +612,7 @@ pub const Parent = struct {
     }
 
     fn readLog(p: *Parent, room: []u8) !usize {
-        const log = try p.dir.openFile(p.io, &p.names[1], .{});
+        const log = try p.dir.borrow().openFile(p.io, &p.names[1], .{});
         defer log.close(p.io);
         const size = (try log.stat(p.io)).size;
         return log.readPositionalAll(p.io, room, @max(@min(p.log_from, size), size -| room.len));
@@ -610,34 +648,34 @@ pub const Parent = struct {
         defer environ.deinit();
         try environ.put(variable, p.path);
         var seed: [32]u8 = undefined;
-        const seed_flag = std.mem.print(&seed, "--seed=0x{x}", .{std.testing.random_seed}) catch unreachable; // unreachable: 17 bytes at most
-        const log = p.dir.createFile(p.io, &p.names[1], .{ .read = true }) catch |err| return p.lose("its log was not made", err);
+        const seed_flag = std.mem.print(&seed, "--seed=0x{x}", .{std.testing.random_seed}) catch aegis.assert.never("the flag and a u32 in hex are 17 bytes at most");
+        const log = p.dir.borrow().createFile(p.io, &p.names[1], .{ .read = true }) catch |err| return p.lose("its log was not made", err);
         const process = p.gpa.create(Process) catch |err| {
             log.close(p.io);
             return err;
         };
-        process.log = log;
+        process.log = .init(log);
         process.index = 0;
-        process.child = std.process.spawn(p.io, .{
+        process.child = .init(std.process.spawn(p.io, .{
             .argv = &.{ exe, "--listen=-", seed_flag, "--cache-dir=.zig-cache" },
             .environ_map = &environ,
             .stdin = .pipe,
             .stdout = .pipe,
-            .stderr = .{ .file = log },
+            .stderr = .{ .file = process.log.borrow().* },
             .pgid = if (is_windows) null else 0,
             .create_no_window = true,
         }) catch |err| {
-            log.close(p.io);
+            process.log.deinit(p.io);
             p.gpa.destroy(process);
             return p.lose("its process was not started", err);
-        };
-        process.reader.init(p.gpa, p.io, process.streams.toStreams(), &.{process.child.stdout.?});
+        });
+        process.reader.init(p.gpa, p.io, process.streams.toStreams(), &.{process.child.borrow().stdout.?});
         p.process = process;
         p.log_from = 0;
 
         try p.send(process, .query_test_metadata, &.{});
         const names = while (true) {
-            const message = p.receive(process, p.isolation.start) catch |err| switch (err) {
+            const message = p.receive(process, p.waits.start) catch |err| switch (err) {
                 error.OutOfMemory, error.Lost => |e| return e,
                 error.TimedOut => return p.lose("the test runner did not list its tests in time", error.Timeout),
                 error.Ended => return p.lose("the test runner ended before it listed its tests", null),
@@ -654,25 +692,28 @@ pub const Parent = struct {
         const process = p.process orelse return null;
         p.process = null;
         defer {
-            process.log.close(p.io);
+            process.log.deinit(p.io);
             p.gpa.destroy(process);
         }
         if (comptime is_windows) {
             process.reader.deinit();
-            process.child.kill(p.io);
+            process.child.deinit(p.io);
             return null;
         }
-        // A group that is gone needs no signal, and its leader is still to be reaped.
-        if (process.child.id) |id| std.posix.kill(-id, .KILL) catch {};
+        var child: std.process.Child = undefined;
+        process.child.take(&child);
+        // glint-ignore: Z026 -- a group that is gone needs no signal, and its leader is still to be reaped
+        if (child.id) |id| std.posix.kill(-id, .KILL) catch {};
         // A runner may keep the tests in one more process, which ends when it
         // does: the output ends with the last that could write to the file.
-        const until = (Io.Timeout{ .duration = .{ .raw = drain, .clock = .awake } }).toDeadline(p.io);
+        const until = after(p.io, drain);
+        // glint-ignore: Z026 -- the error is the output's end or the wait's, and the child is reaped after either
         while (process.reader.fill(4096, until)) |_| {
             process.reader.reader(0).tossBuffered();
-        } else |_| {} // its end, or the wait's
+        } else |_| {}
         process.reader.deinit();
-        return process.child.wait(p.io) catch {
-            process.child.kill(p.io);
+        return child.wait(p.io) catch {
+            child.kill(p.io);
             return null;
         };
     }
@@ -682,15 +723,15 @@ pub const Parent = struct {
         std.mem.writeInt(u32, bytes[0..4], @backingInt(tag), .little);
         std.mem.writeInt(u32, bytes[4..8], @intCast(body.len), .little); // safe: a test's index or nothing
         @memcpy(bytes[8..][0..body.len], body);
-        process.child.stdin.?.writeStreamingAll(p.io, bytes[0 .. 8 + body.len]) catch |err| return p.lose("its process took no request", err);
+        process.child.borrow().stdin.?.writeStreamingAll(p.io, bytes[0 .. 8 + body.len]) catch |err| return p.lose("its process took no request", err);
     }
 
     const Message = struct { tag: u32, body: []const u8 };
 
     /// The runner's next message, its body valid until the next; `TimedOut`
     /// after `wait`, and `Ended` when its output did.
-    fn receive(p: *Parent, process: *Process, wait: Io.Duration) (Error || error{ TimedOut, Ended })!Message {
-        const until = (Io.Timeout{ .duration = .{ .raw = wait, .clock = .awake } }).toDeadline(p.io);
+    fn receive(p: *Parent, process: *Process, wait: Span) (Error || error{ TimedOut, Ended })!Message {
+        const until = after(p.io, wait);
         const r = process.reader.reader(0);
         while (true) {
             const have = r.buffered();
@@ -715,7 +756,7 @@ pub const Parent = struct {
 /// `text` has no answer to it.
 fn beforeAnswer(text: []const u8, number: u32) ?[]const u8 {
     var buffer: [64]u8 = undefined;
-    const line = std.mem.print(&buffer, answered_line, .{number}) catch unreachable; // unreachable: 42 bytes at most
+    const line = std.mem.print(&buffer, answered_line, .{number}) catch aegis.assert.never("the line and a u32 are 42 bytes at most");
     return text[0 .. std.mem.find(u8, text, line) orelse return null];
 }
 
@@ -839,7 +880,7 @@ test "a child waits for its own parent's limit, whatever its test's other checks
         var p: Parent = undefined;
         try p.init(std.testing.allocator, @src(), .{ .limit = .fromSeconds(seconds), .start = .fromSeconds(5) }, 16);
         defer p.deinit();
-        try expect.equal(@as(u64, @intCast(2 * seconds + 5)) * std.time.ns_per_s, p.view.shared.gone_after);
+        try expect.equal(nanoseconds.span(.fromSeconds(2 * seconds + 5)), p.view.shared.gone_after);
     }
 }
 

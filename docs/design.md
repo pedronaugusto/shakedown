@@ -250,9 +250,9 @@ The raw sites that remain, each with the reason it is allowed:
   addition saturating by design (a sleep of the largest duration is a sleep for
   ever). std's durations and timestamps come in by aegis's clamped conversions,
   in `src/nanoseconds.zig`; the network model, also built as a module of its own
-  for its benchmark, converts its own the same way. `Clock` and the watchdog keep
-  aegis's typed readings and spans; the core's clocks and deadlines and the
-  network model keep the plain number.
+  for its benchmark, converts its own the same way. `Clock`, the watchdog and
+  `isolate.zig` keep aegis's typed readings and spans; the core's clocks and
+  deadlines and the network model keep the plain number.
   `FaultIo`'s key for the calling task is a `u64` of its caller's own choosing over
   any base `Io`: `Sim` hands it the task's number at one place.
   Hashing a task or node id into a trace digest or a seed (the digest of
@@ -272,10 +272,13 @@ The package's glint configuration (`ci/preflight.json`) gates P003 (a function's
 length), A001 (the internal fields of aegis's types), A004 (a bare value of theirs given
 to arithmetic or a comparison) and Z026 (an error discarded) over `src` and `bench`, tests
 and benchmarks included. A site that carries `glint-ignore` says why; one that glint no
-longer finds fails as stale. `src` holds one, the line a failed assertion prints
-(`expect.zig`). No other site needs one: the link table is keyed by its two node ids
-(`net/Model.LinkKey`), a node's context is found by its id, and a search's actor numbers
-are issued as tasks are spawned, none of them reading an id's number.
+longer finds fails as stale. In `src` they are errors nobody could act on: a line of
+a report that is not written (`expect.zig`, `check.zig`), a file of the build's cache
+that cannot be written or deleted (`kept.zig`, `snapshot/Pending.zig`), and what a
+process that ends leaves undone (`isolate.zig`). No other site needs one: the link
+table is keyed by its two node ids (`net/Model.LinkKey`), a node's context is found by
+its id, and a search's actor numbers are issued as tasks are spawned, none of them
+reading an id's number.
 
 The tests that guard these types are written with plain integers and without
 importing aegis (`src/reference_test.zig`): an event hashed as its plain twin, task
