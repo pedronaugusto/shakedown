@@ -34,7 +34,7 @@ pub const Isolation = struct {
     /// process costs a new one for each replay.
     shrink_for: Io.Duration = .fromSeconds(60),
     /// How long the test may take from its start to this `check`, and from one
-    /// case to the next.
+    /// case to the next; and how long past `limit` a panic may print its trace.
     start: Io.Duration = .fromSeconds(60),
 };
 
@@ -58,6 +58,8 @@ const directory = ".zig-cache/shakedown/isolated";
 const stamp: u64 = 0x5348_414b_4544_4f31;
 /// The most of a child's standard error a report shows.
 const most_said = 64 * 1024;
+/// How long a killed child's output may take to end.
+const drain: Io.Duration = .fromSeconds(2);
 /// The longest message a test runner may send: the names of its tests.
 const most_message = 64 * 1024 * 1024;
 
@@ -240,7 +242,7 @@ pub fn role(gpa: Allocator, isolation: Isolation) Allocator.Error!Role {
     };
     defer gpa.free(path);
     hand = .{ .view = openView(path) catch return .{ .child = null }, .storage = .init(&.{}) };
-    if (std.Thread.spawn(.{}, guard, .{ hand.?.view.shared, isolation.limit })) |thread| {
+    if (std.Thread.spawn(.{}, guard, .{ hand.?.view.shared, isolation })) |thread| {
         thread.detach();
     } else |_| {} // the parent still ends a case that hangs
     return .{ .child = &hand.? };
@@ -259,19 +261,22 @@ fn openView(path: []const u8) !View {
     return .of(map.memory, shared.capacity);
 }
 
-/// Ends the process once a case has run for twice its limit: the parent ends it
-/// at the limit, unless the parent is gone.
-fn guard(shared: *Shared, limit: Io.Duration) void {
+/// Ends the process once a case has run for longer than the parent lets one:
+/// the parent is gone then.
+fn guard(shared: *Shared, isolation: Isolation) void {
     const io = Io.Threaded.global_single_threaded.io();
-    const wait: Io.Clock.Duration = .{ .raw = limit, .clock = .awake };
+    const wait: Io.Clock.Duration = .{ .raw = isolation.limit, .clock = .awake };
+    const most = 2 * isolation.limit.nanoseconds + isolation.start.nanoseconds;
     var before = shared.begun.load(.acquire);
-    var stood: u2 = 0;
+    var since = Io.Clock.awake.now(io);
     while (true) {
         wait.sleep(io) catch {}; // this thread is never canceled
-        const now = shared.begun.load(.acquire);
-        stood = if (now == before and shared.running.load(.acquire) == .yes) stood + 1 else 0;
-        if (stood == 2) std.process.abort();
-        before = now;
+        const begun = shared.begun.load(.acquire);
+        const now = Io.Clock.awake.now(io);
+        if (begun != before or shared.running.load(.acquire) != .yes) {
+            before = begun;
+            since = now;
+        } else if (since.durationTo(now).nanoseconds >= most) std.process.abort();
     }
 }
 
@@ -434,6 +439,8 @@ pub const Parent = struct {
                     const stood = since.durationTo(now).nanoseconds;
                     if (s.running.load(.acquire) == .yes) {
                         if (stood < p.isolation.limit.nanoseconds) continue;
+                        // A panic can take longer to print its trace than a case may run.
+                        if (stood < p.isolation.limit.nanoseconds + p.isolation.start.nanoseconds and try p.panicking()) continue;
                         // One that ended while something it started kept its
                         // output open died, and did not hang.
                         const term = p.end();
@@ -509,6 +516,13 @@ pub const Parent = struct {
         defer log.close(p.io);
         const size = (try log.stat(p.io)).size;
         return log.readPositionalAll(p.io, room, @max(@min(p.log_from, size), size -| room.len));
+    }
+
+    /// Whether the child has said that it panics.
+    fn panicking(p: *Parent) Allocator.Error!bool {
+        const text = try p.said(p.gpa);
+        defer p.gpa.free(text);
+        return panicLine(text).len > 0;
     }
 
     /// A hash of what the panic said, with each word that has a digit left out:
@@ -588,6 +602,12 @@ pub const Parent = struct {
         }
         // A group that is gone needs no signal, and its leader is still to be reaped.
         if (process.child.id) |id| std.posix.kill(-id, .KILL) catch {};
+        // A runner may keep the tests in one more process, which ends when it
+        // does: the output ends with the last that could write to the file.
+        const until = (Io.Timeout{ .duration = .{ .raw = drain, .clock = .awake } }).toDeadline(p.io);
+        while (process.reader.fill(4096, until)) |_| {
+            process.reader.reader(0).tossBuffered();
+        } else |_| {} // its end, or the wait's
         process.reader.deinit();
         return process.child.wait(p.io) catch {
             process.child.kill(p.io);
@@ -674,13 +694,19 @@ fn inFile(before: []const u8, file: []const u8) bool {
     return true;
 }
 
+/// What the first line of a panic or a fault says; empty where `text` has none.
+fn panicLine(text: []const u8) []const u8 {
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.find(u8, line, "panic: ")) |at| return line[at..];
+        if (std.mem.find(u8, line, " at address ")) |at| return line[0..at];
+    }
+    return "";
+}
+
 fn panicHash(text: []const u8) u64 {
     var hash: std.hash.Wyhash = .init(0);
-    var lines = std.mem.splitScalar(u8, text, '\n');
-    const line = while (lines.next()) |line| {
-        if (std.mem.find(u8, line, "panic: ")) |at| break line[at..];
-        if (std.mem.find(u8, line, " at address ")) |at| break line[0..at];
-    } else "";
+    const line = panicLine(text);
     var at: usize = 0;
     while (at < line.len) {
         var end = at;

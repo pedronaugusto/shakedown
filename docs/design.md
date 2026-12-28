@@ -795,14 +795,18 @@ since a length or an address in it changes as the case shrinks; or a hang.
 **A hang is told by a limit the caller gives**, `Isolation.limit`, and has no
 default: only the test's author knows a slow case from a stuck one. It is one
 case's time on the monotonic clock. The parent watches a counter that each case
-raises, and kills the child when one stays past the limit.
+raises, and kills the child when one stays past the limit. A case that has begun
+to panic is given longer: printing a trace can take more than a case may.
 
 **Nothing is left waiting or behind.** Every wait of the parent has an end. On
 POSIX the child leads a process group of its own and the group is killed with
 SIGKILL and the child reaped, so what a case started dies too, unless it left the
 group; on Windows the child alone is ended. A parent that dies first closes the
 child's standard input, which ends it between requests, and a thread of the
-child ends it when a case has run for twice the limit.
+child ends it when a case has run for longer than a parent would let it. A test
+runner may itself keep the tests in one more process and take its ending, so
+after a kill the parent also waits, two seconds at most, for the child's output to
+end: until then something may still write to the file they share.
 
 **Where it cannot be done** the cases run in this process as without the
 option, and a panic prints its tape as it always has: a system without processes,
