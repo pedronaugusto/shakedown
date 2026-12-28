@@ -98,7 +98,7 @@ fn alignMiddle(gpa: Allocator, lines: *std.ArrayList(Line), a: []const []const u
     var i = head;
     var j = head;
     const wide = b.len - head + 1;
-    const cells = std.math.mul(usize, a.len - head + 1, wide) catch most_cells + 1;
+    const cells = std.math.mul(usize, a.len - head + 1, wide) catch (most_cells + 1);
     if (i < a.len and j < b.len and cells <= most_cells) {
         // `common[row * wide + column]`: the most lines the rests from there share.
         const common = try gpa.alloc(u32, cells);

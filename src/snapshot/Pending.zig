@@ -60,7 +60,8 @@ pub fn keep(gpa: Allocator, io: Io, dir: Io.Dir, src: std.lang.SourceLocation, e
 
 /// Nothing waits at `src` any more.
 pub fn forget(io: Io, dir: Io.Dir, src: std.lang.SourceLocation) void {
-    dir.deleteFile(io, &path(src)) catch {}; // most often there is none
+    // glint-ignore: Z026 -- most often there is no file; one that stays is listed as waiting until the test runs again
+    dir.deleteFile(io, &path(src)) catch {};
 }
 
 fn write(p: Pending, w: *Io.Writer) Io.Writer.Error!void {

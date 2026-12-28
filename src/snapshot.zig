@@ -13,6 +13,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
+const aegis = @import("aegis");
 const check = @import("check.zig");
 const Pattern = @import("Pattern.zig");
 const diff = @import("snapshot/diff.zig");
@@ -57,7 +58,7 @@ pub fn text(gpa: Allocator, src: std.lang.SourceLocation, expected: []const u8, 
     const ci = try check.environment(gpa, "CI");
     defer if (ci) |set| gpa.free(set);
     // Outside a test there is no environment to read and nobody to accept.
-    const place: ?Place = if (builtin.is_test) .{ .io = std.testing.io, .dir = .cwd(), .ci = isSet(ci) } else null;
+    const place: ?Place = if (builtin.is_test) .{ .io = std.testing.io, .dir = .of(.cwd()), .ci = isSet(ci) } else null;
     settle(gpa, place, &report, src, expected, got, options) catch |err| {
         if (err == error.SnapshotChanged) check.say(report.written());
         return err;
@@ -75,7 +76,7 @@ pub fn value(gpa: Allocator, src: std.lang.SourceLocation, expected: []const u8,
 }
 
 /// Where a changed snapshot is written down.
-const Place = struct { io: Io, dir: Io.Dir, ci: bool };
+const Place = struct { io: Io, dir: aegis.own.Unowned(Io.Dir), ci: bool };
 
 /// Whether a variable is there and does not say no.
 fn isSet(variable: ?[]const u8) bool {
@@ -90,7 +91,7 @@ fn settle(gpa: Allocator, place: ?Place, report: *Io.Writer.Allocating, src: std
     const have = try settled(gpa, got, options);
     defer gpa.free(have);
     if (std.mem.eql(u8, want, have)) {
-        if (place) |p| if (!p.ci) Pending.forget(p.io, p.dir, src);
+        if (place) |p| if (!p.ci) Pending.forget(p.io, p.dir.get(), src);
         return;
     }
     const w = &report.writer;
@@ -98,7 +99,7 @@ fn settle(gpa: Allocator, place: ?Place, report: *Io.Writer.Allocating, src: std
     diff.write(gpa, w, want, have) catch return error.OutOfMemory;
     const p = place orelse return error.SnapshotChanged;
     if (p.ci) return error.SnapshotChanged;
-    const kept = if (Pending.keep(gpa, p.io, p.dir, src, expected, have)) true else |err| switch (err) {
+    const kept = if (Pending.keep(gpa, p.io, p.dir.get(), src, expected, have)) true else |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => false,
     };
@@ -202,7 +203,7 @@ test "a value is compared as ZON" {
 fn settleIn(dir: Io.Dir, ci: bool, src: std.lang.SourceLocation, expected: []const u8, got: []const u8) ![]u8 {
     var report: Io.Writer.Allocating = .init(t.allocator);
     defer report.deinit();
-    settle(t.allocator, .{ .io = t.io, .dir = dir, .ci = ci }, &report, src, expected, got, .{}) catch |err| {
+    settle(t.allocator, .{ .io = t.io, .dir = .of(dir), .ci = ci }, &report, src, expected, got, .{}) catch |err| {
         if (err != error.SnapshotChanged) return err;
         return report.toOwnedSlice();
     };
@@ -211,7 +212,6 @@ fn settleIn(dir: Io.Dir, ci: bool, src: std.lang.SourceLocation, expected: []con
 }
 
 test "a changed value waits to be accepted until the test passes, and on CI does not" {
-    const own = @import("aegis").own;
     const io = t.io;
     var tmp = t.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -228,7 +228,7 @@ test "a changed value waits to be accepted until the test passes, and on CI does
     var waiting = try tmp.dir.openDir(io, Pending.directory, .{ .iterate = true });
     defer waiting.close(io);
     var files = waiting.iterate();
-    const bytes = try own.readFile(io, waiting, (try files.next(io)).?.name, t.allocator, .literal("1MiB"));
+    const bytes = try aegis.own.readFile(io, waiting, (try files.next(io)).?.name, t.allocator, .literal("1MiB"));
     defer t.allocator.free(bytes);
     const pending = try Pending.parse(bytes);
     try t.expectEqualStrings("old", pending.expected);
@@ -250,7 +250,7 @@ test "memory running out is said, and leaves nothing behind" {
         fn run(gpa: Allocator, dir: Io.Dir) !void {
             var report: Io.Writer.Allocating = .init(gpa);
             defer report.deinit();
-            settle(gpa, .{ .io = t.io, .dir = dir, .ci = false }, &report, @src(), "a\nb", "a\nc", .{ .vary = &.{.{ .name = "n", .what = .{ .text = "c" } }} }) catch |err| {
+            settle(gpa, .{ .io = t.io, .dir = .of(dir), .ci = false }, &report, @src(), "a\nb", "a\nc", .{ .vary = &.{.{ .name = "n", .what = .{ .text = "c" } }} }) catch |err| {
                 if (err != error.SnapshotChanged) return err;
             };
         }

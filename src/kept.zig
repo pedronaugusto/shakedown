@@ -89,13 +89,15 @@ pub fn add(gpa: Allocator, io: Io, dir: Io.Dir, place: Place, choices: []const u
     defer text.deinit();
     writeAll(&text.writer, place, choices, before.list.items) catch return error.OutOfMemory;
     var buffer: [directory.len + 17]u8 = undefined;
-    cache.replace(io, dir, place.path(&buffer), text.written()) catch return; // nothing is kept where the cache cannot be written
+    // glint-ignore: Z026 -- nothing is kept where the cache cannot be written, and the run reports its failure all the same
+    cache.replace(io, dir, place.path(&buffer), text.written()) catch return;
 }
 
 /// Keeps nothing for `place` any more.
 pub fn forget(io: Io, dir: Io.Dir, place: Place) void {
     var buffer: [directory.len + 17]u8 = undefined;
-    dir.deleteFile(io, place.path(&buffer)) catch {}; // one that is not there is forgotten
+    // glint-ignore: Z026 -- most often there is no file; the tapes of one that stays are tried again on the next run
+    dir.deleteFile(io, place.path(&buffer)) catch {};
 }
 
 fn writeAll(w: *Io.Writer, place: Place, newest: []const u64, before: []const []const u64) Io.Writer.Error!void {

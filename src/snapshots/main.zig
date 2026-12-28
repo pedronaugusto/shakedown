@@ -233,7 +233,7 @@ test "the arguments: one action, and a value for each other flag" {
 /// embedded, all waiting.
 const Package = struct {
     arena: std.heap.ArenaAllocator,
-    tmp: std.testing.TmpDir,
+    tmp: aegis.own.OwnedIo(std.testing.TmpDir, cleanTmp),
 
     const source =
         \\test "x" {
@@ -246,34 +246,40 @@ const Package = struct {
 
     fn init() !Package {
         const io = std.testing.io;
-        var p: Package = .{ .arena = .init(std.testing.allocator), .tmp = std.testing.tmpDir(.{ .iterate = true }) };
-        errdefer p.deinit();
-        try p.tmp.dir.createDirPath(io, "src/net");
-        try p.tmp.dir.writeFile(io, .{ .sub_path = "src/net/x.zig", .data = source });
-        try p.tmp.dir.writeFile(io, .{ .sub_path = "src/net/three.txt", .data = "three" });
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        errdefer arena.deinit();
+        var tmp = std.testing.tmpDir(.{ .iterate = true });
+        errdefer tmp.cleanup();
+        try tmp.dir.createDirPath(io, "src/net");
+        try tmp.dir.writeFile(io, .{ .sub_path = "src/net/x.zig", .data = source });
+        try tmp.dir.writeFile(io, .{ .sub_path = "src/net/three.txt", .data = "three" });
         for ([_][2][]const u8{ .{ "one", "1\n1" }, .{ "two", "2" }, .{ "three", "3" } }, 2..) |texts, line| {
-            try Pending.keep(p.arena.allocator(), io, p.tmp.dir, .{ .module = "root", .file = "net/x.zig", .fn_name = "test.x", .line = @intCast(line), .column = 14 }, texts[0], texts[1]);
+            try Pending.keep(arena.allocator(), io, tmp.dir, .{ .module = "root", .file = "net/x.zig", .fn_name = "test.x", .line = @intCast(line), .column = 14 }, texts[0], texts[1]);
         }
-        return p;
+        return .{ .arena = arena, .tmp = .init(tmp) };
     }
 
     fn deinit(p: *Package) void {
-        p.tmp.cleanup();
+        p.tmp.deinit(std.testing.io);
         p.arena.deinit();
+    }
+
+    fn cleanTmp(tmp: *std.testing.TmpDir, _: Io) void {
+        tmp.cleanup();
     }
 
     /// Runs the program on the package: its exit code and what it said.
     fn go(p: *Package, options: Options) !struct { u8, []const u8 } {
         const a = p.arena.allocator();
         var o = options;
-        o.package = try Io.Dir.path.join(a, &.{ ".zig-cache", "tmp", &p.tmp.sub_path });
+        o.package = try Io.Dir.path.join(a, &.{ ".zig-cache", "tmp", &p.tmp.borrow().sub_path });
         var out: Io.Writer.Allocating = .init(a);
         const code = try run(a, std.testing.io, &out.writer, o);
         return .{ code, out.written() };
     }
 
     fn file(p: *Package, path: []const u8) ![]const u8 {
-        return (try readIn(p.arena.allocator(), std.testing.io, p.tmp.dir, path)).?;
+        return (try readIn(p.arena.allocator(), std.testing.io, p.tmp.borrow().dir, path)).?;
     }
 };
 
@@ -312,7 +318,7 @@ test "accepting writes every value in its place, the embedded one in its file" {
 test "a source that changed since the test ran is left alone, and says so" {
     var p: Package = try .init();
     defer p.deinit();
-    try p.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "src/net/three.txt", .data = "mine" });
+    try p.tmp.borrow().dir.writeFile(std.testing.io, .{ .sub_path = "src/net/three.txt", .data = "mine" });
     const code, const said = try p.go(.{ .action = .accept, .only = "x.zig:4" });
     try expect.equal(1, code);
     try std.testing.expect(std.mem.find(u8, said, "not accepted") != null);
