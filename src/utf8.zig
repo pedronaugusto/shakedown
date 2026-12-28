@@ -58,7 +58,13 @@ pub fn first(text: []const u8) ?struct { scalar: u21, len: usize } {
     if (text.len == 0) return null;
     const len = std.unicode.utf8ByteSequenceLength(text[0]) catch return null;
     if (len > text.len) return null;
-    const scalar = std.unicode.utf8Decode(text[0..len]) catch return null;
+    const scalar: u21 = switch (len) {
+        1 => text[0],
+        2 => std.unicode.utf8Decode2(text[0..2].*) catch return null,
+        3 => std.unicode.utf8Decode3(text[0..3].*) catch return null,
+        4 => std.unicode.utf8Decode4(text[0..4].*) catch return null,
+        else => aegis.assert.never("a character of UTF-8 has one to four bytes"),
+    };
     return .{ .scalar = scalar, .len = len };
 }
 

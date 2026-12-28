@@ -21,7 +21,6 @@
 //! back, so what it costs is bounded by the pattern and its longest text.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const aegis = @import("aegis");
 const Source = @import("Source.zig");
 const utf8 = @import("utf8.zig");
 const expect = @import("expect.zig");
@@ -342,10 +341,10 @@ const Parser = struct {
             't' => '\t',
             'r' => '\r',
             'a'...'m', 'o'...'q', 's', 'u'...'z', 'A'...'Z', '0'...'9' => return p.refuse("this escape is none of a pattern's"),
-            else => return &.{p.literal()},
+            else => return comptime &.{p.literal()},
         };
         p.at += 1;
-        return &.{.{ .first = scalar, .last = scalar }};
+        return comptime &.{.{ .first = scalar, .last = scalar }};
     }
 
     fn class(p: *Parser) Error!Node {
@@ -375,13 +374,13 @@ const Parser = struct {
     /// The characters from one to another. Between U+D7FF and U+E000 there are
     /// none: what lies there is UTF-16's.
     fn scalars(from: u21, to: u21) []const Range {
-        if (from > 0xd7ff or to < 0xe000) return &.{.{ .first = from, .last = to }};
-        return &.{ .{ .first = from, .last = 0xd7ff }, .{ .first = 0xe000, .last = to } };
+        if (from > 0xd7ff or to < 0xe000) return comptime &.{.{ .first = from, .last = to }};
+        return comptime &.{ .{ .first = from, .last = 0xd7ff }, .{ .first = 0xe000, .last = to } };
     }
 
     fn member(p: *Parser) Error![]const Range {
         if (p.take('\\')) return p.escaped();
-        return &.{p.literal()};
+        return comptime &.{p.literal()};
     }
 
     /// `node`, repeated as what follows it says.
@@ -401,7 +400,7 @@ const Parser = struct {
         if (times.max == 0) return p.refuse("it repeats nothing at most");
         if (node.longest() == 0) return p.refuse("it repeats an empty text");
         const of = node;
-        return .{ .repeat = .{ .of = &of, .times = times } };
+        return comptime .{ .repeat = .{ .of = &of, .times = times } };
     }
 
     /// The least and the most of `{m}` or `{m,n}`, `at` left on the `}`.
