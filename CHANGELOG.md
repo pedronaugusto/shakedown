@@ -8,6 +8,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- A `Machine` driver that declares `invariant(driver, io, state)` has it called before the first command and after each whose postcondition held.
 - `Sim.Net.partitionOneWay` cuts what some nodes send to others and leaves what they send back.
 - `gen.sliceAlloc`, a list whose elements allocate; `gen.distinct` and `gen.map`, whose values and keys stay distinct however a tape is shrunk; `gen.shuffle`, `gen.subset`, `gen.floatRange`, `gen.stringOf` (text in an alphabet of the caller's), and `gen.anyWith`, `gen.any` with some fields drawn by the test's own functions.
 

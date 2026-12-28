@@ -10,6 +10,9 @@ const Source = @import("Source.zig");
 /// use a Case arena, or a caller-owned arena cleaned up even on generator error.
 /// Driver declares Error and run(io, command) Error!Response. The caller owns
 /// driver setup, cleanup and any response storage, including on failure.
+/// A driver that also declares invariant(driver, io, state) Error!void has it
+/// called before the first command and after each whose postcondition held, with
+/// the model's state then: what must be true of the real system at every step.
 pub fn Machine(comptime Model: type) type {
     return struct {
         const Self = @This();
@@ -29,7 +32,7 @@ pub fn Machine(comptime Model: type) type {
         /// Successful transitions, including earlier calls on this machine.
         completed: u64 = 0,
         /// Executed commands written by the most recent call, including a
-        /// command whose postcondition failed. The state stays at its predecessor.
+        /// command whose postcondition or invariant failed. The state stays at its predecessor.
         recorded: usize = 0,
 
         pub fn init(initial: Model.State) Self {
@@ -43,6 +46,8 @@ pub fn Machine(comptime Model: type) type {
         /// never a successful truncated trace. No storage is allocated here.
         pub fn run(self: *Self, io: std.Io, gpa: std.mem.Allocator, source: *Source, driver: anytype, options: Options) (Error || Model.GenerateError || @TypeOf(driver.*).Error)!void {
             self.recorded = 0;
+            try inspect(io, driver, self.state);
+            if (source.overrun()) return error.Unsatisfiable;
             var count: u32 = 0;
             while (true) {
                 try io.checkCancel();
@@ -86,6 +91,7 @@ pub fn Machine(comptime Model: type) type {
                 if (!Model.precondition(state, command)) return error.InvalidTrace;
                 state = Model.transition(state, command);
             }
+            try inspect(io, driver, self.state);
             for (commands) |command| try self.execute(io, driver, command, options.trace);
         }
 
@@ -97,8 +103,13 @@ pub fn Machine(comptime Model: type) type {
             self.recorded += 1;
             const after = Model.transition(self.state, command);
             if (!Model.postcondition(self.state, command, response, after)) return error.PostconditionFailed;
+            try inspect(io, driver, after);
             self.state = after;
             self.completed += 1;
+        }
+
+        fn inspect(io: std.Io, driver: anytype, state: Model.State) @TypeOf(driver.*).Error!void {
+            if (comptime @hasDecl(@TypeOf(driver.*), "invariant")) try driver.invariant(io, state);
         }
     };
 }

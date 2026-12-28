@@ -1011,7 +1011,10 @@ inside `check` so inputs, commands and simulated schedules share replay and
 shrinking. The caller creates and cleans up a fresh driver per case. The model
 declares `State`, `Command`, `Response`, `GenerateError`,
 `generate(gpa, source, state)`, `precondition`, `transition`
-and `postcondition`; a driver declares `Error` and `run(io, command)`.
+and `postcondition`; a driver declares `Error` and `run(io, command)`. One that
+also declares `invariant(io, state)` has it called before the first command and
+after each: what must hold of the real system at every step, whether or not a
+response shows it.
 
 `Machine.replay` validates an explicit command trace before side effects. An
 invalid shrink candidate returns `InvalidTrace`; a property can translate this

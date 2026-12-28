@@ -101,6 +101,65 @@ test "B6 Machine deterministic tape replay and explicit generation exhaustion" {
     try expect.equal(@as(u64, 0), machine.completed);
 }
 
+/// A stack whose own count drifts from the model's once it is `drifts` deep,
+/// which no response shows.
+const Watched = struct {
+    pub const Error = error{Drifted};
+    inner: StackDriver = .{},
+    drifts: u8,
+    looked: u32 = 0,
+    pub fn run(self: *Watched, io: std.Io, command: Stack.Command) Error!u8 {
+        return self.inner.run(io, command) catch return error.Drifted;
+    }
+    pub fn invariant(self: *Watched, _: std.Io, state: Stack.State) Error!void {
+        self.looked += 1;
+        if (state >= self.drifts) return error.Drifted;
+    }
+};
+
+test "Machine asks a driver's invariant before the first command and after each" {
+    var machine: Sm = .init(0);
+    var held: Watched = .{ .drifts = 9 };
+    try machine.replay(t.io, &held, &.{ .push, .push, .pop }, .{});
+    try expect.equal(4, held.looked);
+    machine = .init(0);
+    var broken: Watched = .{ .drifts = 2 };
+    try expect.failure(error.Drifted, machine.replay(t.io, &broken, &.{ .push, .push, .pop }, .{}));
+    // The second push ran and answered as the model says; the state stays before it.
+    try expect.equal(3, broken.looked);
+    try expect.equal(2, broken.inner.calls);
+    try expect.equal(2, machine.recorded);
+    try expect.equal(1, machine.completed);
+    try expect.equal(1, machine.state);
+    // One that is wrong from the start runs no command.
+    machine = .init(0);
+    var never: Watched = .{ .drifts = 0 };
+    try expect.failure(error.Drifted, machine.replay(t.io, &never, &.{.push}, .{}));
+    try expect.equal(0, never.inner.calls);
+}
+
+fn driftsAtTwo(_: void, c: *sd.Case) !void {
+    var driver: Watched = .{ .drifts = 2 };
+    var machine: Sm = .init(0);
+    machine.run(t.io, c.gpa, c.source, &driver, .{ .average_commands = 8, .max_commands = 128 }) catch |err| switch (err) {
+        error.LimitExceeded => return error.Unsatisfiable,
+        else => return err,
+    };
+}
+
+test "Machine a broken invariant shrinks to the commands that break it" {
+    var report: sd.CheckReport = undefined;
+    try expect.failure(error.PropertyFailed, sd.check(t.allocator, {}, driftsAtTwo, .{ .seed = 1, .diagnostics = &report, .fuzz = false }));
+    defer report.deinit();
+    try expect.equal(error.Drifted, report.err);
+    var source = try sd.Source.init(t.allocator, .{ .replay = report.tape });
+    defer source.deinit();
+    var driver: Watched = .{ .drifts = 2 };
+    var machine: Sm = .init(0);
+    try expect.failure(error.Drifted, machine.run(t.io, t.allocator, &source, &driver, .{}));
+    try expect.equal(2, driver.inner.calls);
+}
+
 const Shrinking = struct {
     calls: u32 = 0,
     fn body(self: *Shrinking, c: *sd.Case) !void {
