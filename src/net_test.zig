@@ -1193,6 +1193,50 @@ test "Net the end of a stream crosses the link as its bytes do" {
     }.run);
 }
 
+test "Net a partition in one direction loses what goes that way and brings what comes back" {
+    try Linked.run(struct {
+        fn run(s: *Sim, a: *Sim.Node, b: *Sim.Node) !void {
+            const l = try Linked.on(s, a, b, .{});
+            var buf: [4]u8 = undefined;
+            s.net().partitionOneWay(&.{a}, &.{b});
+            try expect.equal(4, try write(a.io(), l.client, "lost"));
+            try expect.equal(4, try write(b.io(), l.peer, "back"));
+            try expect.equal(4, try readSoon(a.io(), l.client, &buf));
+            try t.expectEqualStrings("back", &buf);
+            try expect.failure(error.Timeout, readSoon(b.io(), l.peer, &buf));
+            // Healed before it expired, what was sent arrives.
+            s.net().heal();
+            try expect.equal(4, try readSoon(b.io(), l.peer, &buf));
+            try t.expectEqualStrings("lost", &buf);
+            // Left cut, the stream runs out of time a minute after the write, on both sides.
+            s.net().partitionOneWay(&.{a}, &.{b});
+            const at = s.now(.awake).nanoseconds;
+            try expect.equal(1, try write(a.io(), l.client, "x"));
+            try expect.failure(error.ConnectionTimedOut, read(b.io(), l.peer, &buf));
+            try expect.equal(60_000_000_000, s.now(.awake).nanoseconds - at);
+            try expect.failure(error.ConnectionTimedOut, read(a.io(), l.client, &buf));
+        }
+    }.run);
+}
+
+test "Net a connect times out across a cut in either direction" {
+    try Linked.run(struct {
+        fn run(s: *Sim, a: *Sim.Node, b: *Sim.Node) !void {
+            const address = try Io.net.IpAddress.parseIp4("10.6.0.2", 80);
+            var server = try address.listen(b.io(), .{});
+            defer server.deinit(b.io());
+            for ([_][2]*Sim.Node{ .{ a, b }, .{ b, a } }) |cut| {
+                s.net().partitionOneWay(&.{cut[0]}, &.{cut[1]});
+                try expect.failure(error.Timeout, address.connect(a.io(), .{ .mode = .stream, .timeout = timeout(std.time.ns_per_s) }));
+                s.net().heal();
+                const client = try address.connect(a.io(), .{ .mode = .stream });
+                client.close(a.io());
+                (try server.accept(b.io())).close(b.io());
+            }
+        }
+    }.run);
+}
+
 test "Net a reset and a killed node's word cross the link too" {
     try Linked.run(struct {
         fn run(s: *Sim, a: *Sim.Node, b: *Sim.Node) !void {

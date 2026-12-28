@@ -23,6 +23,15 @@ pub fn partition(n: *Net, a: []const *Node, b: []const *Node) void {
     for (a) |left| for (b) |right| n.core.network.status(n.id(left), n.id(right), null, true);
     n.changed();
 }
+/// Cuts what each node of `from` sends to each of `to`, and leaves what they
+/// send back: a link that fails in one direction. A connect between them times
+/// out from either side, since its asking or its answer is lost; bytes already
+/// streaming the open way arrive, their acknowledgements not being modeled.
+/// `heal` ends it as it ends a partition.
+pub fn partitionOneWay(n: *Net, from: []const *Node, to: []const *Node) void {
+    for (from) |sender| for (to) |receiver| n.core.network.cutOneWay(n.id(sender), n.id(receiver));
+    n.changed();
+}
 pub fn heal(n: *Net) void {
     const count = n.core.network.node_count;
     var a: u32 = 0;

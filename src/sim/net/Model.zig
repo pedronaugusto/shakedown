@@ -269,6 +269,15 @@ pub fn status(m: *Model, a: NodeId, b: NodeId, held: ?bool, partitioned: ?bool) 
         if (held) |v| s.held = v;
         if (partitioned) |v| s.partitioned = v;
     }
+    m.relinked();
+}
+/// Cuts what `from` sends to `to`, and not what `to` sends back.
+pub fn cutOneWay(m: *Model, from: NodeId, to: NodeId) void {
+    m.links.getPtr(key(from, to)).?.partitioned = true;
+    m.relinked();
+}
+/// A link's holds or partitions changed: what is under way goes by them.
+fn relinked(m: *Model) void {
     for (m.queue.items) |p| m.adjust(p);
     m.requeue();
     m.change +%= 1;
@@ -305,11 +314,18 @@ fn unqueue(m: *Model, handle: Handle, comptime goes: fn (*const Packet, Handle) 
 fn adjust(m: *Model, p: *Packet) void {
     if (m.sockets.get(p.to)) |s| if (s.local) return;
     const state = m.links.getPtr(key(p.a, p.b)).?;
-    const blocked = state.held and !state.partitioned;
+    const cut = m.isCut(p.a, p.b, p.kind);
+    const blocked = state.held and !cut;
     // What was held is under way from when it is let go.
     if (p.blocked and !blocked) p.born = @max(p.born, m.now);
     p.blocked = blocked;
-    p.at = if (blocked) std.math.maxInt(i64) else @max(m.now, if (state.partitioned) p.born +| expiry else p.delivery);
+    p.at = if (blocked) std.math.maxInt(i64) else @max(m.now, if (cut) p.born +| expiry else p.delivery);
+}
+/// Whether what goes from `a` to `b` is lost to a partition. A handshake goes
+/// both ways, asking and answering, so a cut in either loses it.
+fn isCut(m: *const Model, a: NodeId, b: NodeId, kind: @FieldType(Packet, "kind")) bool {
+    if (m.links.getPtr(key(a, b)).?.partitioned) return true;
+    return kind == .handshake and m.links.getPtr(key(b, a)).?.partitioned;
 }
 fn draw(m: *Model, max: u64) u64 {
     return m.draw_fn.?(m.drawn_by.?, max);
@@ -613,7 +629,7 @@ fn connectFrom(m: *Model, node: NodeId, destination: NodeId, to: union(enum) { a
         delay +|= again;
     }
     p.* = .{ .from = endpoints[0].handle, .to = endpoints[1].handle, .source = endpoints[0].address, .a = node, .b = destination, .kind = .handshake, .at = m.now +| delay, .born = m.now, .delivery = m.now +| delay, .lost = again >= expiry, .seq = m.sequence, .data = p.data };
-    if (!local and (state.held or state.partitioned)) m.adjust(p);
+    if (!local and (state.held or m.isCut(node, destination, .handshake))) m.adjust(p);
     try m.queue.push(m.gpa, p); // packet reserved the capacity
     m.change +%= 1;
     return endpoints[0];
@@ -966,10 +982,10 @@ pub fn pump(m: *Model) void {
             m.recycle(p);
             continue;
         };
-        const state = m.links.getPtr(key(p.a, p.b)).?;
+        const cut = m.isCut(p.a, p.b, p.kind);
         const from = p.from;
         const kind = p.kind;
-        const kept = m.arrive(s, p, !s.local and (state.partitioned or p.lost));
+        const kept = m.arrive(s, p, !s.local and (cut or p.lost));
         if (!kept) m.recycle(p);
         // A connection that is over has no one to wait for: an end nobody
         // accepted leaves its queue, and one its owner closed is let go.

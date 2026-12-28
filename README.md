@@ -889,7 +889,9 @@ IPv4 receivers on the destination port; subnet-directed broadcast is not modeled
 Unsupported protocols and socket modes return their named Io errors.
 
 `partition` queues packets until healing or a 60-second virtual expiry, which
-leaves streams timed out. `hold` queues without expiry and `release` resumes
+leaves streams timed out. `partitionOneWay(from, to)` cuts one direction: what
+`from` sends is lost and what `to` sends arrives, and a connect times out from
+either side. `heal` ends both. `hold` queues without expiry and `release` resumes
 pending delivery. `resetConnections` and `node.kill()` reset streams. A close
 is TCP's: a stream that read all it was sent closes in order, its peer reading
 what was sent and then the end of the stream (a write to it then resets the
