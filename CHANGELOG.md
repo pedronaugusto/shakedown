@@ -8,6 +8,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `Machine.concurrently` draws commands, runs them at once in several tasks and fails with `error.NotLinearizable` when no order of them explains their responses; `Machine.replayConcurrently` runs commands given, for `explore` to run in every schedule.
 - `linearizable.check` orders each key's part of a history by itself for a model that declares `key(input)`, and places or leaves out operations that never answered for one that declares `unanswered(state, input)`.
 - `CheckOptions.shares` (`Share`): the least percentage of passing cases that must reach a label of `Case.reached`; a smaller one fails the run as `error.ShareTooSmall`, and `SHAKEDOWN_SHARES=1` prints them for a run that passes.
 - `CheckOptions.max_failures` lets a run go on past a failure and report several distinct ones, the others in `CheckReport.more`.

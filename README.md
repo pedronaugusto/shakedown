@@ -1126,9 +1126,24 @@ into `Unsatisfiable` to discard it. Generation retries invalid commands within
 insufficient coverage. Optional caller-owned trace storage retains executed
 commands and responses, including a postcondition failure. Model state advances
 only on success. Model values and retained responses borrow immutable data; the
-caller owns their lifetimes. No allocations occur in Machine itself. Generation receives an explicit
+caller owns their lifetimes. `run` and `replay` allocate nothing themselves. Generation receives an explicit
 allocator and propagates its declared errors; use `case.gpa` or a caller-owned
 arena for command arguments, cleaning up the arena on every outcome.
+
+`machine.concurrently(io, gpa, source, &driver, .{})` asks the same of commands
+run at once: it draws up to `max_commands`, divides them among `branches` tasks,
+and fails with `NotLinearizable` when no order of them, true to which ended before
+which began, gives the responses they had. The model is the one `run` uses. It
+draws only commands every order allows, and it is the last thing asked of a
+machine in a case. In a `Case.sim` under `check` each case is one schedule. To look
+at every schedule of a few commands, name them, under `explore`:
+
+```zig
+fn addsAndTakes(io: Io, gpa: Allocator, driver: *Driver) !void {
+    var machine: shakedown.Machine(Model) = .init(0);
+    try machine.replayConcurrently(io, gpa, driver, &.{ &.{ .add, .take }, &.{.add} }, .{});
+}
+```
 
 `linearizable.Operation(Input, Output)` records invocation, input and optional
 response timestamp/output. `linearizable.check(io, gpa, Model, initial, history,
