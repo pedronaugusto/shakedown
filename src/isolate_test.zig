@@ -107,6 +107,14 @@ test "what the test does after its check in that process is not in the report, a
     try t.expect(std.mem.find(u8, report.text, "is answered") == null);
 }
 
+test "a limit may be the longest a duration holds" {
+    if (!isolate.supported) return error.SkipZigTest;
+    var report: sd.CheckReport = undefined;
+    try expect.failure(error.PropertyFailed, sd.check(t.allocator, {}, failsTwoWays, .{ .regressions = &.{"384"}, .cases = 0, .src = @src(), .isolate = .{ .limit = .max, .shrink_for = .max, .start = .max }, .diagnostics = &report, .fuzz = false }));
+    defer report.deinit();
+    try expect.equal(501, try minimal(&report));
+}
+
 fn holds(_: void, c: *sd.Case) !void {
     if (gen.intRange(c.source, u32, 0, 1000) > 1000) return error.OutOfRange;
 }

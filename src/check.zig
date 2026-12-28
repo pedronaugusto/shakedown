@@ -411,7 +411,7 @@ fn isolated(given: Allocator, options: CheckOptions, isolation: isolate.Isolatio
     }
     const origin = try given.dupe(u8, child.origin());
     defer given.free(origin);
-    var again: Again = .{ .child = &child, .first = first, .until = std.Io.Clock.awake.now(std.testing.io).addDuration(isolation.shrink_for) };
+    var again: Again = .{ .child = &child, .first = first, .until = std.Io.Clock.awake.now(std.testing.io).addDuration(child.isolation.shrink_for) };
     const result = try shrinker.shrink(given, try child.tape(), .{ .ctx = &again, .run = Again.run }, options.max_shrink_runs);
     defer given.free(result.choices);
     const last = try child.ask(.report, result.choices);

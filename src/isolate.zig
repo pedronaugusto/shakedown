@@ -36,6 +36,18 @@ pub const Isolation = struct {
     /// How long the test may take from its start to this `check`, and from one
     /// case to the next; and how long past `limit` a panic may print its trace.
     start: Io.Duration = .fromSeconds(60),
+
+    /// The same with every time one that sums and waits can be made of: a case
+    /// has a millisecond at least, and ten years are as good as no end.
+    fn waited(i: Isolation) Isolation {
+        const least = std.time.ns_per_ms;
+        const most = 3650 * std.time.ns_per_day;
+        return .{
+            .limit = .fromNanoseconds(std.math.clamp(i.limit.nanoseconds, least, most)),
+            .shrink_for = .fromNanoseconds(std.math.clamp(i.shrink_for.nanoseconds, 0, most)),
+            .start = .fromNanoseconds(std.math.clamp(i.start.nanoseconds, least, most)),
+        };
+    }
 };
 
 /// Whether the test runner has a server mode to be started in: the simple one,
@@ -261,7 +273,7 @@ pub fn role(gpa: Allocator, isolation: Isolation) Allocator.Error!Role {
     };
     defer gpa.free(path);
     hand = .{ .view = openView(path) catch return .{ .child = null }, .storage = .init(&.{}) };
-    if (std.Thread.spawn(.{}, guard, .{ hand.?.view.shared, isolation })) |thread| {
+    if (std.Thread.spawn(.{}, guard, .{ hand.?.view.shared, isolation.waited() })) |thread| {
         thread.detach();
     } else |_| {} // the parent still ends a case that hangs
     return .{ .child = &hand.? };
@@ -402,7 +414,7 @@ pub const Parent = struct {
             .origin_len = 0,
             .origin = @splat(0),
         };
-        p.* = .{ .gpa = gpa, .io = io, .src = src, .isolation = isolation, .dir = dir, .names = names, .path = path, .file = file, .map = map, .view = view };
+        p.* = .{ .gpa = gpa, .io = io, .src = src, .isolation = isolation.waited(), .dir = dir, .names = names, .path = path, .file = file, .map = map, .view = view };
     }
 
     pub fn deinit(p: *Parent) void {
