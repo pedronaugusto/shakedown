@@ -123,6 +123,9 @@ const Shared = struct {
     answered: aegis.Atomic(RequestNumber),
     outcome: u32,
     err: u32,
+    /// How long a case may run before the child takes its parent for gone, in
+    /// nanoseconds: longer than this parent lets one.
+    gone_after: u64,
     begun: aegis.Atomic(CaseNumber),
     running: aegis.Atomic(Running),
     /// Where the case running came from, as the report says it.
@@ -265,7 +268,7 @@ pub const Role = union(enum) {
     child: ?*Hand,
 };
 
-pub fn role(gpa: Allocator, isolation: Isolation) Allocator.Error!Role {
+pub fn role(gpa: Allocator) Allocator.Error!Role {
     if (hand) |*h| return .{ .child = h };
     const path = std.testing.environ.getAlloc(gpa, variable) catch |err| switch (err) {
         error.OutOfMemory => |e| return e,
@@ -273,7 +276,7 @@ pub fn role(gpa: Allocator, isolation: Isolation) Allocator.Error!Role {
     };
     defer gpa.free(path);
     hand = .{ .view = openView(path) catch return .{ .child = null }, .storage = .init(&.{}) };
-    if (std.Thread.spawn(.{}, guard, .{ hand.?.view.shared, isolation.waited() })) |thread| {
+    if (std.Thread.spawn(.{}, guard, .{hand.?.view.shared})) |thread| {
         thread.detach();
     } else |_| {} // the parent still ends a case that hangs
     return .{ .child = &hand.? };
@@ -294,10 +297,10 @@ fn openView(path: []const u8) !View {
 
 /// Ends the process once a case has run for longer than the parent lets one:
 /// the parent is gone then.
-fn guard(shared: *Shared, isolation: Isolation) void {
+fn guard(shared: *const Shared) void {
     const io = Io.Threaded.global_single_threaded.io();
-    const wait: Io.Clock.Duration = .{ .raw = isolation.limit, .clock = .awake };
-    const most = 2 * isolation.limit.nanoseconds + isolation.start.nanoseconds;
+    const most = shared.gone_after;
+    const wait: Io.Clock.Duration = .{ .raw = .fromNanoseconds(most / 4), .clock = .awake };
     var before = shared.begun.load(.acquire);
     var since = Io.Clock.awake.now(io);
     while (true) {
@@ -378,8 +381,9 @@ pub const Parent = struct {
     cause: ?anyerror = null,
 
     /// `max_choices` is the property's, whose source records in the shared file.
-    pub fn init(p: *Parent, gpa: Allocator, src: std.lang.SourceLocation, isolation: Isolation, max_choices: u32) !void {
+    pub fn init(p: *Parent, gpa: Allocator, src: std.lang.SourceLocation, given: Isolation, max_choices: u32) !void {
         const io = std.testing.io;
+        const isolation = given.waited();
         const size = View.size(max_choices) orelse return error.TooManyChoices;
         const dir = try Io.Dir.cwd().createDirPathOpen(io, directory, .{});
         errdefer dir.close(io);
@@ -409,12 +413,13 @@ pub const Parent = struct {
             .answered = .init(.none),
             .outcome = 0,
             .err = 0,
+            .gone_after = @intCast(2 * isolation.limit.nanoseconds + isolation.start.nanoseconds), // safe: thirty years at most
             .begun = .init(@fromBackingInt(0)),
             .running = .init(.no),
             .origin_len = 0,
             .origin = @splat(0),
         };
-        p.* = .{ .gpa = gpa, .io = io, .src = src, .isolation = isolation.waited(), .dir = dir, .names = names, .path = path, .file = file, .map = map, .view = view };
+        p.* = .{ .gpa = gpa, .io = io, .src = src, .isolation = isolation, .dir = dir, .names = names, .path = path, .file = file, .map = map, .view = view };
     }
 
     pub fn deinit(p: *Parent) void {
@@ -826,6 +831,16 @@ test "what a request's process wrote ends where it answered that request" {
     try std.testing.expectEqualStrings("a note\n", beforeAnswer(log, 12).?);
     try std.testing.expect(beforeAnswer(log, 1) == null);
     try std.testing.expect(beforeAnswer("a note\nshakedown: request 12", 12) == null);
+}
+
+test "a child waits for its own parent's limit, whatever its test's other checks have" {
+    if (!supported) return error.SkipZigTest;
+    for ([_]i64{ 1, 100 }) |seconds| {
+        var p: Parent = undefined;
+        try p.init(std.testing.allocator, @src(), .{ .limit = .fromSeconds(seconds), .start = .fromSeconds(5) }, 16);
+        defer p.deinit();
+        try expect.equal(@as(u64, @intCast(2 * seconds + 5)) * std.time.ns_per_s, p.view.shared.gone_after);
+    }
 }
 
 test "the shared file's parts lie apart, each as large as it must be" {

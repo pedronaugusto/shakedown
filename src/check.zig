@@ -247,7 +247,7 @@ pub fn check(
     if (options.isolate) |isolation| {
         aegis.assert.invariant(options.src != null, "isolate needs src, the test's own @src()");
         aegis.assert.invariant(options.point_counts == null, "isolate gives no point_counts: they are counted in another process");
-        if (comptime isolate.supported) switch (try isolate.role(given, isolation)) {
+        if (comptime isolate.supported) switch (try isolate.role(given)) {
             .parent => return isolated(given, options, isolation, place.?),
             .child => |own| {
                 hand = own orelse return;
