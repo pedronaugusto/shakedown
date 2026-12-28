@@ -515,12 +515,11 @@ pub fn distinct(
     gpa: Allocator,
     options: SliceOptions,
 ) (DistinctError || Part(elem).Error)![]Part(elem).Value {
-    var held = try map(s, elem, nothing, gpa, options);
-    defer held.deinit(gpa);
-    const out = try gpa.alloc(Part(elem).Value, held.count());
-    // safe: a key of the type `[]u8` was put in the map as one; the map alone calls its bytes constant.
-    for (out, held.keys()) |*value, key| value.* = if (comptime Part(elem).Value == []u8) @constCast(key) else key;
-    return out;
+    var values: std.ArrayList(Part(elem).Value) = .empty;
+    errdefer values.deinit(gpa);
+    var held = try entries(s, elem, nothing, gpa, options, &values);
+    held.deinit(gpa);
+    return values.toOwnedSlice(gpa);
 }
 
 fn nothing(_: *Source) void {}
@@ -535,6 +534,19 @@ pub fn map(
     comptime value: anytype,
     gpa: Allocator,
     options: SliceOptions,
+) (DistinctError || Part(key).Error || Part(value).Error)!Map(Part(key).Value, Part(value).Value) {
+    return entries(s, key, value, gpa, options, null);
+}
+
+/// `map`, each key as it was drawn also put in `keys`: a map of strings keeps
+/// a `[]u8` as constant bytes.
+fn entries(
+    s: *Source,
+    comptime key: anytype,
+    comptime value: anytype,
+    gpa: Allocator,
+    options: SliceOptions,
+    keys: ?*std.ArrayList(Part(key).Value),
 ) (DistinctError || Part(key).Error || Part(value).Error)!Map(Part(key).Value, Part(value).Value) {
     aegis.assert.invariant(options.min_len <= options.max_len, "options.min_len <= options.max_len");
     var out: Map(Part(key).Value, Part(value).Value) = .empty;
@@ -555,6 +567,7 @@ pub fn map(
         }
         repeats = 0;
         try out.put(gpa, k, try part(s, value, gpa));
+        if (keys) |list| try list.append(gpa, k);
     }
     return out;
 }
