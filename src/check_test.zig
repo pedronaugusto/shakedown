@@ -373,3 +373,84 @@ test "a failing case found with points to reach shrinks as without them and repl
     try expect.equal(error.SumTooLarge, replayed.err);
     try expect.equalSlices(u64, reaching.tape, replayed.tape);
 }
+
+test "a share smaller than asked fails the run, and the table says by how much" {
+    var ctx: Digits = .{};
+    var report: shakedown.CheckReport = undefined;
+    try expect.failure(error.PropertyFailed, shakedown.check(testing.allocator, &ctx, Digits.body, .{
+        .cases = 200,
+        .seed = 4,
+        // Half of the digits are below five: far from nine in ten, and from one.
+        .shares = &.{ .{ .label = "a digit below five", .at_least = 90 }, .{ .label = "a label no option names", .at_least = 100 } },
+        .diagnostics = &report,
+        .fuzz = false,
+    }));
+    defer report.deinit();
+    try expect.equal(error.ShareTooSmall, report.err);
+    try expect.equal(200, ctx.cases);
+    for ([_][]const u8{ "1 of 2 shares", "shares of 200 passing cases", "a digit below five, less than 90%", "100.0% a label no option names\n" }) |part| {
+        try testing.expect(std.mem.find(u8, report.text, part) != null);
+    }
+    try shakedown.check(testing.allocator, &ctx, Digits.body, .{ .cases = 200, .seed = 4, .shares = &.{.{ .label = "a digit below five", .at_least = 10 }}, .fuzz = false });
+    // A tape is no sample: with no fresh case there is no share.
+    try shakedown.check(testing.allocator, &ctx, Digits.body, .{ .cases = 0, .regressions = &.{"9"}, .shares = &.{.{ .label = "a digit below five", .at_least = 100 }}, .fuzz = false });
+}
+
+/// Fails in three ways, two of them the same error from two places.
+const ThreeWays = struct {
+    cases: u32 = 0,
+
+    fn body(self: *ThreeWays, c: *Case) !void {
+        self.cases += 1;
+        const n = gen.intRange(c.source, u32, 0, 999);
+        if (n >= 900) return error.Large;
+        if (n >= 700 and n < 800) return error.Middling;
+        if (n >= 500 and n < 600) return error.Middling;
+    }
+};
+
+test "a run finds several failures, each shrunk and told once" {
+    var ctx: ThreeWays = .{};
+    var report: shakedown.CheckReport = undefined;
+    try expect.failure(error.PropertyFailed, shakedown.check(testing.allocator, &ctx, ThreeWays.body, .{ .cases = 400, .seed = 1, .max_failures = 10, .diagnostics = &report, .fuzz = false }));
+    defer report.deinit();
+    var least: std.ArrayList(u64) = .empty;
+    defer least.deinit(testing.allocator);
+    try least.appendSlice(testing.allocator, report.tape);
+    for (report.more) |other| try least.appendSlice(testing.allocator, other.tape);
+    std.mem.sort(u64, least.items, {}, std.sort.asc(u64));
+    // Without error return traces the two places are one failure.
+    if (@errorReturnTrace() != null) {
+        try expect.equalSlices(u64, &.{ 500, 700, 900 }, least.items);
+    } else {
+        try expect.equal(2, least.items.len);
+        try expect.equal(900, least.items[1]);
+    }
+}
+
+test "a run ends at the number of failures asked for, the first by default" {
+    var ctx: ThreeWays = .{};
+    var report: shakedown.CheckReport = undefined;
+    try expect.failure(error.PropertyFailed, shakedown.check(testing.allocator, &ctx, ThreeWays.body, .{ .cases = 400, .seed = 1, .max_failures = 2, .diagnostics = &report, .fuzz = false }));
+    defer report.deinit();
+    try expect.equal(1, report.more.len);
+    var one: shakedown.CheckReport = undefined;
+    try expect.failure(error.PropertyFailed, shakedown.check(testing.allocator, &ctx, ThreeWays.body, .{ .cases = 400, .seed = 1, .diagnostics = &one, .fuzz = false }));
+    defer one.deinit();
+    try expect.equal(0, one.more.len);
+    try expect.equal(report.err, one.err);
+    try expect.equalSlices(u64, report.tape, one.tape);
+}
+
+test "a run with several failures and no memory left gives nothing to free" {
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn run(gpa: std.mem.Allocator) !void {
+            var ctx: ThreeWays = .{};
+            var report: shakedown.CheckReport = undefined;
+            shakedown.check(gpa, &ctx, ThreeWays.body, .{ .cases = 30, .seed = 1, .max_failures = 3, .max_shrink_runs = 5, .diagnostics = &report, .fuzz = false }) catch |err| {
+                if (err != error.PropertyFailed) return err;
+                report.deinit();
+            };
+        }
+    }.run, .{});
+}

@@ -44,6 +44,7 @@ const points = @import("points.zig");
 const crash = @import("crash.zig");
 const isolate = @import("isolate.zig");
 const kept = @import("kept.zig");
+const Shares = @import("Shares.zig");
 
 /// One run of a property's body.
 pub const Case = struct {
@@ -85,11 +86,11 @@ pub const Case = struct {
     /// property cannot pass without testing what it was written for. A label
     /// the options do not name is not kept. It draws nothing, so a case's
     /// tape is the same with it or without it, and a task of the case's
-    /// simulations may call it. Under `SHAKEDOWN_TAPE` and the fuzzer, which
+    /// simulations may call it. The options' `shares` count the cases that
+    /// reached a label. Under `SHAKEDOWN_TAPE` and the fuzzer, which
     /// run cases one at a time, it does nothing.
     pub fn reached(c: *Case, label: []const u8) void {
-        const reach = &(c.runner.reach orelse return);
-        reach.mark(label);
+        c.runner.mark(label);
     }
 
     /// A simulation whose every decision comes from this case's source, so
@@ -158,6 +159,18 @@ pub const CheckOptions = struct {
     /// Points the run's passing cases must reach, each at least once: the
     /// labels `Case.reached` marks. The run fails if any is reached by none.
     reach: []const []const u8 = &.{},
+    /// How often the fresh cases that pass must reach a label of `Case.reached`,
+    /// so that a property is not held to be tested by cases that are nearly all
+    /// alike. A share smaller than asked fails the run as `error.ShareTooSmall`.
+    /// It is compared as counted, so ask for well less than the generator gives.
+    /// `SHAKEDOWN_SHARES=1` prints the shares of a run that passes.
+    shares: []const Shares.Share = &.{},
+    /// The failures to find before the run ends. Past 1 the run goes on after a
+    /// failure, passes over the cases that fail as one it has, and shrinks and
+    /// reports each that fails otherwise: with another error, or the same
+    /// returned from another place, which a build without error return traces
+    /// does not tell apart. With `isolate` the run ends at its first.
+    max_failures: u32 = 1,
     /// The fault point sets the run exercises, each `aegis.points.list(E)`: the driver decides
     /// these points in the code under test (`points.zig`), and leaves any other inert.
     points: []const []const aegis.points.Point = &.{},
@@ -178,7 +191,8 @@ pub const CheckOptions = struct {
 /// How a property failed: its minimal tape, and the report `check` prints.
 pub const CheckReport = struct {
     /// What the minimal case returned; `error.Unreached` when every case
-    /// passed and a point of `reach` was reached by none. In a process of its own
+    /// passed and a point of `reach` was reached by none, `error.ShareTooSmall`
+    /// when one of `shares` was. In a process of its own
     /// (`CheckOptions.isolate`), `error.Crashed` for a case that ended it,
     /// `error.Hung` for one that ran past its limit, and `error.Unisolated` when
     /// that process did not come to the property.
@@ -189,10 +203,15 @@ pub const CheckReport = struct {
     shrink_runs: u32,
     /// The printed report: origin, tape, notes, error return trace.
     text: []u8,
-    /// Private: what `tape` and `text` were allocated with.
+    /// The run's other failures, when `CheckOptions.max_failures` lets it find
+    /// several; freed with this one.
+    more: []CheckReport = &.{},
+    /// Private: what `tape`, `text` and `more` were allocated with.
     gpa: Allocator,
 
     pub fn deinit(r: *CheckReport) void {
+        for (r.more) |*other| other.deinit();
+        r.gpa.free(r.more);
         r.gpa.free(r.tape);
         r.gpa.free(r.text);
         r.* = undefined;
@@ -219,6 +238,7 @@ pub fn check(
     comptime body: fn (@TypeOf(ctx), *Case) anyerror!void,
     options: CheckOptions,
 ) CheckError!void {
+    aegis.assert.invariant(options.max_failures > 0, "a run ends at its first failure at the earliest");
     if (try fuzzed(given, ctx, body, options)) return;
     const Body = Bound(@TypeOf(ctx), body);
     const place: ?kept.Place = if (options.src) |src| .{ .src = src, .property = @typeName(Body) } else null;
@@ -233,6 +253,7 @@ pub fn check(
                 hand = own orelse return;
                 if (!hand.?.asks(options.src.?)) return;
                 with.diagnostics = null;
+                with.max_failures = 1;
             },
         };
     }
@@ -247,7 +268,7 @@ pub fn check(
     if (options.diagnostics == null) runner.place = place;
     var bound: Body = .{ .ctx = ctx };
     runner.body = .{ .ctx = &bound, .run = Body.run };
-    const h = hand orelse return cases(&runner);
+    const h = hand orelse return cases(&runner) catch |err| return runner.ended(err);
     const shared = try h.source();
     runner.source.deinit();
     runner.source = shared;
@@ -269,6 +290,7 @@ fn cases(runner: *Runner) CheckError!void {
     runner.targets = .init(gpa);
     const targets = &runner.targets.?;
     if (options.reach.len > 0) runner.reach = try .init(gpa, options.reach);
+    if (options.shares.len > 0) runner.shares = try .init(gpa, options.shares);
     if (comptime builtin.is_test) if (runner.place) |place| {
         var tapes = try kept.read(gpa, std.testing.io, .cwd(), place);
         defer tapes.deinit();
@@ -283,8 +305,11 @@ fn cases(runner: *Runner) CheckError!void {
     const wanted = (try environmentNumber(gpa, "SHAKEDOWN_CASES")) orelse options.cases;
     var run: Run = .{ .seed = seed, .cases = wanted };
     var climbed = false;
-    while (run.valid < wanted) {
-        if (run.tries >= run.most()) return error.Unsatisfiable;
+    while (run.valid + run.failing < wanted) {
+        if (run.tries >= run.most()) {
+            if (runner.failures.items.len > 0) break;
+            return error.Unsatisfiable;
+        }
         // Half of the cases drawn, the targets reported so far are climbed;
         // the climbs' replays count as cases, and fresh ones fill the rest.
         if (!climbed and run.valid >= wanted / 2 and targets.any()) {
@@ -305,10 +330,15 @@ fn cases(runner: *Runner) CheckError!void {
                 try targets.record(runner.source.tape());
             },
             .discard => {},
-            .fail => |err| return runner.failed(err, origin),
+            .fail => |err| {
+                run.failing += 1;
+                try runner.fails(err, origin);
+            },
         }
     }
+    if (runner.failures.items.len > 0) return error.PropertyFailed;
     try runner.unreached(.{ .check = seed });
+    try runner.unshared(seed);
     return runner.unfired(.{ .check = seed });
 }
 
@@ -352,7 +382,16 @@ fn isolated(given: Allocator, options: CheckOptions, isolation: isolate.Isolatio
     defer child.deinit();
     const first = try child.ask(.run, &.{});
     switch (first) {
-        .passed, .discarded => return,
+        .passed, .discarded => {
+            // The one thing a passing run says is said by the test's own process.
+            const said = if (options.shares.len > 0) try child.said(given) else return;
+            defer given.free(said);
+            if (try environment(given, "SHAKEDOWN_SHARES")) |set| {
+                given.free(set);
+                say(said);
+            }
+            return;
+        },
         .ended => |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Unsatisfiable => return error.Unsatisfiable,
@@ -457,6 +496,8 @@ const Run = struct {
     seed: u64,
     cases: u64,
     valid: u64 = 0,
+    /// The cases that failed, in a run that goes on past a failure.
+    failing: u64 = 0,
     tries: u64 = 0,
 
     /// The most runs a check may try: ten for every case it needs.
@@ -466,7 +507,7 @@ const Run = struct {
 
     /// The replays a climb may still make.
     fn left(r: *const Run) u32 {
-        return std.math.lossyCast(u32, @min(r.cases -| r.valid, r.most() -| r.tries));
+        return std.math.lossyCast(u32, @min(r.cases -| (r.valid + r.failing), r.most() -| r.tries));
     }
 };
 
@@ -483,7 +524,10 @@ fn climbTargets(runner: *Runner, run: *Run) CheckError!void {
             if (budget == 0) return;
             var climbing: Climbing = .{ .runner = runner, .run = run, .label = label };
             switch (try target.climb(runner.gpa, best, .{ .ctx = &climbing, .run = Climbing.replay }, &budget)) {
-                .failed => return runner.failed(climbing.failure.?, climbing.origin()),
+                .failed => {
+                    run.failing += 1;
+                    return runner.fails(climbing.failure.?, climbing.origin());
+                },
                 .improved => rose = true,
                 .flat => {},
                 .spent => return,
@@ -696,6 +740,14 @@ pub const Runner = struct {
     /// Under `check` and `explore`, when the options name points to reach:
     /// which the current case reached, and which a passing case has.
     reach: ?Reach = null,
+    /// Under `check`, when the options ask for shares.
+    shares: ?Shares = null,
+    /// The failures found, when the options let a run find several, and the
+    /// reports of those after the first.
+    failures: std.ArrayList(Failure) = .empty,
+    more: std.ArrayList(CheckReport) = .empty,
+    /// Where the last failing case's error was first returned; 0 where no trace says.
+    returned_from: usize = 0,
     /// The fault point driver and its counts, when the options name points (not under
     /// `explore`, whose options name none).
     points: ?points.Points = null,
@@ -756,6 +808,10 @@ pub const Runner = struct {
         if (r.notes) |*n| n.deinit(r.gpa);
         if (r.targets) |*t| t.deinit();
         if (r.reach) |*reach| reach.deinit();
+        if (r.shares) |*shares| shares.deinit();
+        r.failures.deinit(r.gpa);
+        for (r.more.items) |*report_| report_.deinit();
+        r.more.deinit(r.gpa);
         if (r.points) |*p| p.deinit();
         if (r.leaked) |l| r.gpa.free(l.choices);
         r.* = undefined;
@@ -781,6 +837,7 @@ pub const Runner = struct {
         _ = r.arena.reset(.retain_capacity);
         if (r.targets) |*t| t.startCase();
         if (r.reach) |*reach| reach.startCase();
+        if (r.shares) |*shares| shares.startCase();
         var c: Case = .{ .source = &r.source, .gpa = r.arena.allocator(), .runner = r };
         if (@errorReturnTrace()) |t| t.index = 0;
         if (r.points) |*p| p.start(&r.source, &r.sims);
@@ -793,13 +850,19 @@ pub const Runner = struct {
         const passed = if (result) |_| !r.source.overrun() else |_| false;
         if (r.points) |*p| {
             p.end(passed);
-            if (passed) if (r.reach) |*reach| {
+            if (passed) if (r.reach != null or r.shares != null) {
                 var fired: std.ArrayList([]const u8) = .empty;
                 defer fired.deinit(r.gpa);
                 // Out of memory, the case still ends: its simulations, and its
                 // own allocator, are let go before `once` fails.
                 p.firedLabels(&fired, r.gpa) catch |err| r.unkept(err);
-                for (fired.items) |label| reach.mark(label);
+                for (fired.items) |label| r.mark(label);
+            };
+        }
+        if (r.options.max_failures > 1) {
+            r.returned_from = 0;
+            if (result) |_| {} else |_| if (@errorReturnTrace()) |t| if (t.index > 0 and t.instruction_addresses.len > 0) {
+                r.returned_from = t.instruction_addresses[0];
             };
         }
         if (r.notes != null) if (result) |_| {} else |_| r.keepTrace();
@@ -822,14 +885,80 @@ pub const Runner = struct {
             else => .{ .fail = err },
         };
         if (r.reach) |*reach| reach.passed();
+        // Kept tapes, climbs and the shrinker's replays are no sample of what is drawn.
+        if (r.shares) |*shares| if (r.origin == .case and !r.shrinking) shares.passed();
         return .pass;
+    }
+
+    /// The current case reached `label`.
+    fn mark(r: *Runner, label: []const u8) void {
+        if (r.reach) |*reach| reach.mark(label);
+        if (r.shares) |*shares| shares.mark(label);
+    }
+
+    /// A case failed: shrinks and reports it unless it is a failure the run has.
+    /// Returns when the run is to go on.
+    fn fails(r: *Runner, err: anyerror, origin: Origin) CheckError!void {
+        if (r.options.max_failures == 1) return r.failed(err, origin);
+        const failure: Failure = .{ .err = err, .at = r.returned_from };
+        for (r.failures.items) |known| if (std.meta.eql(known, failure)) return;
+        const first = r.failures.items.len == 0;
+        // The first report is the caller's, and the others are its `more`.
+        const out = r.options.diagnostics;
+        defer r.options.diagnostics = out;
+        var other: CheckReport = undefined;
+        if (out != null and !first) {
+            try r.more.ensureUnusedCapacity(r.gpa, 1);
+            r.options.diagnostics = &other;
+        }
+        try r.failures.ensureUnusedCapacity(r.gpa, 1);
+        const how = r.failed(err, origin);
+        if (how != error.PropertyFailed) return how;
+        r.failures.appendAssumeCapacity(failure);
+        if (out != null and !first) r.more.appendAssumeCapacity(other);
+        if (r.leaked != null or r.failures.items.len == r.options.max_failures) return how;
+        if (r.notes) |*notes| notes.deinit(r.gpa);
+        r.notes = null;
+        r.trace_len = 0;
+    }
+
+    /// How a run that ends with `err` leaves `diagnostics`: with every failure
+    /// it found, or, where it ends otherwise, with nothing to free.
+    fn ended(r: *Runner, err: CheckError) CheckError {
+        const out = r.options.diagnostics orelse return err;
+        if (r.failures.items.len == 0) return err;
+        if (err == error.PropertyFailed) {
+            if (r.more.toOwnedSlice(r.gpa)) |more| {
+                out.more = more;
+                return err;
+            } else |_| {}
+        }
+        out.deinit();
+        return if (err == error.PropertyFailed) error.OutOfMemory else err;
+    }
+
+    /// Every case passed: fails the run when a share is smaller than asked, and
+    /// prints the shares when the environment asks.
+    fn unshared(r: *Runner, seed: u64) CheckError!void {
+        const shares = &(r.shares orelse return);
+        const missed = shares.missed();
+        const asked = try environment(r.gpa, "SHAKEDOWN_SHARES");
+        defer if (asked) |set| r.gpa.free(set);
+        if (missed == 0 and asked == null) return;
+        var text: std.Io.Writer.Allocating = .init(r.gpa);
+        defer text.deinit();
+        const w = &text.writer;
+        if (missed > 0) w.print("shakedown: {d} of {d} shares are smaller than asked (seed 0x{x}): error.ShareTooSmall\n", .{ missed, shares.wanted.len, seed }) catch return error.OutOfMemory;
+        shares.print(w) catch return error.OutOfMemory;
+        if (missed > 0) return r.runFailed(&text, error.ShareTooSmall);
+        say(text.written());
     }
 
     /// A tape of an earlier failure, run before the fresh cases.
     fn retried(r: *Runner, choices: []const u64, origin: Origin) CheckError!void {
         r.origin = origin;
         switch (try r.once(.{ .replay = choices })) {
-            .fail => |err| return r.failed(err, origin),
+            .fail => |err| return r.fails(err, origin),
             .pass => try r.targets.?.record(r.source.tape()),
             .discard => {},
         }
@@ -908,7 +1037,7 @@ pub const Runner = struct {
         defer r.gpa.free(spans);
         const bounds = r.gpa.dupe(u64, first.bounds) catch return error.OutOfMemory;
         defer r.gpa.free(bounds);
-        var same: Same = .{ .runner = r, .err = err };
+        var same: Same = .{ .runner = r, .err = err, .at = if (r.options.max_failures > 1) r.returned_from else null };
         r.shrinking = true;
         const result = shrinker.shrink(r.gpa, .{ .choices = choices, .bounds = bounds, .spans = spans }, .{ .ctx = &same, .run = Same.run }, r.options.max_shrink_runs) catch return error.OutOfMemory;
         r.shrinking = false;
@@ -954,6 +1083,9 @@ pub const Runner = struct {
         return conclude(r.gpa, r.report_gpa, r.options.diagnostics, .{ .err = error.Leaked, .choices = leak.choices, .text = text.written() });
     }
 };
+
+/// What makes two failures of a run one.
+const Failure = struct { err: anyerror, at: usize };
 
 /// How a run failed, before the caller has it.
 const Conclusion = struct {
@@ -1148,12 +1280,14 @@ fn printTargets(w: *std.Io.Writer, targets: *const target.Targets) std.Io.Writer
 const Same = struct {
     runner: *Runner,
     err: anyerror,
+    /// Where it must be returned from, when the run tells failures apart by it.
+    at: ?usize,
 
     fn run(ctx: *anyopaque, choices: []const u64) Allocator.Error!shrinker.Verdict {
         const self: *Same = @ptrCast(@alignCast(ctx)); // `shrink` hands back the context `failed` gave it
         const outcome = try self.runner.once(.{ .replay = choices });
         return switch (outcome) {
-            .fail => |err| if (err == self.err) .{ .fails = self.runner.source.tape() } else .other,
+            .fail => |err| if (err == self.err and (self.at == null or self.at == self.runner.returned_from)) .{ .fails = self.runner.source.tape() } else .other,
             .pass, .discard => .other,
         };
     }

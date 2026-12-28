@@ -569,6 +569,25 @@ nothing, so tapes and shrinking are what they were, and a label the options do
 not name is not kept. `SHAKEDOWN_TAPE` and the fuzzer ignore points. A point
 that must never be reached is an error the body returns.
 
+`.shares` asks how often instead of whether: each is a label and the least
+percentage of the passing cases that must reach it, so a generator that gives
+empty lists nine times in ten is found out.
+
+```zig
+try shakedown.check(testing.allocator, {}, sorts, .{
+    .shares = &.{ .{ .label = "more than one element", .at_least = 50 }, .{ .label = "sorted already" } },
+});
+```
+
+A share is compared as counted, with no allowance for luck, so ask for well less
+than the generator gives. 0, the default, only counts. `SHAKEDOWN_SHARES=1` prints
+the shares of a run that passes.
+
+A run ends at its first failure. `.max_failures = 5` lets it go on until it has
+five, each shrunk and reported once: a case that fails with the same error,
+returned from the same place, is one it has. In `diagnostics` the others are the
+first one's `more`.
+
 ### Continuous fuzzing
 
 `shakedown-fuzz` (an artifact of the package, as `shakedown-bench-compare` is)

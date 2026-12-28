@@ -82,6 +82,8 @@ pub const CheckOptions = @import("check.zig").CheckOptions;
 pub const CheckError = @import("check.zig").CheckError;
 /// How a property failed: its minimal tape and its report.
 pub const CheckReport = @import("check.zig").CheckReport;
+/// How often a run's passing cases must reach a label (`CheckOptions.shares`).
+pub const Share = @import("Shares.zig").Share;
 /// Values printed once, kept in the test's source and compared from then on;
 /// `shakedown-snapshots` accepts what changed.
 pub const snapshot = @import("snapshot.zig");

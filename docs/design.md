@@ -856,14 +856,16 @@ cases that must have been `reached` under it: the same mark as `reach`, counted
 instead of asked once. A property whose generator turned out to give empty lists
 nine times in ten fails, naming the share. A share is compared as counted, with
 no allowance for luck, so one is set well below what the generator gives; a least
-of 0 only counts. The table is part of every failure's report and of a share's,
-and `SHAKEDOWN_SHARES=1` prints it for a run that passes.
+of 0 only counts. Only fresh cases are counted: a kept tape, a regression or a
+climb's replay says nothing of what the generator gives. The table is the report
+of a share that is too small, and `SHAKEDOWN_SHARES=1` prints it for a run that
+passes.
 
 ## Several failures in one run
 
 `CheckOptions.max_failures` lets a run go on past a failure: fresh cases that
 fail as one already found are passed over, and one that fails otherwise is shrunk
-and reported too. Two failures are one when they return the same error from the
+and reported too, held to the same failure while it shrinks. Two failures are one when they return the same error from the
 same place, the first address of the error's trace; a build without traces tells
 them by the error. The first is the report, and the others are in its `more`.
 
