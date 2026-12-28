@@ -20,6 +20,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `gen.pattern` draws text of a shape, and `Pattern` matches it: characters, classes, groups, alternatives and bounded repeats, read at compile time, matched without backtracking.
 - `gen.sliceAlloc`, a list whose elements allocate; `gen.distinct` and `gen.map`, whose values and keys stay distinct however a tape is shrunk; `gen.shuffle`, `gen.subset`, `gen.floatRange`, `gen.stringOf` (text in an alphabet of the caller's), and `gen.anyWith`, `gen.any` with some fields drawn by the test's own functions.
 
+### Fixed
+
+- A shrinker that has made its `max_shrink_runs` replays stops there. It went on making the candidates it had left, each a copy of the tape, and tried none: minutes for a tape of many thousand choices.
+
 ## [0.10.1] - 2026-12-27
 
 ### Changed

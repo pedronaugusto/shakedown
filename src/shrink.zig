@@ -26,6 +26,8 @@ pub const Verdict = union(enum) {
     fails: Tape,
     /// It passed, failed another way, or was discarded.
     other,
+    /// It was not run, and none will be: the best tape so far is the result.
+    over,
 };
 
 /// Replays a candidate tape.
@@ -43,30 +45,19 @@ pub const Result = struct {
 
 pub const Error = Allocator.Error;
 
+/// What ends the passes: no memory, or no replay left to make.
+const Stop = Error || error{Over};
+
 /// Shrinks `failing`, the tape of a run that failed, within `max_runs`
 /// replays.
 pub fn shrink(gpa: Allocator, failing: Tape, replay: Replay, max_runs: u32) Error!Result {
     var s: Shrinker = .{ .gpa = gpa, .replay = replay, .max_runs = max_runs };
     defer s.deinit();
     try s.keep(failing);
-    while (s.runs < s.max_runs) {
-        const before = s.improvements;
-        const len = s.best.items.len;
-        try s.deleteSpans();
-        try s.deleteRuns();
-        try s.zeroSpans();
-        try s.minimise();
-        // A shorter tape: the cheap passes again first. Values that only
-        // crept down may be held by one another, which only the costly
-        // passes move together.
-        if (s.best.items.len < len) continue;
-        try s.passToDescendant();
-        try s.sortSpans();
-        try s.lowerTogether();
-        try s.redistribute();
-        try s.deleteAndCompensate();
-        if (s.improvements == before) break;
-    }
+    s.passes() catch |err| switch (err) {
+        error.OutOfMemory => |e| return e,
+        error.Over => {}, // the best so far is the result
+    };
     return .{ .choices = try gpa.dupe(u64, trimmed(s.best.items)), .runs = s.runs };
 }
 
@@ -92,6 +83,29 @@ const Shrinker = struct {
         s.* = undefined;
     }
 
+    /// Every pass, again and again until none helps. `Over` ends it at once,
+    /// wherever a pass is: a long tape has many candidates left, each a copy of it.
+    fn passes(s: *Shrinker) Stop!void {
+        while (s.runs < s.max_runs) {
+            const before = s.improvements;
+            const len = s.best.items.len;
+            try s.deleteSpans();
+            try s.deleteRuns();
+            try s.zeroSpans();
+            try s.minimise();
+            // A shorter tape: the cheap passes again first. Values that only
+            // crept down may be held by one another, which only the costly
+            // passes move together.
+            if (s.best.items.len < len) continue;
+            try s.passToDescendant();
+            try s.sortSpans();
+            try s.lowerTogether();
+            try s.redistribute();
+            try s.deleteAndCompensate();
+            if (s.improvements == before) break;
+        }
+    }
+
     /// Keeps `t` as the best, as it was drawn: a tape without its trailing
     /// zeros replays the same, but only the drawn tapes of two runs order
     /// them as their values do.
@@ -111,18 +125,20 @@ const Shrinker = struct {
     }
 
     /// Replays `s.candidate`; keeps what it drew when that is simpler and
-    /// fails the same way. Returns whether it did.
-    fn attempt(s: *Shrinker) Error!bool {
-        if (s.runs >= s.max_runs) return false;
+    /// fails the same way. Returns whether it did; `Over` with no replay left.
+    fn attempt(s: *Shrinker) Stop!bool {
+        if (s.runs >= s.max_runs) return error.Over;
         if (!simpler(s.candidate.items, s.best.items)) return false;
         const seen = try s.seen.getOrPut(s.gpa, std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(trimmed(s.candidate.items))));
         if (seen.found_existing) return false;
-        s.runs += 1;
         const verdict = try s.replay.run(s.replay.ctx, s.candidate.items);
-        const drawn = switch (verdict) {
+        const failed: ?Tape = switch (verdict) {
             .fails => |t| t,
-            .other => return false,
+            .other => null,
+            .over => return error.Over,
         };
+        s.runs += 1;
+        const drawn = failed orelse return false;
         if (!simpler(drawn.choices, s.best.items)) return false;
         try s.keep(drawn);
         s.improvements += 1;
@@ -136,7 +152,7 @@ const Shrinker = struct {
 
     /// Deletes each span whole, the last first: removing an element of a
     /// list removes its choice to continue too.
-    fn deleteSpans(s: *Shrinker) Error!void {
+    fn deleteSpans(s: *Shrinker) Stop!void {
         var i = s.spans.items.len;
         while (i > 0) {
             i -= 1;
@@ -150,7 +166,7 @@ const Shrinker = struct {
     }
 
     /// Deletes runs of 8, 4, 2 and 1 choices at every position.
-    fn deleteRuns(s: *Shrinker) Error!void {
+    fn deleteRuns(s: *Shrinker) Stop!void {
         for ([_]usize{ 8, 4, 2, 1 }) |k| {
             var at = s.best.items.len;
             while (at >= k) : (at -= 1) {
@@ -162,7 +178,7 @@ const Shrinker = struct {
         }
     }
 
-    fn zeroSpans(s: *Shrinker) Error!void {
+    fn zeroSpans(s: *Shrinker) Stop!void {
         var i: usize = 0;
         while (i < s.spans.items.len) : (i += 1) {
             const span = s.spans.items[i];
@@ -176,7 +192,7 @@ const Shrinker = struct {
 
     /// Each choice down as far as it goes: 0 first, then a binary search
     /// between the largest value known to pass and the smallest known to fail.
-    fn minimise(s: *Shrinker) Error!void {
+    fn minimise(s: *Shrinker) Stop!void {
         var i: usize = 0;
         while (i < s.best.items.len) : (i += 1) {
             if (s.best.items[i] == 0) continue;
@@ -190,7 +206,7 @@ const Shrinker = struct {
         }
     }
 
-    fn tryValue(s: *Shrinker, i: usize, value: u64) Error!bool {
+    fn tryValue(s: *Shrinker, i: usize, value: u64) Stop!bool {
         try s.startCandidate();
         s.candidate.items[i] = value;
         return s.attempt();
@@ -198,7 +214,7 @@ const Shrinker = struct {
 
     /// Replaces each span with one of the spans inside it: a tree by one of
     /// its subtrees, a wrapper by what it wraps.
-    fn passToDescendant(s: *Shrinker) Error!void {
+    fn passToDescendant(s: *Shrinker) Stop!void {
         var i: usize = 0;
         while (i < s.spans.items.len) : (i += 1) {
             const outer = s.spans.items[i];
@@ -222,7 +238,7 @@ const Shrinker = struct {
     /// Deletes each span and then pushes one of the next eight choices as
     /// far as it goes, then down as far as it still fails: two small values
     /// that together make what one larger value can.
-    fn deleteAndCompensate(s: *Shrinker) Error!void {
+    fn deleteAndCompensate(s: *Shrinker) Stop!void {
         var i = s.spans.items.len;
         while (i > 0) {
             i -= 1;
@@ -244,7 +260,7 @@ const Shrinker = struct {
     /// Deletes a span and lowers by one every later choice drawn under the
     /// bound of its last: an element gone from a list of indices into the
     /// list moves every index after it down one.
-    fn deleteShifting(s: *Shrinker, span: Tape.Span) Error!bool {
+    fn deleteShifting(s: *Shrinker, span: Tape.Span) Stop!bool {
         const kind = s.bound(span.end - 1);
         var any = false;
         try s.startCandidate();
@@ -259,7 +275,7 @@ const Shrinker = struct {
         return s.attempt();
     }
 
-    fn deleteSetting(s: *Shrinker, span: Tape.Span, j: usize, value: u64) Error!bool {
+    fn deleteSetting(s: *Shrinker, span: Tape.Span, j: usize, value: u64) Stop!bool {
         try s.startCandidate();
         s.candidate.items[j] = value;
         s.candidate.replaceRangeAssumeCapacity(span.start, span.end - span.start, &.{});
@@ -267,7 +283,7 @@ const Shrinker = struct {
     }
 
     /// The binary search of `minimise`, for one choice.
-    fn minimiseAt(s: *Shrinker, i: usize) Error!void {
+    fn minimiseAt(s: *Shrinker, i: usize) Stop!void {
         var low: u64 = 0;
         while (i < s.best.items.len and s.best.items[i] > low + 1 and s.runs < s.max_runs) {
             const high = s.best.items[i];
@@ -278,7 +294,7 @@ const Shrinker = struct {
 
     /// Sorts each run of adjacent sibling spans of one length by their
     /// choices, all at once and then pair by pair.
-    fn sortSpans(s: *Shrinker) Error!void {
+    fn sortSpans(s: *Shrinker) Stop!void {
         var i: usize = 0;
         while (i + 1 < s.spans.items.len) : (i += 1) {
             var j = i;
@@ -292,7 +308,7 @@ const Shrinker = struct {
         return a.depth == b.depth and a.end == b.start and a.end - a.start == b.end - b.start and a.end > a.start;
     }
 
-    fn sortRun(s: *Shrinker, first: usize, last: usize) Error!void {
+    fn sortRun(s: *Shrinker, first: usize, last: usize) Stop!void {
         if (last >= s.spans.items.len or s.spans.items[last].end > s.best.items.len) return;
         const width = s.spans.items[first].end - s.spans.items[first].start;
         const start = s.spans.items[first].start;
@@ -322,7 +338,7 @@ const Shrinker = struct {
     /// Lowers each choice and one of the next eight drawn under the same
     /// bound by one amount: values that must stay equal, or a set distance
     /// apart, shrink together where neither can alone.
-    fn lowerTogether(s: *Shrinker) Error!void {
+    fn lowerTogether(s: *Shrinker) Stop!void {
         var i: usize = 0;
         while (i < s.best.items.len) : (i += 1) {
             var j = i + 1;
@@ -340,7 +356,7 @@ const Shrinker = struct {
         }
     }
 
-    fn tryLower(s: *Shrinker, i: usize, j: usize, amount: u64) Error!bool {
+    fn tryLower(s: *Shrinker, i: usize, j: usize, amount: u64) Stop!bool {
         if (j >= s.best.items.len) return false;
         try s.startCandidate();
         s.candidate.items[i] -= amount;
@@ -351,7 +367,7 @@ const Shrinker = struct {
     /// Moves value from each choice to one of the next eight drawn under the
     /// same bound: the earlier smaller, the later larger by as much. All of
     /// it first, then half as much, and so on.
-    fn redistribute(s: *Shrinker) Error!void {
+    fn redistribute(s: *Shrinker) Stop!void {
         var i: usize = 0;
         while (i < s.best.items.len) : (i += 1) {
             var j = i + 1;
@@ -365,7 +381,7 @@ const Shrinker = struct {
 
     /// All of choice `i` that `j` has room for, then half as much, and so
     /// on, until one fails the same way.
-    fn move(s: *Shrinker, i: usize, j: usize) Error!void {
+    fn move(s: *Shrinker, i: usize, j: usize) Stop!void {
         var amount = @min(s.best.items[i], s.bound(j) - s.best.items[j]);
         while (amount > 0 and s.runs < s.max_runs) {
             if (try s.tryMove(i, j, amount)) {
@@ -375,7 +391,7 @@ const Shrinker = struct {
         }
     }
 
-    fn tryMove(s: *Shrinker, i: usize, j: usize, amount: u64) Error!bool {
+    fn tryMove(s: *Shrinker, i: usize, j: usize, amount: u64) Stop!bool {
         if (j >= s.best.items.len) return false;
         try s.startCandidate();
         s.candidate.items[i] -= amount;
@@ -472,6 +488,41 @@ test "a swap that leaves a shorter tape ends the sort of its run" {
     defer gpa.free(result.choices);
     try std.testing.expect(result.choices.len < choices.len);
     try std.testing.expect(try Counted.run(&ctx, result.choices) == .fails);
+}
+
+/// Four choices that fail unless the first is 0; over once it has run `left` times.
+const Limited = struct {
+    source: Source,
+    left: u32,
+    asked: u32 = 0,
+
+    fn run(ctx: *anyopaque, choices: []const u64) Allocator.Error!Verdict {
+        const self: *Limited = @ptrCast(@alignCast(ctx)); // the test hands its own context to `shrink`
+        self.asked += 1;
+        if (self.asked > self.left) return .over;
+        self.source.restart(.{ .replay = choices });
+        const first = self.source.below(100);
+        for (1..4) |_| _ = self.source.below(100);
+        return if (first > 0) .{ .fails = self.source.tape() } else .other;
+    }
+};
+
+test "a replay that is over ends the shrinking with the best tape so far" {
+    const gpa = std.testing.allocator;
+    const choices = [_]u64{ 9, 9, 9, 9 };
+    // All four gone passes, and then the last two gone fails.
+    const least = [_][]const u64{ &choices, &choices, &.{ 9, 9 } };
+    for (least, 0..) |expected, i| {
+        const left: u32 = @intCast(i); // safe: an index into three
+        var ctx: Limited = .{ .source = try .initRecording(gpa, .{ .prng = 0 }, .{ .max_choices = 8 }), .left = left };
+        defer ctx.source.deinit();
+        const result = try shrink(gpa, .{ .choices = &choices, .bounds = &.{ 100, 100, 100, 100 } }, .{ .ctx = &ctx, .run = Limited.run }, 5000);
+        defer gpa.free(result.choices);
+        // Asked once more than it ran, and not again.
+        try expect.equal(left + 1, ctx.asked);
+        try expect.equal(left, result.runs);
+        try expect.equalSlices(u64, expected, result.choices);
+    }
 }
 
 test "a failing list shrinks to the fewest, smallest elements that still fail" {
