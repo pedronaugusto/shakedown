@@ -629,8 +629,9 @@ pub const Parent = struct {
     }
 };
 
-/// Whether the parent's own signal ended the child.
+/// Whether the parent's own signal ended the child, or nothing says what did.
 fn killed(term: ?std.process.Child.Term) bool {
+    if (comptime is_windows) return true; // which has no such signal, and says nothing
     const t = term orelse return true;
     return t == .signal and t.signal == .KILL;
 }
