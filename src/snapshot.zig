@@ -64,9 +64,9 @@ pub fn text(gpa: Allocator, src: std.lang.SourceLocation, expected: []const u8, 
     };
 }
 
-/// As `text`, of `got` printed as ZON, the fields of a struct of more than two each on its line. A type
-/// ZON does not have (a pointer to one item apart, an untagged union) is a compile
-/// error.
+/// As `text`, of `got` printed as ZON, the fields of a struct of more than two
+/// each on its line. A type ZON does not have (an error, a function, an untagged
+/// union) is a compile error.
 pub fn value(gpa: Allocator, src: std.lang.SourceLocation, expected: []const u8, got: anytype, options: Options) Error!void {
     var printed: Io.Writer.Allocating = .init(gpa);
     defer printed.deinit();

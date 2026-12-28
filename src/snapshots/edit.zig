@@ -153,10 +153,16 @@ fn replaced(a: Allocator, source: []const u8, found: Found, got: []const u8) All
 }
 
 /// Whether `text` is better written as `\\` lines, and can be: they hold no
-/// escape, so nothing that a source file may not.
+/// escape, so nothing that a source file may not. A character past ASCII is one
+/// that quotes would escape.
 fn inLines(text: []const u8) bool {
-    if (std.mem.findAny(u8, text, "\n\"\\") == null) return false;
-    for (text) |byte| if ((byte < ' ' and byte != '\n') or byte == 0x7f) return false;
+    var escaped = false;
+    for (text) |byte| switch (byte) {
+        '\n', '"', '\\', 0x80...0xff => escaped = true,
+        0...9, 11...31, 0x7f => return false,
+        else => {},
+    };
+    if (!escaped) return false;
     for ([_][]const u8{ "\u{85}", "\u{2028}", "\u{2029}", "\u{feff}" }) |hidden| {
         if (std.mem.find(u8, text, hidden) != null) return false;
     }
@@ -217,6 +223,10 @@ test "a value of several lines is written as lines, and one that no longer is go
     ;
     try expectEdit(lines, quoted, "", "a \"b\"\n\né\\");
     try expectEdit(quoted, lines, "a \"b\"\n\né\\", "");
+}
+
+test "a value past ASCII is written as it reads" {
+    try expectEdit("test {\n    f(@src(),\n        \\\\é\n    );\n}\n", "test {\n    f(@src(), \"\");\n}\n", "", "é");
 }
 
 test "a file with CRLF keeps it, and the value has none" {
