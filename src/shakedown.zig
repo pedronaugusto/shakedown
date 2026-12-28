@@ -82,6 +82,9 @@ pub const CheckOptions = @import("check.zig").CheckOptions;
 pub const CheckError = @import("check.zig").CheckError;
 /// How a property failed: its minimal tape and its report.
 pub const CheckReport = @import("check.zig").CheckReport;
+/// How `check` runs a property's cases in a process of their own
+/// (`CheckOptions.isolate`), where one that panics or hangs is shrunk.
+pub const Isolation = @import("isolate.zig").Isolation;
 /// A simulation's knobs drawn per case within declared bounds (`Case.swarm`).
 pub const Swarm = @import("swarm.zig").Swarm;
 /// What `Case.swarm` gives: the simulation, the task count and the knobs drawn.

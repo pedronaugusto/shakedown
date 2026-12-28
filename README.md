@@ -432,6 +432,42 @@ a fuzzer's input.
 `SHAKEDOWN_TAPE` shrinks the tape it replays when the property fails, so a
 long tape the fuzzer found comes back minimal.
 
+### Failures kept, and cases that panic or hang
+
+Give `check` the test's place and a failure is tried first on the next run:
+
+```zig
+test "any document round-trips" {
+    try shakedown.check(testing.allocator, {}, roundTrips, .{
+        .src = @src(),
+        .isolate = .{ .limit = .fromSeconds(2) },
+    });
+}
+```
+
+With `.src`, a failure's minimal tape is written to
+`.zig-cache/shakedown/failing`, sixteen a property, and every run tries those
+tapes before `.regressions` and the fresh cases. They are this machine's, and a
+line of the file goes into `.regressions` as it stands, for everyone.
+
+A case that panics ends the process that would shrink it, and one that never
+returns keeps it. With `.isolate` the cases run in a process of their own: the
+test program starts itself again, runs this test there up to this `check`, and
+does so once more for each replay that ends the process. A panic, a fault or a
+case that runs past `limit` is then shrunk as an error is, and reported as
+`error.Crashed` or `error.Hung` with the minimal tape, the case's notes and what
+the process wrote. Choose a `limit` no slow machine takes for a case that is
+well; the other cases cost what they did. Put nothing slow before the check in its test,
+and do not read from the test what the body wrote: it was written in the other
+process. A process that hangs is killed with those it started (on Windows, itself
+alone), and none outlives the test.
+
+Where a test program cannot start itself, the cases run in the test's process as
+without the option: WASI, a build without threads, the compiler back ends
+whose tests have no server mode (the self-hosted aarch64, riscv64, loongarch and
+powerpc ones), and under the fuzzer. A process that starts and does not come to
+the property fails the run as `error.Unisolated`.
+
 ### Sample types
 
 `sample` has types for testing code that takes any type apart: a serializer, a
@@ -500,23 +536,28 @@ that must never be reached is an error the body returns.
 `shakedown-fuzz` (an artifact of the package, as `shakedown-bench-compare` is)
 fuzzes a package's `check` properties off the landing path, for as long as it
 is given: `shakedown-fuzz --package ../relic --store ~/fuzz --limit 50M
---sessions 4` runs `zig build test --fuzz=<limit>`, or `bay dev test --fuzz=<limit>`
-with `--bay <path>` for a package developed with bay (or `--step <name>`, a step
-whose every test binary has a property, since the fuzzer refuses one with none)
-in the package with
-`<store>/<package>/cache` as its cache, so the fuzzer's corpora live outside
-the package and grow from session to session. Each property the fuzzer fails
-is replayed on its tape (`SHAKEDOWN_TAPE`, which `check` shrinks) and written to
+--sessions 4` runs `zig build test --fuzz=<limit>`, or `bay dev test
+--fuzz=<limit>` with `--bay <path>` for a package developed with bay (or
+`--step <name>`, a step whose every test binary has a property, since the
+fuzzer refuses one with none) in the package with `<store>/<package>/cache` as
+its cache, so the fuzzer's corpora live outside the package and grow from
+session to session. Each property the fuzzer fails is replayed on its tape
+(`SHAKEDOWN_TAPE`, which `check` shrinks) and written to
 `<store>/<package>/findings/<test>.txt` with the minimal tape, for the
 property's `.regressions`. A property that panics ends its process before
 `check` can print a tape: the input the fuzzer saved for it (`f/crash` in the
 cache) is the finding, written to the same file with the panic's message, the
 input as hex and as the tape that replays it, and whether that replay crashes
-again outside the fuzzer; a crash is not shrunk. The tape is the case's own: a `check` case that ends its process prints the tape it drew on the way out (`shakedown: a case ended the process; SHAKEDOWN_TAPE=<tape> replays it`, from a SIGABRT handler in test builds on POSIX hosts), since the input Zig's fuzzer saves need not hold the case's draws; the finding keeps the panic's stack. It exits 1 when it found
+again outside the fuzzer; a crash is shrunk when its property is checked with
+`.isolate`. The tape is the case's own: a `check` case that ends its process
+prints the tape it drew on the way out (`shakedown: a case ended the process;
+SHAKEDOWN_TAPE=<tape> replays it`, from a SIGABRT handler in test builds on
+POSIX hosts), since the input Zig's fuzzer saves need not hold the case's
+draws; the finding keeps the panic's stack. It exits 1 when it found
 something, and when a session failed otherwise or ran no input, which it reads
-from the cache, as Zig exits 0 from a bounded session either way; a test binary
-built without the fuzzer's instrumentation (the self-hosted x86_64 backend's)
-is named as such.
+from the cache, as Zig exits 0 from a bounded session either way; a test
+binary built without the fuzzer's instrumentation (the self-hosted x86_64
+backend's) is named as such.
 
 ### Growth
 

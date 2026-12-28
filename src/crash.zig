@@ -1,6 +1,7 @@
 //! A case that ends its process: a panic, a failed safety check
 //! (`unreachable`, an overflow, an index out of bounds), anything that aborts.
-//! `check` cannot shrink it or print its tape, since the process is gone, and
+//! Unless its cases have a process of their own (`CheckOptions.isolate`), `check`
+//! cannot shrink it or print its tape, since the process is gone, and
 //! under Zig's fuzzer the input the fuzzer saves need not be what the case drew
 //! (a property's draws come from the fuzzer by call site). So while a case runs,
 //! its source is known here, and a SIGABRT handler writes the case's tape to

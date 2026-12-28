@@ -180,13 +180,17 @@ test "each --build-arg reaches the step's build, in order; an unknown flag is a 
 /// The finding's test replayed on its tape, which `check` shrinks: the
 /// minimal tape it reports, or the found one when it reports none.
 fn shrink(a: std.mem.Allocator, io: Io, parent: *const std.process.Environ.Map, o: Options, package: []const u8, cache: []const u8, f: findings.Finding) ![]const u8 {
-    const output = (try replay(a, io, parent, o, package, cache, f.filter, f.tape)).output;
+    return minimalTape((try replay(a, io, parent, o, package, cache, f.filter, f.tape)).output) orelse f.tape;
+}
+
+/// The tape of `check`'s report in a replay's output; null when it printed none.
+fn minimalTape(output: []const u8) ?[]const u8 {
     var lines = std.mem.splitScalar(u8, output, '\n');
     while (lines.next()) |line| {
         const trimmed = std.mem.trim(u8, line, " \t\r");
         if (std.mem.startsWith(u8, trimmed, "tape: ")) return trimmed["tape: ".len..];
     }
-    return f.tape;
+    return null;
 }
 
 /// The test `filter` run once outside the fuzzer on `tape` (`SHAKEDOWN_TAPE`): its output,
@@ -210,8 +214,9 @@ const kept_input_most = 64 * 1024;
 /// a replay of the tape outside the fuzzer ends the same way. The tape is the one `check`
 /// printed as the case ended the process (its own draws); failing that, the saved input read as
 /// draws, which under Zig's fuzzer need not be what the case drew. Its first lines are the ones
-/// `record` writes, which preflight's fuzz step reads; a crash is not shrunk, since it ends the
-/// process that would shrink it. Returns the finding's path.
+/// `record` writes, which preflight's fuzz step reads. A crash is shrunk where the property is
+/// checked with `isolate`, whose replay reports it; it otherwise ends the process that would
+/// shrink it. Returns the finding's path.
 fn keepCrash(a: std.mem.Allocator, io: Io, parent: *const std.process.Environ.Map, o: Options, package: []const u8, cache: []const u8, dir: []const u8, c: findings.Crash) ![]const u8 {
     const saved_path = try std.Io.Dir.path.join(a, &.{ cache, "f", "crash" });
     const input: ?[]const u8 = if (!c.saved) null else aegis.own.readFile(io, .cwd(), saved_path, a, .literal("1GiB")) catch |err| input: {
@@ -225,8 +230,10 @@ fn keepCrash(a: std.mem.Allocator, io: Io, parent: *const std.process.Environ.Ma
     var stack = c.stack;
     var leaked = c.leaked;
     var again: []const u8 = "not replayed: no tape";
+    var shrunk: ?[]const u8 = null;
     if (tape) |t| {
         const replayed = try replay(a, io, parent, o, package, cache, c.filter, t);
+        shrunk = minimalTape(replayed.output);
         if (message == null) {
             message = findings.panicMessage(replayed.output) orelse findings.leakMessage(replayed.output);
             leaked = findings.panicMessage(replayed.output) == null and message != null;
@@ -245,11 +252,11 @@ fn keepCrash(a: std.mem.Allocator, io: Io, parent: *const std.process.Environ.Ma
         \\error: {s}, {s}: {s}
         \\found: {s}
         \\minimal: {s}
-        \\keep it: add "{s}" to the property's `.regressions` (a crash is not shrunk: it ends the process that would shrink it)
+        \\keep it: add "{s}" to the property's `.regressions`{s}
         \\tape: {s}
         \\replay: SHAKEDOWN_TAPE="{s}" with -Dtest-filter, outside the fuzzer: {s}
         \\
-    , .{ c.filter, kind, c.term, shown, found, found, found, whence, found, again });
+    , .{ c.filter, kind, c.term, shown, found, shrunk orelse found, shrunk orelse found, if (shrunk == null) " (not shrunk: it ends the process that would shrink it; the property's `isolate` gives it one)" else "", whence, found, again });
     if (input) |bytes| {
         const kept = bytes[0..@min(bytes.len, kept_input_most)];
         if (kept.len == 0) {

@@ -52,6 +52,9 @@ test {
     _ = @import("utf8.zig");
     _ = @import("shrink.zig");
     _ = @import("check.zig");
+    _ = @import("kept.zig");
+    _ = @import("isolate.zig");
+    _ = @import("isolate_test.zig");
     _ = @import("target.zig");
     _ = @import("Sim.zig");
     _ = @import("sim/Core.zig");

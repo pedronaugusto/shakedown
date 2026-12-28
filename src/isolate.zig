@@ -1,0 +1,756 @@
+//! A property's cases in a process of their own, so that one which ends the
+//! process, or never ends, is shrunk as any failure is.
+//!
+//! The parent, a test in `check`, starts its own executable with `--listen=-`,
+//! the protocol Zig's build runner speaks with a test program: it asks for the
+//! tests' names, finds its own by `@src()`, and asks for that test to be run, once
+//! for each request it has. The test comes to the same `check` in the child, which
+//! knows itself by `variable` in its environment and answers the request there.
+//!
+//! The two share a mapped file: the request, the answer, and the storage the
+//! child's `Source` records into. The parent reads the tape there however the
+//! child ended.
+//!
+//! No wait of the parent is without an end: it wakes several times within a
+//! case's limit and looks at the number of cases begun. The child is the leader
+//! of a process group, which is killed whole and reaped; a thread of the child
+//! ends it should the parent be gone while a case hangs, and the runner ends when
+//! its standard input does.
+const builtin = @import("builtin");
+const std = @import("std");
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+const aegis = @import("aegis");
+const Source = @import("Source.zig");
+const Tape = Source.Tape;
+const expect = @import("expect.zig");
+
+/// How `check` runs a property's cases in another process (`CheckOptions.isolate`).
+pub const Isolation = struct {
+    /// How long a case may run before it is a hang, and fails. Give what no slow
+    /// machine takes for a case that is well.
+    limit: Io.Duration,
+    /// How long the shrinking of a failure may take: a case that ends its
+    /// process costs a new one for each replay.
+    shrink_for: Io.Duration = .fromSeconds(60),
+    /// How long the test may take from its start to this `check`, and from one
+    /// case to the next.
+    start: Io.Duration = .fromSeconds(60),
+};
+
+/// Whether the test runner has a server mode to be started in: the simple one,
+/// which these back ends get, does not.
+pub const served = switch (builtin.zig_backend) {
+    .stage2_aarch64, .stage2_loongarch, .stage2_powerpc, .stage2_riscv64 => false,
+    else => true,
+};
+
+/// Whether this build can start itself again.
+pub const supported = builtin.is_test and served and !builtin.single_threaded and std.process.can_spawn;
+
+const is_windows = builtin.target.os.tag == .windows;
+
+/// The variable that names the shared file to a child.
+const variable = "SHAKEDOWN_ISOLATED";
+/// Where the shared files are, from the directory a test runs in.
+const directory = ".zig-cache/shakedown/isolated";
+/// What a shared file begins with.
+const stamp: u64 = 0x5348_414b_4544_4f31;
+/// The most of a child's standard error a report shows.
+const most_said = 64 * 1024;
+/// The longest message a test runner may send: the names of its tests.
+const most_message = 64 * 1024 * 1024;
+
+/// What a request asks of the child.
+pub const Request = enum(u32) {
+    /// The run: every case until one fails.
+    run,
+    /// One case, from the request's choices.
+    replay,
+    /// As `replay`, its notes and its error's trace written to standard error.
+    report,
+};
+
+/// What the child says a request came to.
+pub const Outcome = enum(u32) {
+    /// Nothing yet.
+    none,
+    passed,
+    discarded,
+    /// A case failed with the error given; its tape is the recorded one.
+    failed,
+    /// The run ended with the error given and no failing case.
+    ended,
+};
+
+/// A count that goes up by one with each case begun.
+const CaseNumber = enum(u32) { _ };
+const Running = enum(u32) { no, yes, _ };
+
+/// The head of the shared file. One executable writes and reads it, so its layout
+/// is its own.
+const Shared = struct {
+    stamp: u64,
+    /// The choices each of the storages after it holds.
+    capacity: u32,
+    /// Which of the test's isolated checks the requests are for.
+    call: u32,
+    /// The request's number, one more for each.
+    number: u32,
+    request: u32,
+    choices: u32,
+    /// The number of the request answered last.
+    answered: u32,
+    outcome: u32,
+    err: u32,
+    begun: aegis.Atomic(CaseNumber),
+    running: aegis.Atomic(Running),
+    /// Where the case running came from, as the report says it.
+    origin_len: u32,
+    origin: [240]u8,
+};
+
+/// The shared file's parts: its head, the request's choices, and what the child's
+/// source records, its choices, their bounds and its spans in that order.
+const View = struct {
+    shared: *Shared,
+    request: []u64,
+    recording: []align(8) u8,
+
+    const head = std.mem.alignForward(usize, @sizeOf(Shared), 16);
+    const per_choice = 2 * @sizeOf(u64) + @sizeOf(Tape.Span);
+
+    /// The bytes a file for `capacity` choices takes; null past what an address counts.
+    fn size(capacity: u32) ?usize {
+        const all = @as(u64, capacity) * (@sizeOf(u64) + per_choice) + head;
+        return std.math.cast(usize, all);
+    }
+
+    /// `memory` is `size(capacity)` bytes.
+    fn of(memory: []align(std.heap.page_size_min) u8, capacity: u32) View {
+        const requested = head + @as(usize, capacity) * @sizeOf(u64);
+        return .{
+            .shared = @ptrCast(memory.ptr), // safe: the memory begins on a page, and `head` holds a Shared
+            .request = @ptrCast(@as([]align(8) u8, @alignCast(memory[head..requested]))), // safe: `head` is a multiple of 16
+            .recording = @alignCast(memory[requested..]), // safe: whole u64s after `head`
+        };
+    }
+
+    fn recorded(v: View) struct { choices: []u64, bounds: []u64, spans: []Tape.Span } {
+        const words = @as(usize, v.shared.capacity) * @sizeOf(u64);
+        return .{
+            .choices = @ptrCast(@as([]align(8) u8, @alignCast(v.recording[0..words]))), // safe: whole u64s from an aligned start
+            .bounds = @ptrCast(@as([]align(8) u8, @alignCast(v.recording[words..][0..words]))), // safe: as the choices
+            .spans = @ptrCast(@as([]align(8) u8, @alignCast(v.recording[2 * words ..]))), // safe: as the choices; a span needs less
+        };
+    }
+};
+
+/// The checks of the current test that were given `isolate`, counted so that the
+/// child knows which of them a request is for.
+var calls: struct { of: u64 = 0, request: u32 = 0, count: u32 = 0 } = .{};
+
+/// Which of its test's isolated checks this call is, from 0. A test runs from its
+/// start for each request, and begins to count again.
+fn callOf(src: std.lang.SourceLocation, request: u32) u32 {
+    var hash: std.hash.Wyhash = .init(0);
+    for ([_][]const u8{ src.module, src.file, src.fn_name }) |part| {
+        hash.update(part);
+        hash.update(&.{0});
+    }
+    const of = hash.final();
+    if (calls.of == of and calls.request == request) {
+        calls.count += 1;
+    } else calls = .{ .of = of, .request = request };
+    return calls.count;
+}
+
+/// The child's end: what `check` reads a request from and answers it to.
+pub const Hand = struct {
+    view: View,
+    storage: std.heap.FixedBufferAllocator,
+
+    /// Whether the request is for the check at `src` called now.
+    pub fn asks(h: *const Hand, src: std.lang.SourceLocation) bool {
+        const s = h.view.shared;
+        return callOf(src, s.number) == s.call and s.answered != s.number;
+    }
+
+    pub fn request(h: *const Hand) Request {
+        return std.enums.fromInt(Request, h.view.shared.request) orelse .run;
+    }
+
+    pub fn choices(h: *const Hand) []const u64 {
+        return h.view.request[0..@min(h.view.shared.choices, h.view.request.len)];
+    }
+
+    /// The source of a run's cases, recording where the parent can read it.
+    pub fn source(h: *Hand) Source.InitError!Source {
+        @memset(h.view.recording, 0);
+        h.storage = .init(h.view.recording);
+        return .initRecording(h.storage.allocator(), .{ .prng = 0 }, .{ .max_choices = h.view.shared.capacity });
+    }
+
+    /// A case from `origin` begins; `last` is the source as the case before left it.
+    pub fn begin(h: *Hand, last: *const Source, origin: anytype) void {
+        const s = h.view.shared;
+        // A choice's bound is never 0, so the bounds say how many were drawn.
+        const recorded = h.view.recorded();
+        @memset(recorded.bounds[0..last.tape().bounds.len], 0);
+        @memset(recorded.spans[0..last.tape().spans.len], .{ .start = 0, .end = 0, .depth = 0 });
+        var w: Io.Writer = .fixed(&s.origin);
+        w.print("{f}", .{origin}) catch {}; // a label too long for the room is cut there
+        s.origin_len = @intCast(w.end); // safe: at most the room's 240
+        s.begun.store(@fromBackingInt(@backingInt(s.begun.load(.monotonic)) +% 1), .release);
+        s.running.store(.yes, .release);
+    }
+
+    pub fn end(h: *Hand) void {
+        h.view.shared.running.store(.no, .release);
+    }
+
+    pub fn answered(h: *const Hand) bool {
+        return h.view.shared.answered == h.view.shared.number;
+    }
+
+    pub fn answer(h: *Hand, outcome: Outcome, err: ?anyerror) void {
+        const s = h.view.shared;
+        s.outcome = @backingInt(outcome);
+        s.err = if (err) |e| @intFromError(e) else 0;
+        s.answered = s.number;
+    }
+};
+
+/// The child's hand, for the life of the process: its guard reads it.
+var hand: ?Hand = null;
+
+/// Which end this process is.
+pub const Role = union(enum) {
+    parent,
+    /// Null when the file the parent named cannot be had: the property is then
+    /// not run, and the parent hears that it was not.
+    child: ?*Hand,
+};
+
+pub fn role(gpa: Allocator, isolation: Isolation) Allocator.Error!Role {
+    if (hand) |*h| return .{ .child = h };
+    const path = std.testing.environ.getAlloc(gpa, variable) catch |err| switch (err) {
+        error.OutOfMemory => |e| return e,
+        else => return .parent,
+    };
+    defer gpa.free(path);
+    hand = .{ .view = openView(path) catch return .{ .child = null }, .storage = .init(&.{}) };
+    if (std.Thread.spawn(.{}, guard, .{ hand.?.view.shared, isolation.limit })) |thread| {
+        thread.detach();
+    } else |_| {} // the parent still ends a case that hangs
+    return .{ .child = &hand.? };
+}
+
+/// The shared file at `path`, mapped until the process ends.
+fn openView(path: []const u8) !View {
+    const io = std.testing.io;
+    const file = try Io.Dir.openFileAbsolute(io, path, .{ .mode = .read_write });
+    const len = std.math.cast(usize, (try file.stat(io)).size) orelse return error.TooLong;
+    if (len < View.head) return error.TooShort;
+    const map = try Io.File.MemoryMap.create(io, file, .{ .len = len });
+    if (map.section == null) return error.NotShared;
+    const shared: *const Shared = @ptrCast(map.memory.ptr); // safe: a page's start, `head` bytes of it checked above
+    if (shared.stamp != stamp or View.size(shared.capacity) != len) return error.NotShared;
+    return .of(map.memory, shared.capacity);
+}
+
+/// Ends the process once a case has run for twice its limit: the parent ends it
+/// at the limit, unless the parent is gone.
+fn guard(shared: *Shared, limit: Io.Duration) void {
+    const io = Io.Threaded.global_single_threaded.io();
+    const wait: Io.Clock.Duration = .{ .raw = limit, .clock = .awake };
+    var before = shared.begun.load(.acquire);
+    var stood: u2 = 0;
+    while (true) {
+        wait.sleep(io) catch {}; // this thread is never canceled
+        const now = shared.begun.load(.acquire);
+        stood = if (now == before and shared.running.load(.acquire) == .yes) stood + 1 else 0;
+        if (stood == 2) std.process.abort();
+        before = now;
+    }
+}
+
+/// How a case ended its process.
+pub const Died = struct {
+    /// Null where the system does not say.
+    term: ?std.process.Child.Term,
+    /// What its panic said, without what changes from case to case.
+    said: u64,
+};
+
+/// What a request came to, as the parent sees it.
+pub const Answer = union(enum) {
+    passed,
+    discarded,
+    failed: anyerror,
+    died: Died,
+    /// A case ran past its limit.
+    hung,
+    /// The run ended with no failing case, and this error.
+    ended: anyerror,
+    /// The child did not come to the property: `Parent.why`.
+    lost,
+
+    /// Whether `a` and `b` are one failure.
+    pub fn same(a: Answer, b: Answer) bool {
+        return switch (a) {
+            .failed => |err| b == .failed and b.failed == err,
+            .died => |died| b == .died and b.died.said == died.said and std.meta.eql(b.died.term, died.term),
+            .hung => b == .hung,
+            .passed, .discarded, .ended, .lost => false,
+        };
+    }
+};
+
+const Error = Allocator.Error || error{Lost};
+
+/// A child and what is read of it. It stays where it is made: its reader's parts
+/// point to one another.
+const Process = struct {
+    child: std.process.Child,
+    streams: Io.File.MultiReader.Buffer(1),
+    reader: Io.File.MultiReader,
+    log: Io.File,
+    /// The test's place among the runner's own.
+    index: u32,
+};
+
+/// The parent's end. `init` fills it where it stays; `deinit` ends the child.
+pub const Parent = struct {
+    gpa: Allocator,
+    io: Io,
+    src: std.lang.SourceLocation,
+    isolation: Isolation,
+    dir: Io.Dir,
+    /// The shared file's name in `dir`, and the log's.
+    names: [2][20]u8,
+    path: [:0]u8,
+    file: Io.File,
+    map: Io.File.MemoryMap,
+    view: View,
+    spans: std.ArrayList(Tape.Span) = .empty,
+    process: ?*Process = null,
+    /// Where the current request's part of the log begins.
+    log_from: u64 = 0,
+    /// What the child could not do, after `lost`, and the error it was.
+    why: []const u8 = "",
+    cause: ?anyerror = null,
+
+    /// `max_choices` is the property's, whose source records in the shared file.
+    pub fn init(p: *Parent, gpa: Allocator, src: std.lang.SourceLocation, isolation: Isolation, max_choices: u32) !void {
+        const io = std.testing.io;
+        const size = View.size(max_choices) orelse return error.TooManyChoices;
+        const dir = try Io.Dir.cwd().createDirPathOpen(io, directory, .{});
+        errdefer dir.close(io);
+        var random: [8]u8 = undefined;
+        io.random(&random);
+        const name = std.fmt.hex(std.mem.readInt(u64, &random, .little));
+        const names: [2][20]u8 = .{ name ++ ".map".*, name ++ ".log".* };
+        const file = try dir.createFile(io, &names[0], .{ .read = true, .exclusive = true });
+        errdefer {
+            file.close(io);
+            dir.deleteFile(io, &names[0]) catch {}; // a file of the cache is left in it
+        }
+        try file.setLength(io, size);
+        const path = try dir.realPathFileAlloc(io, &names[0], gpa);
+        errdefer gpa.free(path);
+        var map = try Io.File.MemoryMap.create(io, file, .{ .len = size, .populate = false });
+        errdefer map.destroy(io);
+        if (map.section == null) return error.NotShared;
+        const view: View = .of(map.memory, max_choices);
+        view.shared.* = .{
+            .stamp = stamp,
+            .capacity = max_choices,
+            .call = callOf(src, 0),
+            .number = 0,
+            .request = 0,
+            .choices = 0,
+            .answered = 0,
+            .outcome = 0,
+            .err = 0,
+            .begun = .init(@fromBackingInt(0)),
+            .running = .init(.no),
+            .origin_len = 0,
+            .origin = @splat(0),
+        };
+        p.* = .{ .gpa = gpa, .io = io, .src = src, .isolation = isolation, .dir = dir, .names = names, .path = path, .file = file, .map = map, .view = view };
+    }
+
+    pub fn deinit(p: *Parent) void {
+        _ = p.end();
+        p.map.destroy(p.io);
+        p.file.close(p.io);
+        // Files of the cache that cannot be deleted are left in it.
+        for (&p.names) |*name| p.dir.deleteFile(p.io, name) catch {};
+        p.dir.close(p.io);
+        p.gpa.free(p.path);
+        p.spans.deinit(p.gpa);
+        p.* = undefined;
+    }
+
+    /// Asks the child for `request`, of `choices`, starting one where there is none.
+    pub fn ask(p: *Parent, request: Request, choices: []const u64) Allocator.Error!Answer {
+        return p.answerTo(request, choices) catch |err| switch (err) {
+            error.OutOfMemory => |e| return e,
+            error.Lost => {
+                _ = p.end();
+                return .lost;
+            },
+        };
+    }
+
+    fn answerTo(p: *Parent, request: Request, choices: []const u64) Error!Answer {
+        const s = p.view.shared;
+        const process = p.process orelse try p.start();
+        const room = @min(choices.len, p.view.request.len);
+        @memcpy(p.view.request[0..room], choices[0..room]);
+        s.choices = @intCast(room); // safe: at most the capacity, a u32
+        s.request = @backingInt(request);
+        s.number +%= 1;
+        s.running.store(.no, .release);
+        p.log_from = (process.log.stat(p.io) catch |err| return p.lose("its log was not measured", err)).size;
+        var index: [4]u8 = undefined;
+        std.mem.writeInt(u32, &index, process.index, .little);
+        try p.send(process, .run_test, &index);
+
+        var seen = s.begun.load(.acquire);
+        var since = Io.Clock.awake.now(p.io);
+        while (true) {
+            const message = p.receive(process, p.pace()) catch |err| switch (err) {
+                error.OutOfMemory, error.Lost => |e| return e,
+                error.TimedOut => {
+                    const now = Io.Clock.awake.now(p.io);
+                    const begun = s.begun.load(.acquire);
+                    if (begun != seen) {
+                        seen = begun;
+                        since = now;
+                        continue;
+                    }
+                    const stood = since.durationTo(now).nanoseconds;
+                    if (s.running.load(.acquire) == .yes) {
+                        if (stood < p.isolation.limit.nanoseconds) continue;
+                        // One that ended while something it started kept its
+                        // output open died, and did not hang.
+                        const term = p.end();
+                        if (killed(term)) return .hung;
+                        return .{ .died = .{ .term = term, .said = try p.saidHash() } };
+                    }
+                    if (stood < p.isolation.start.nanoseconds) continue;
+                    return p.lose("the test did not come to the property in time", error.Timeout);
+                },
+                error.Ended => {
+                    const term = p.end();
+                    if (s.running.load(.acquire) != .yes) return p.lose("its process ended outside a case", null);
+                    return .{ .died = .{ .term = term, .said = try p.saidHash() } };
+                },
+            };
+            if (message.tag == @backingInt(std.zig.Server.Message.Tag.test_results)) break;
+        }
+        if (s.answered != s.number) return p.lose("the test ended and had not come to the property", null);
+        const answer: Answer = switch (std.enums.fromInt(Outcome, s.outcome) orelse .none) {
+            .none => return p.lose("it gave no answer", null),
+            .passed => .passed,
+            .discarded => .discarded,
+            .failed => .{ .failed = p.givenError() },
+            .ended => .{ .ended = p.givenError() },
+        };
+        // What the case kept went with its allocator: nothing runs after it there.
+        if (answer == .failed and answer.failed == error.Leaked) _ = p.end();
+        return answer;
+    }
+
+    fn givenError(p: *const Parent) anyerror {
+        const code = std.math.cast(@Int(.unsigned, @bitSizeOf(anyerror)), p.view.shared.err) orelse return error.Unexpected;
+        return if (code == 0) error.Unexpected else @errorFromInt(code); // safe: the child, this same executable, wrote an error of its own
+    }
+
+    /// How often the parent looks at the child: eight times within a case's limit.
+    fn pace(p: *const Parent) Io.Duration {
+        return .{ .nanoseconds = std.math.clamp(@divTrunc(p.isolation.limit.nanoseconds, 8), std.time.ns_per_ms, 100 * std.time.ns_per_ms) };
+    }
+
+    /// The tape of the last case the child ran, as far as it had drawn. Valid
+    /// until the next request.
+    pub fn tape(p: *Parent) Allocator.Error!Tape {
+        const recorded = p.view.recorded();
+        const drawn = std.mem.findScalar(u64, recorded.bounds, 0) orelse recorded.bounds.len;
+        p.spans.clearRetainingCapacity();
+        for (recorded.spans) |span| {
+            // One still open when the case ended, and the room past them, end at 0.
+            if (span.end <= span.start or span.end > drawn) continue;
+            try p.spans.append(p.gpa, span);
+        }
+        return .{ .choices = recorded.choices[0..drawn], .bounds = recorded.bounds[0..drawn], .spans = p.spans.items };
+    }
+
+    /// Where the last case came from.
+    pub fn origin(p: *const Parent) []const u8 {
+        const s = p.view.shared;
+        return s.origin[0..@min(s.origin_len, s.origin.len)];
+    }
+
+    /// What the child wrote to its standard error in the last request, its end
+    /// where that is long. The caller frees it.
+    pub fn said(p: *Parent, gpa: Allocator) Allocator.Error![]u8 {
+        var bytes: std.ArrayList(u8) = .empty;
+        defer bytes.deinit(gpa);
+        try bytes.ensureTotalCapacityPrecise(gpa, most_said);
+        const len = p.readLog(bytes.allocatedSlice()) catch 0; // a log that is not read says nothing
+        return gpa.dupe(u8, bytes.allocatedSlice()[0..len]);
+    }
+
+    fn readLog(p: *Parent, room: []u8) !usize {
+        const log = try p.dir.openFile(p.io, &p.names[1], .{});
+        defer log.close(p.io);
+        const size = (try log.stat(p.io)).size;
+        return log.readPositionalAll(p.io, room, @max(@min(p.log_from, size), size -| room.len));
+    }
+
+    /// A hash of what the panic said, with each word that has a digit left out:
+    /// an address, a length or an index changes as a case shrinks.
+    fn saidHash(p: *Parent) Allocator.Error!u64 {
+        const text = try p.said(p.gpa);
+        defer p.gpa.free(text);
+        return panicHash(text);
+    }
+
+    fn lose(p: *Parent, why: []const u8, cause: ?anyerror) Error {
+        if (cause) |err| if (err == error.OutOfMemory) return error.OutOfMemory;
+        p.why = why;
+        p.cause = cause;
+        return error.Lost;
+    }
+
+    /// Starts a child and finds the test in it.
+    fn start(p: *Parent) Error!*Process {
+        const exe = std.process.executablePathAlloc(p.io, p.gpa) catch |err| return p.lose("the test's executable was not found", err);
+        defer p.gpa.free(exe);
+        var environ = std.testing.environ.createMap(p.gpa) catch |err| return p.lose("the environment was not read", err);
+        defer environ.deinit();
+        try environ.put(variable, p.path);
+        var seed: [32]u8 = undefined;
+        const seed_flag = std.mem.print(&seed, "--seed=0x{x}", .{std.testing.random_seed}) catch unreachable; // unreachable: 17 bytes at most
+        const log = p.dir.createFile(p.io, &p.names[1], .{ .read = true }) catch |err| return p.lose("its log was not made", err);
+        const process = p.gpa.create(Process) catch |err| {
+            log.close(p.io);
+            return err;
+        };
+        process.log = log;
+        process.index = 0;
+        process.child = std.process.spawn(p.io, .{
+            .argv = &.{ exe, "--listen=-", seed_flag, "--cache-dir=.zig-cache" },
+            .environ_map = &environ,
+            .stdin = .pipe,
+            .stdout = .pipe,
+            .stderr = .{ .file = log },
+            .pgid = if (is_windows) null else 0,
+            .create_no_window = true,
+        }) catch |err| {
+            log.close(p.io);
+            p.gpa.destroy(process);
+            return p.lose("its process was not started", err);
+        };
+        process.reader.init(p.gpa, p.io, process.streams.toStreams(), &.{process.child.stdout.?});
+        p.process = process;
+        p.log_from = 0;
+
+        try p.send(process, .query_test_metadata, &.{});
+        const names = while (true) {
+            const message = p.receive(process, p.isolation.start) catch |err| switch (err) {
+                error.OutOfMemory, error.Lost => |e| return e,
+                error.TimedOut => return p.lose("the test runner did not list its tests in time", error.Timeout),
+                error.Ended => return p.lose("the test runner ended before it listed its tests", null),
+            };
+            if (message.tag == @backingInt(std.zig.Server.Message.Tag.test_metadata)) break message.body;
+        };
+        process.index = indexOf(names, p.src) orelse return p.lose("no test of its runner is the one src names: give the test's own @src()", null);
+        return process;
+    }
+
+    /// Ends the child, if there is one, with every process of its group, and
+    /// reaps it. How it ended, where the system says.
+    fn end(p: *Parent) ?std.process.Child.Term {
+        const process = p.process orelse return null;
+        p.process = null;
+        defer {
+            process.log.close(p.io);
+            p.gpa.destroy(process);
+        }
+        if (comptime is_windows) {
+            process.reader.deinit();
+            process.child.kill(p.io);
+            return null;
+        }
+        // A group that is gone needs no signal, and its leader is still to be reaped.
+        if (process.child.id) |id| std.posix.kill(-id, .KILL) catch {};
+        process.reader.deinit();
+        return process.child.wait(p.io) catch {
+            process.child.kill(p.io);
+            return null;
+        };
+    }
+
+    fn send(p: *Parent, process: *Process, tag: std.zig.Client.Message.Tag, body: []const u8) Error!void {
+        var bytes: [12]u8 = undefined;
+        std.mem.writeInt(u32, bytes[0..4], @backingInt(tag), .little);
+        std.mem.writeInt(u32, bytes[4..8], @intCast(body.len), .little); // safe: a test's index or nothing
+        @memcpy(bytes[8..][0..body.len], body);
+        process.child.stdin.?.writeStreamingAll(p.io, bytes[0 .. 8 + body.len]) catch |err| return p.lose("its process took no request", err);
+    }
+
+    const Message = struct { tag: u32, body: []const u8 };
+
+    /// The runner's next message, its body valid until the next; `TimedOut`
+    /// after `wait`, and `Ended` when its output did.
+    fn receive(p: *Parent, process: *Process, wait: Io.Duration) (Error || error{ TimedOut, Ended })!Message {
+        const until = (Io.Timeout{ .duration = .{ .raw = wait, .clock = .awake } }).toDeadline(p.io);
+        const r = process.reader.reader(0);
+        while (true) {
+            const have = r.buffered();
+            if (have.len >= 8) {
+                const len = std.mem.readInt(u32, have[4..8], .little);
+                if (len > most_message) return p.lose("its output is no test runner's", null);
+                if (have.len - 8 >= len) {
+                    r.toss(8 + @as(usize, len));
+                    return .{ .tag = std.mem.readInt(u32, have[0..4], .little), .body = have[8..][0..len] };
+                }
+            }
+            process.reader.fill(4096, until) catch |err| switch (err) {
+                error.Timeout => return error.TimedOut,
+                error.EndOfStream => return error.Ended,
+                else => |e| return p.lose("its output was not read", e),
+            };
+        }
+    }
+};
+
+/// Whether the parent's own signal ended the child.
+fn killed(term: ?std.process.Child.Term) bool {
+    const t = term orelse return true;
+    return t == .signal and t.signal == .KILL;
+}
+
+/// The index of the test `src` lies in among the names of a `test_metadata`
+/// message; null when none is it, or the message is no such one. A test's name
+/// is its file's path with dots, the containers it lies in, and its own.
+fn indexOf(body: []const u8, src: std.lang.SourceLocation) ?u32 {
+    if (body.len < 8) return null;
+    const text_len = std.mem.readInt(u32, body[0..4], .little);
+    const count = std.mem.readInt(u32, body[4..8], .little);
+    if (@as(u64, count) * 8 + text_len != body.len - 8) return null;
+    const offsets = body[8..][0 .. @as(usize, count) * 4];
+    const text = body[body.len - text_len ..];
+    var by_name: ?u32 = null;
+    var several = false;
+    for (0..count) |i| {
+        const offset = std.mem.readInt(u32, offsets[i * 4 ..][0..4], .little);
+        if (offset >= text.len) return null;
+        const rest = text[offset..];
+        const name = rest[0 .. std.mem.findScalar(u8, rest, 0) orelse return null];
+        if (!std.mem.endsWith(u8, name, src.fn_name)) continue;
+        const before = name[0 .. name.len - src.fn_name.len];
+        if (before.len > 0 and before[before.len - 1] != '.') continue;
+        if (inFile(before, src.file)) return @intCast(i); // safe: below the count, a u32
+        if (by_name != null) several = true;
+        by_name = @intCast(i); // safe: as above
+    }
+    return if (several) null else by_name;
+}
+
+/// Whether a test's name up to its own part begins with `file`'s path, dotted.
+fn inFile(before: []const u8, file: []const u8) bool {
+    const stem = file[0 .. std.mem.findScalarLast(u8, file, '.') orelse file.len];
+    if (before.len <= stem.len or before[stem.len] != '.') return false;
+    for (before[0..stem.len], stem) |have, want| {
+        const dotted = if (want == '/' or want == '\\') '.' else want;
+        if (have != dotted) return false;
+    }
+    return true;
+}
+
+fn panicHash(text: []const u8) u64 {
+    var hash: std.hash.Wyhash = .init(0);
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    const line = while (lines.next()) |line| {
+        if (std.mem.find(u8, line, "panic: ")) |at| break line[at..];
+        if (std.mem.find(u8, line, " at address ")) |at| break line[0..at];
+    } else "";
+    var at: usize = 0;
+    while (at < line.len) {
+        var end = at;
+        var digits = false;
+        while (end < line.len and std.ascii.isAlphanumeric(line[end])) : (end += 1) digits = digits or std.ascii.isDigit(line[end]);
+        if (end == at) end += 1;
+        if (!digits) hash.update(line[at..end]);
+        at = end;
+    }
+    return hash.final();
+}
+
+test "a test is found by its own name in its file, and a message that is none finds nothing" {
+    const src: std.lang.SourceLocation = .{ .module = "root", .file = "net/tcp.zig", .fn_name = "test.connects", .line = 1, .column = 1 };
+    const names = [_][]const u8{ "net.udp.test.connects", "net.tcp.test.reconnects", "net.tcp.Server.test.connects" };
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(std.testing.allocator);
+    const gpa = std.testing.allocator;
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(gpa);
+    try body.appendNTimes(gpa, 0, 8 + names.len * 8);
+    for (names, 0..) |name, i| {
+        std.mem.writeInt(u32, body.items[8 + i * 4 ..][0..4], @intCast(text.items.len), .little);
+        try text.appendSlice(gpa, name);
+        try text.append(gpa, 0);
+    }
+    std.mem.writeInt(u32, body.items[0..4], @intCast(text.items.len), .little);
+    std.mem.writeInt(u32, body.items[4..8], names.len, .little);
+    try body.appendSlice(gpa, text.items);
+    try expect.equal(2, indexOf(body.items, src).?);
+    var elsewhere = src;
+    elsewhere.file = "tcp.zig";
+    // Two tests have the name, and neither lies in the file.
+    try expect.equal(null, indexOf(body.items, elsewhere));
+    elsewhere.fn_name = "test.reconnects";
+    try expect.equal(1, indexOf(body.items, elsewhere).?);
+    for (0..body.items.len) |len| try expect.equal(null, indexOf(body.items[0..len], src));
+    std.mem.writeInt(u32, body.items[4..8], std.math.maxInt(u32), .little);
+    try expect.equal(null, indexOf(body.items, src));
+}
+
+test "two panics are one when only their numbers differ" {
+    const a = "thread 71 panic: index out of bounds: index 12, len 8\nsrc/a.zig:3:1: 0x1f in f\n";
+    try expect.equal(panicHash(a), panicHash("note\nthread 9 panic: index out of bounds: index 900, len 1\n"));
+    try std.testing.expect(panicHash(a) != panicHash("thread 71 panic: integer overflow\n"));
+    try expect.equal(panicHash("Segmentation fault at address 0x7fab\n"), panicHash("Segmentation fault at address 0x0\n"));
+    try expect.equal(panicHash(""), panicHash("nothing of the kind\n"));
+}
+
+test "the shared file's parts lie apart, each as large as it must be" {
+    const gpa = std.testing.allocator;
+    const size = View.size(100).?;
+    const memory = try gpa.alignedAlloc(u8, .fromByteUnits(std.heap.page_size_min), size);
+    defer gpa.free(memory);
+    @memset(memory, 0);
+    const view: View = .of(memory, 100);
+    view.shared.capacity = 100;
+    const recorded = view.recorded();
+    try expect.equal(100, view.request.len);
+    try expect.equal(100, recorded.choices.len);
+    try expect.equal(100, recorded.bounds.len);
+    try expect.equal(100, recorded.spans.len);
+    try std.testing.expect(@intFromPtr(view.request.ptr) >= @intFromPtr(memory.ptr) + @sizeOf(Shared));
+    try expect.equal(@intFromPtr(memory.ptr) + size, @intFromPtr(recorded.spans.ptr + 100));
+    // A source records where the parent looks for it.
+    var h: Hand = .{ .view = view, .storage = .init(&.{}) };
+    var source = try h.source();
+    defer source.deinit();
+    const mark = source.begin();
+    _ = source.below(9);
+    source.end(mark);
+    try expect.equal(9, recorded.bounds[0]);
+    try expect.equal(1, recorded.spans[0].end);
+}

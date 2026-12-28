@@ -8,6 +8,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `CheckOptions.isolate` (`Isolation`) runs a property's cases in a process of their own, the test program started again: a case that panics, faults or runs past a limit fails as `error.Crashed` or `error.Hung` and is shrunk, and `shakedown-fuzz` writes such a crash's minimal tape.
+- `CheckOptions.src`, the test's `@src()`: a failure's minimal tape is kept in `.zig-cache/shakedown/failing`, and the next run tries it first.
 - A `Machine` driver that declares `invariant(driver, io, state)` has it called before the first command and after each whose postcondition held.
 - `Sim.Net.partitionOneWay` cuts what some nodes send to others and leaves what they send back.
 - `gen.pattern` draws text of a shape, and `Pattern` matches it: characters, classes, groups, alternatives and bounded repeats, read at compile time, matched without backtracking.

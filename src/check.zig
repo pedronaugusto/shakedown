@@ -23,6 +23,11 @@
 //! never sees when the test frees it there. Such a case is reported as it
 //! ran, not shrunk, and no case runs after it: what it kept went with its
 //! allocator.
+//!
+//! Given the test's place (`CheckOptions.src`), a failure's minimal tape is kept
+//! for the next run to try first (`kept.zig`), and the cases may run in a
+//! process of their own (`CheckOptions.isolate`, `isolate.zig`), where one that
+//! panics or hangs is shrunk as one that returns an error is.
 const builtin = @import("builtin");
 const std = @import("std");
 const expect = @import("expect.zig");
@@ -37,6 +42,8 @@ const Sim = @import("Sim.zig");
 const swarm_mod = @import("swarm.zig");
 const points = @import("points.zig");
 const crash = @import("crash.zig");
+const isolate = @import("isolate.zig");
+const kept = @import("kept.zig");
 
 /// One run of a property's body.
 pub const Case = struct {
@@ -49,6 +56,7 @@ pub const Case = struct {
 
     /// Kept, and printed, only for the final, minimal failing case.
     pub fn note(c: *Case, comptime fmt: []const u8, args: anytype) void {
+        if (c.runner.live) return aside("    " ++ fmt ++ "\n", args);
         const notes = &(c.runner.notes orelse return);
         notes.print(c.runner.gpa, "    " ++ fmt ++ "\n", args) catch |err| c.runner.unkept(err);
     }
@@ -127,6 +135,22 @@ pub const CheckOptions = struct {
     seed: ?u64 = null,
     /// Tapes (as `Tape.format` writes them) run first, every time.
     regressions: []const []const u8 = &.{},
+    /// The test the property is in, given as `@src()`. A failing case's minimal
+    /// tape is then kept in `.zig-cache/shakedown/failing`, and the next run tries
+    /// the tapes kept there first. They are this machine's; one to keep for
+    /// everyone goes into `regressions`. With `diagnostics` none is kept or
+    /// tried: the caller has the report.
+    src: ?std.lang.SourceLocation = null,
+    /// Runs the cases in a process of their own, so that one that ends the
+    /// process (a panic, a fault) or runs past `Isolation.limit` fails as
+    /// `error.Crashed` or `error.Hung` and is shrunk. It needs `src`, the test's own
+    /// `@src()`: the test program starts itself again and runs that test from its
+    /// start to this `check`, once for each replay, so nothing slow belongs
+    /// before it. What the body writes to its context stays in that process.
+    /// Where a process cannot be started (WASI, a single-threaded build, the
+    /// back ends whose test runner has no server mode) and under the fuzzer, the
+    /// cases run in this one.
+    isolate: ?isolate.Isolation = null,
     /// Replays the shrinker may make.
     max_shrink_runs: u32 = 5_000,
     /// The most choices a case may draw; a larger one is discarded.
@@ -154,7 +178,10 @@ pub const CheckOptions = struct {
 /// How a property failed: its minimal tape, and the report `check` prints.
 pub const CheckReport = struct {
     /// What the minimal case returned; `error.Unreached` when every case
-    /// passed and a point of `reach` was reached by none.
+    /// passed and a point of `reach` was reached by none. In a process of its own
+    /// (`CheckOptions.isolate`), `error.Crashed` for a case that ended it,
+    /// `error.Hung` for one that ran past its limit, and `error.Unisolated` when
+    /// that process did not come to the property.
     err: anyerror,
     /// The minimal failing tape; empty for `error.Unreached`.
     tape: []u64,
@@ -183,7 +210,9 @@ pub const CheckError = error{ PropertyFailed, OutOfMemory, Unsatisfiable, Invali
 /// does, is discarded. `SHAKEDOWN_TAPE=<tape>` replays exactly that tape
 /// instead, in every property the test binary runs; select one with
 /// `-Dtest-filter`. With `std.testing.allocator` as `given`, each case has
-/// one of its own, its leaks failing the run (`PerCase`).
+/// one of its own, its leaks failing the run (`PerCase`). With the options'
+/// `src`, the tapes of failures kept on this machine run before the
+/// regressions.
 pub fn check(
     given: Allocator,
     ctx: anytype,
@@ -191,18 +220,46 @@ pub fn check(
     options: CheckOptions,
 ) CheckError!void {
     if (try fuzzed(given, ctx, body, options)) return;
+    const Body = Bound(@TypeOf(ctx), body);
+    const place: ?kept.Place = if (options.src) |src| .{ .src = src, .property = @typeName(Body) } else null;
+    var with = options;
+    var hand: ?*isolate.Hand = null;
+    if (options.isolate) |isolation| {
+        aegis.assert.invariant(options.src != null, "isolate needs src, the test's own @src()");
+        aegis.assert.invariant(options.point_counts == null, "isolate gives no point_counts: they are counted in another process");
+        if (comptime isolate.supported) switch (try isolate.role(given, isolation)) {
+            .parent => return isolated(given, options, isolation, place.?),
+            .child => |own| {
+                hand = own orelse return;
+                if (!hand.?.asks(options.src.?)) return;
+                with.diagnostics = null;
+            },
+        };
+    }
     var per_case: PerCase = undefined;
     const own = PerCase.applies(given);
     const gpa = if (own) per_case.begin() else given;
     defer if (own) per_case.end();
-    var runner: Runner = try .init(gpa, options);
+    var runner: Runner = try .init(gpa, with);
     defer runner.deinit();
     runner.report_gpa = given;
     if (own) runner.per_case = &per_case;
-    const Body = Bound(@TypeOf(ctx), body);
+    if (options.diagnostics == null) runner.place = place;
     var bound: Body = .{ .ctx = ctx };
     runner.body = .{ .ctx = &bound, .run = Body.run };
+    const h = hand orelse return cases(&runner);
+    const shared = try h.source();
+    runner.source.deinit();
+    runner.source = shared;
+    runner.hand = h;
+    serve(&runner, h);
+}
 
+/// Every case of a run: `SHAKEDOWN_TAPE` alone, or the kept tapes, the
+/// regressions, then the fresh ones.
+fn cases(runner: *Runner) CheckError!void {
+    const gpa = runner.gpa;
+    const options = runner.options;
     if (try environment(gpa, "SHAKEDOWN_TAPE")) |text| {
         defer gpa.free(text);
         const choices = Tape.parse(gpa, text) catch |err| return invalid(err);
@@ -212,44 +269,187 @@ pub fn check(
     runner.targets = .init(gpa);
     const targets = &runner.targets.?;
     if (options.reach.len > 0) runner.reach = try .init(gpa, options.reach);
+    if (comptime builtin.is_test) if (runner.place) |place| {
+        var tapes = try kept.read(gpa, std.testing.io, .cwd(), place);
+        defer tapes.deinit();
+        for (tapes.list.items, 0..) |choices, i| try runner.retried(choices, .{ .kept = i });
+    };
     for (options.regressions, 0..) |text, i| {
         const choices = Tape.parse(gpa, text) catch |err| return invalid(err);
         defer gpa.free(choices);
-        switch (try runner.once(.{ .replay = choices })) {
-            .fail => |err| return runner.failed(err, .{ .regression = i }),
-            .pass => try targets.record(runner.source.tape()),
-            .discard => {},
-        }
+        try runner.retried(choices, .{ .regression = i });
     }
     const seed = try seedOf(gpa, options);
-    const cases = (try environmentNumber(gpa, "SHAKEDOWN_CASES")) orelse options.cases;
-    var run: Run = .{ .seed = seed, .cases = cases };
+    const wanted = (try environmentNumber(gpa, "SHAKEDOWN_CASES")) orelse options.cases;
+    var run: Run = .{ .seed = seed, .cases = wanted };
     var climbed = false;
-    while (run.valid < cases) {
+    while (run.valid < wanted) {
         if (run.tries >= run.most()) return error.Unsatisfiable;
         // Half of the cases drawn, the targets reported so far are climbed;
         // the climbs' replays count as cases, and fresh ones fill the rest.
-        if (!climbed and run.valid >= cases / 2 and targets.any()) {
+        if (!climbed and run.valid >= wanted / 2 and targets.any()) {
             climbed = true;
-            try climbTargets(&runner, &run);
+            try climbTargets(runner, &run);
             continue;
         }
         const index = run.tries;
         run.tries += 1;
         // Collections grow over the first half of the cases, so the first
         // failure found is a small one when a small one exists.
-        runner.source.setGrowth(@intCast(@min(1000, 2000 * (index + 1) / @max(cases, 1))));
+        runner.source.setGrowth(@intCast(@min(1000, 2000 * (index + 1) / @max(wanted, 1))));
+        const origin: Origin = .{ .case = .{ .seed = seed, .index = index, .passed = run.valid } };
+        runner.origin = origin;
         switch (try runner.once(.{ .prng = caseSeed(seed, index) })) {
             .pass => {
                 run.valid += 1;
                 try targets.record(runner.source.tape());
             },
             .discard => {},
-            .fail => |err| return runner.failed(err, .{ .case = .{ .seed = seed, .index = index, .passed = run.valid } }),
+            .fail => |err| return runner.failed(err, origin),
         }
     }
     try runner.unreached(.{ .check = seed });
     return runner.unfired(.{ .check = seed });
+}
+
+/// A child's side of a request: runs what the parent asks for and answers it.
+/// What `check` returns then is the test's to go on with, and the parent's to
+/// take no notice of.
+fn serve(runner: *Runner, h: *isolate.Hand) void {
+    const request = h.request();
+    if (request == .run) {
+        cases(runner) catch |err| {
+            if (!h.answered()) h.answer(.ended, err);
+            return;
+        };
+        return h.answer(.passed, null);
+    }
+    if (request == .report) {
+        runner.live = true;
+        runner.notes = .empty;
+    }
+    runner.origin = .replay;
+    const outcome = runner.once(.{ .replay = h.choices() }) catch |err| return h.answer(.ended, err);
+    switch (outcome) {
+        .pass => h.answer(.passed, null),
+        .discard => h.answer(.discarded, null),
+        .fail => |err| {
+            if (request == .report) runner.traceAside();
+            h.answer(.failed, err);
+        },
+    }
+}
+
+/// The run with its cases in another process: this one asks for them, and
+/// shrinks what fails.
+fn isolated(given: Allocator, options: CheckOptions, isolation: isolate.Isolation, place: kept.Place) CheckError!void {
+    if (comptime !isolate.supported) unreachable;
+    var child: isolate.Parent = undefined;
+    child.init(given, place.src, isolation, options.max_choices) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return unisolated(given, options, "what it shares with this one was not made", err, ""),
+    };
+    defer child.deinit();
+    const first = try child.ask(.run, &.{});
+    switch (first) {
+        .passed, .discarded => return,
+        .ended => |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Unsatisfiable => return error.Unsatisfiable,
+            error.InvalidTape => return error.InvalidTape,
+            else => {
+                const said = try child.said(given);
+                defer given.free(said);
+                return conclude(given, given, options.diagnostics, .{ .err = err, .text = said });
+            },
+        },
+        .lost => {
+            const said = try child.said(given);
+            defer given.free(said);
+            return unisolated(given, options, child.why, child.cause, said);
+        },
+        .failed, .died, .hung => {},
+    }
+    const origin = try given.dupe(u8, child.origin());
+    defer given.free(origin);
+    var again: Again = .{ .child = &child, .first = first, .until = std.Io.Clock.awake.now(std.testing.io).addDuration(isolation.shrink_for) };
+    const result = try shrinker.shrink(given, try child.tape(), .{ .ctx = &again, .run = Again.run }, options.max_shrink_runs);
+    defer given.free(result.choices);
+    const last = try child.ask(.report, result.choices);
+    const said = try child.said(given);
+    defer given.free(said);
+    var text: std.Io.Writer.Allocating = .init(given);
+    defer text.deinit();
+    printIsolated(&text.writer, .{ .origin = origin, .first = first, .last = last, .limit = isolation.limit, .choices = result.choices, .runs = again.runs, .said = said, .is_kept = options.diagnostics == null }) catch return error.OutOfMemory;
+    if (options.diagnostics == null) try kept.add(given, std.testing.io, .cwd(), place, result.choices);
+    const err = switch (first) {
+        .failed => |err| err,
+        .hung => error.Hung,
+        else => error.Crashed,
+    };
+    return conclude(given, given, options.diagnostics, .{ .err = err, .choices = result.choices, .shrink_runs = again.runs, .text = text.written() });
+}
+
+/// A run in another process that did not come to the property fails: a check
+/// that did not check is no pass.
+fn unisolated(given: Allocator, options: CheckOptions, why: []const u8, cause: ?anyerror, said: []const u8) CheckError {
+    var text: std.Io.Writer.Allocating = .init(given);
+    defer text.deinit();
+    const w = &text.writer;
+    w.print("shakedown: the property's own process did not run it: {s}", .{why}) catch return error.OutOfMemory;
+    if (cause) |err| w.print(" (error.{t})", .{err}) catch return error.OutOfMemory;
+    w.writeAll(": error.Unisolated\n") catch return error.OutOfMemory;
+    if (said.len > 0) w.print("  that process wrote:\n{s}\n", .{said}) catch return error.OutOfMemory;
+    return conclude(given, given, options.diagnostics, .{ .err = error.Unisolated, .text = text.written() });
+}
+
+/// The shrinker's replay in another process: fails the same way when the
+/// child's case ends as the first did. Once the time to shrink is over, no
+/// candidate is tried.
+const Again = struct {
+    child: *isolate.Parent,
+    first: isolate.Answer,
+    until: std.Io.Timestamp,
+    runs: u32 = 0,
+
+    fn run(ctx: *anyopaque, choices: []const u64) Allocator.Error!shrinker.Verdict {
+        const self: *Again = @ptrCast(@alignCast(ctx)); // `shrink` hands back the context `isolated` gave it
+        if (std.Io.Clock.awake.now(self.child.io).nanoseconds >= self.until.nanoseconds) return .other;
+        self.runs += 1;
+        const answer = try self.child.ask(.replay, choices);
+        return if (answer.same(self.first)) .{ .fails = try self.child.tape() } else .other;
+    }
+};
+
+/// What the report of a failure in another process says.
+const IsolatedFailure = struct {
+    origin: []const u8,
+    first: isolate.Answer,
+    /// What the minimal case came to when it ran for the report.
+    last: isolate.Answer,
+    limit: std.Io.Duration,
+    choices: []const u64,
+    runs: u32,
+    said: []const u8,
+    is_kept: bool,
+};
+
+fn printIsolated(w: *std.Io.Writer, f: IsolatedFailure) std.Io.Writer.Error!void {
+    try w.writeAll(f.origin);
+    if (f.runs > 0) try w.print(", shrunk in {d} runs", .{f.runs});
+    switch (f.first) {
+        .failed => |err| try w.print(": error.{t}\n", .{err}),
+        .hung => try w.print(": error.Hung\n  the case ran past its limit of {f}, and its process was ended\n", .{f.limit}),
+        .died => |died| {
+            try w.writeAll(": error.Crashed\n  the case ended its process");
+            if (died.term) |term| try w.print(", which {f}", .{term});
+            try w.writeByte('\n');
+        },
+        .passed, .discarded, .ended, .lost => {},
+    }
+    try printTape(w, f.choices, f.is_kept);
+    if (!f.last.same(f.first)) try w.writeAll("  the replay did not fail the same way again: the property depends on something outside its source\n");
+    if (f.said.len > 0) try w.print("  its process wrote:\n{s}\n", .{f.said});
 }
 
 /// Where a `check` stands: the cases that passed, the runs tried.
@@ -283,7 +483,7 @@ fn climbTargets(runner: *Runner, run: *Run) CheckError!void {
             if (budget == 0) return;
             var climbing: Climbing = .{ .runner = runner, .run = run, .label = label };
             switch (try target.climb(runner.gpa, best, .{ .ctx = &climbing, .run = Climbing.replay }, &budget)) {
-                .failed => return runner.failed(climbing.failure.?, .{ .targeted = .{ .label = targets.labels.items[label], .run = climbing.runs, .passed = run.valid } }),
+                .failed => return runner.failed(climbing.failure.?, climbing.origin()),
                 .improved => rose = true,
                 .flat => {},
                 .spent => return,
@@ -302,12 +502,17 @@ const Climbing = struct {
     runs: u64 = 0,
     failure: ?anyerror = null,
 
+    fn origin(c: *const Climbing) Origin {
+        return .{ .targeted = .{ .label = c.runner.targets.?.labels.items[c.label], .run = c.runs, .passed = c.run.valid } };
+    }
+
     fn replay(ctx: *anyopaque, choices: []const u64) Allocator.Error!target.Ran {
         const self: *Climbing = @ptrCast(@alignCast(ctx)); // `climbTargets` pairs this function with its own Climbing
         const r = self.runner;
         const index = self.run.tries;
         self.run.tries += 1;
         self.runs += 1;
+        r.origin = self.origin();
         switch (try r.once(.{ .extend = .{ .choices = choices, .seed = caseSeed(self.run.seed, index) } })) {
             .fail => |err| {
                 self.failure = err;
@@ -378,6 +583,8 @@ pub const Outcome = union(enum) { pass, discard, fail: anyerror };
 
 /// Where a failure came from, for the report.
 pub const Origin = union(enum) {
+    /// A tape kept from an earlier run, the newest 0.
+    kept: usize,
     regression: usize,
     case: struct { seed: u64, index: u64, passed: u64 },
     replay,
@@ -385,6 +592,17 @@ pub const Origin = union(enum) {
     explored: u64,
     /// A replay of the climb toward `label`'s highest score, counted from 1.
     targeted: struct { label: []const u8, run: u64, passed: u64 },
+
+    pub fn format(origin: Origin, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        switch (origin) {
+            .kept => |i| try w.print("shakedown: property failed on tape {d} kept from an earlier run", .{i}),
+            .regression => |i| try w.print("shakedown: property failed on regression {d}", .{i}),
+            .case => |c| try w.print("shakedown: property failed after {d} passing cases (seed 0x{x}, case {d})", .{ c.passed, c.seed, c.index }),
+            .replay => try w.writeAll("shakedown: property failed on SHAKEDOWN_TAPE"),
+            .explored => |run| try w.print("shakedown: property failed on run {d} of the search", .{run}),
+            .targeted => |t| try w.print("shakedown: property failed after {d} passing cases, on run {d} of the climb toward the highest \"{s}\"", .{ t.passed, t.run, t.label }),
+        }
+    }
 };
 
 /// How a run that reached every case's end ran, for the report of the
@@ -493,6 +711,15 @@ pub const Runner = struct {
     /// The case that left memory of its allocator live at its end: the run
     /// stops there, and no case runs after it.
     leaked: ?Leaked = null,
+    /// The property's place, when its failures are kept.
+    place: ?kept.Place = null,
+    /// Where the case to run comes from: what `failed` is told should it fail.
+    origin: Origin = .replay,
+    /// The parent's requests, when this process runs the cases of another.
+    hand: ?*isolate.Hand = null,
+    /// Whether notes go to standard error as they are made: a child's, whose
+    /// case may end the process.
+    live: bool = false,
     /// Whether the cases are the shrinker's replays of a failure.
     shrinking: bool = false,
     /// The final run's error return trace, taken before the error is
@@ -548,6 +775,8 @@ pub const Runner = struct {
         // body may still hold it, so nothing runs the body again.
         if (r.leaked != null) return .discard;
         r.out_of_memory = false;
+        if (r.hand) |h| h.begin(&r.source, r.origin);
+        defer if (r.hand) |h| h.end();
         r.source.restart(backend);
         _ = r.arena.reset(.retain_capacity);
         if (r.targets) |*t| t.startCase();
@@ -557,9 +786,10 @@ pub const Runner = struct {
         if (r.points) |*p| p.start(&r.source, &r.sims);
         if (r.per_case) |p| p.open();
         // A case that ends the process (a panic) prints this tape on its way out.
-        const outer = crash.enter(&r.source);
+        // A child's parent reads the tape itself.
+        const outer = if (r.hand == null) crash.enter(&r.source) else null;
         const result = r.body.run(r.body.ctx, &c);
-        crash.leave(outer);
+        if (r.hand == null) crash.leave(outer);
         const passed = if (result) |_| !r.source.overrun() else |_| false;
         if (r.points) |*p| {
             p.end(passed);
@@ -593,6 +823,26 @@ pub const Runner = struct {
         };
         if (r.reach) |*reach| reach.passed();
         return .pass;
+    }
+
+    /// A tape of an earlier failure, run before the fresh cases.
+    fn retried(r: *Runner, choices: []const u64, origin: Origin) CheckError!void {
+        r.origin = origin;
+        switch (try r.once(.{ .replay = choices })) {
+            .fail => |err| return r.failed(err, origin),
+            .pass => try r.targets.?.record(r.source.tape()),
+            .discard => {},
+        }
+    }
+
+    /// The final run's error return trace, on standard error.
+    fn traceAside(r: *Runner) void {
+        if (r.trace_len == 0) return;
+        const t: std.lang.StackTrace = .{ .instruction_addresses = r.trace[0..r.trace_len], .index = r.trace_len };
+        var buffer: [256]u8 = undefined;
+        const stderr = std.debug.lockStderr(&buffer).terminal();
+        defer std.debug.unlockStderr();
+        std.debug.writeErrorReturnTrace(&t, stderr) catch {}; // the report goes without a trace that is not written
     }
 
     /// Every case passed: the counts go to `point_counts`, and the run fails,
@@ -630,17 +880,8 @@ pub const Runner = struct {
     /// A run whose every case passed fails with `err`, its report `text`: printed, or kept in
     /// the options' diagnostics with an empty tape.
     fn runFailed(r: *Runner, text: *std.Io.Writer.Allocating, err: anyerror) CheckError!void {
-        const diagnostics = r.options.diagnostics orelse {
-            say(text.written());
-            return error.PropertyFailed;
-        };
-        const tape = r.gpa.alloc(u64, 0) catch return error.OutOfMemory;
-        const owned = text.toOwnedSlice() catch {
-            r.gpa.free(tape);
-            return error.OutOfMemory;
-        };
-        diagnostics.* = .{ .err = err, .tape = tape, .shrink_runs = 0, .text = owned, .gpa = r.report_gpa };
-        return error.PropertyFailed;
+        if (r.hand) |h| h.answer(.ended, err);
+        return conclude(r.gpa, r.report_gpa, r.options.diagnostics, .{ .err = err, .text = text.written() });
     }
 
     pub fn replayOnly(r: *Runner, choices: []const u64) CheckError!void {
@@ -654,6 +895,11 @@ pub const Runner = struct {
 
     /// Shrinks the failing case in `r.source`, then reports it.
     pub fn failed(r: *Runner, err: anyerror, origin: Origin) CheckError {
+        if (r.hand) |h| {
+            // The parent has the tape, and shrinks it.
+            h.answer(.failed, err);
+            return error.PropertyFailed;
+        }
         if (r.leaked) |leak| return r.leakReport(leak, origin);
         const first = r.source.tape();
         const choices = r.gpa.dupe(u64, first.choices) catch return error.OutOfMemory;
@@ -681,23 +927,20 @@ pub const Runner = struct {
         if (r.leaked) |leak| return r.leakReport(leak, origin);
         var text: std.Io.Writer.Allocating = .init(r.gpa);
         defer text.deinit();
-        print(&text.writer, err, origin, choices, shrink_runs, outcome, r.notes.?.items) catch return error.OutOfMemory;
+        print(&text.writer, err, origin, choices, shrink_runs, outcome, r.notes.?.items, r.place != null) catch return error.OutOfMemory;
         if (r.targets) |*t| printTargets(&text.writer, t) catch return error.OutOfMemory;
         if (r.trace_len > 0) {
             const t: std.lang.StackTrace = .{ .instruction_addresses = r.trace[0..r.trace_len], .index = r.trace_len };
             std.debug.writeErrorReturnTrace(&t, .{ .writer = &text.writer, .mode = .no_color }) catch return error.OutOfMemory;
         }
-        const diagnostics = r.options.diagnostics orelse {
-            say(text.written());
-            return error.PropertyFailed;
-        };
-        const tape = r.gpa.dupe(u64, choices) catch return error.OutOfMemory;
-        const owned = text.toOwnedSlice() catch {
-            r.gpa.free(tape);
-            return error.OutOfMemory;
-        };
-        diagnostics.* = .{ .err = err, .tape = tape, .shrink_runs = shrink_runs, .text = owned, .gpa = r.report_gpa };
-        return error.PropertyFailed;
+        r.keep(choices) catch return error.OutOfMemory;
+        return conclude(r.gpa, r.report_gpa, r.options.diagnostics, .{ .err = err, .choices = choices, .shrink_runs = shrink_runs, .text = text.written() });
+    }
+
+    /// Keeps a failing tape for the next run to try first, where the property has a place.
+    fn keep(r: *Runner, choices: []const u64) error{OutOfMemory}!void {
+        if (comptime !builtin.is_test) return;
+        try kept.add(r.gpa, std.testing.io, .cwd(), r.place orelse return, choices);
     }
 
     /// A case left memory of its allocator live at its end: reported as it
@@ -707,19 +950,34 @@ pub const Runner = struct {
         var text: std.Io.Writer.Allocating = .init(r.gpa);
         defer text.deinit();
         printLeak(&text.writer, leak, origin, r.options.diagnostics == null) catch return error.OutOfMemory;
-        const diagnostics = r.options.diagnostics orelse {
-            say(text.written());
-            return error.PropertyFailed;
-        };
-        const tape = r.gpa.dupe(u64, leak.choices) catch return error.OutOfMemory;
-        const owned = text.toOwnedSlice() catch {
-            r.gpa.free(tape);
-            return error.OutOfMemory;
-        };
-        diagnostics.* = .{ .err = error.Leaked, .tape = tape, .shrink_runs = 0, .text = owned, .gpa = r.report_gpa };
-        return error.PropertyFailed;
+        r.keep(leak.choices) catch return error.OutOfMemory;
+        return conclude(r.gpa, r.report_gpa, r.options.diagnostics, .{ .err = error.Leaked, .choices = leak.choices, .text = text.written() });
     }
 };
+
+/// How a run failed, before the caller has it.
+const Conclusion = struct {
+    err: anyerror,
+    choices: []const u64 = &.{},
+    shrink_runs: u32 = 0,
+    text: []const u8,
+};
+
+/// Ends a run that failed: its report printed, or kept in `diagnostics`, for
+/// the caller to free with `report_gpa`.
+fn conclude(gpa: Allocator, report_gpa: Allocator, diagnostics: ?*CheckReport, c: Conclusion) CheckError {
+    const out = diagnostics orelse {
+        say(c.text);
+        return error.PropertyFailed;
+    };
+    const tape = gpa.dupe(u64, c.choices) catch return error.OutOfMemory;
+    const text = gpa.dupe(u8, c.text) catch {
+        gpa.free(tape);
+        return error.OutOfMemory;
+    };
+    out.* = .{ .err = c.err, .tape = tape, .shrink_runs = c.shrink_runs, .text = text, .gpa = report_gpa };
+    return error.PropertyFailed;
+}
 
 /// A case that left memory of its own `std.testing.allocator` live at its
 /// end (`PerCase`).
@@ -840,11 +1098,24 @@ fn say(text: []const u8) void {
     std.log.scoped(.shakedown).warn("{s}", .{std.mem.trimEnd(u8, text, "\n")});
 }
 
-fn print(w: *std.Io.Writer, err: anyerror, origin: Origin, choices: []const u64, shrink_runs: u32, outcome: Outcome, notes: []const u8) std.Io.Writer.Error!void {
-    try printOrigin(w, origin);
+/// Written to standard error at once: what a case says whose process may end.
+fn aside(comptime fmt: []const u8, args: anytype) void {
+    var buffer: [256]u8 = undefined;
+    const stderr = std.debug.lockStderr(&buffer).terminal();
+    defer std.debug.unlockStderr();
+    stderr.writer.print(fmt, args) catch {}; // a note is lost where standard error is
+}
+
+/// The tape, and what may be done with it.
+fn printTape(w: *std.Io.Writer, choices: []const u64, is_kept: bool) std.Io.Writer.Error!void {
+    try w.print("  tape: {f}\n  (SHAKEDOWN_TAPE=<tape> replays it; {s}add it to .regressions to keep it{s})\n", .{ Tape{ .choices = choices }, if (is_kept) "the next run here tries it first; " else "", if (is_kept) " for every machine" else "" });
+}
+
+fn print(w: *std.Io.Writer, err: anyerror, origin: Origin, choices: []const u64, shrink_runs: u32, outcome: Outcome, notes: []const u8, is_kept: bool) std.Io.Writer.Error!void {
+    try w.print("{f}", .{origin});
     if (shrink_runs > 0) try w.print(", shrunk in {d} runs", .{shrink_runs});
     try w.print(": error.{t}\n", .{err});
-    try w.print("  tape: {f}\n  (SHAKEDOWN_TAPE=<tape> replays it; add it to .regressions to keep it)\n", .{Tape{ .choices = choices }});
+    try printTape(w, choices, is_kept);
     if (notes.len > 0) try w.print("  notes:\n{s}", .{notes});
     switch (outcome) {
         .fail => |again| if (again != err) try w.print("  the replay failed with error.{t} instead\n", .{again}),
@@ -854,22 +1125,12 @@ fn print(w: *std.Io.Writer, err: anyerror, origin: Origin, choices: []const u64,
 
 /// A case that left memory live: where it came from, what it left, and its tape.
 fn printLeak(w: *std.Io.Writer, leak: Leaked, origin: Origin, logged: bool) std.Io.Writer.Error!void {
-    try printOrigin(w, origin);
+    try w.print("{f}", .{origin});
     if (leak.shrinking) try w.writeAll(", on a replay while shrinking that failure");
     try w.writeAll(": error.Leaked\n");
     try w.print("  the case left {d} allocation{s} of its std.testing.allocator live at its end{s}: memory one case keeps for the next, which the fuzzer, giving each input an allocator of its own, fails as a leak\n", .{ leak.count, if (leak.count == 1) "" else "s", if (logged) ", logged above with where each was made" else "" });
     if (leak.returned) |err| try w.print("  the case returned error.{t}\n", .{err});
     try w.print("  tape: {f}\n  (SHAKEDOWN_TAPE=<tape> replays it; it is not shrunk, and no case ran after it: what it kept went with its allocator, and nothing may touch it after)\n", .{Tape{ .choices = leak.choices }});
-}
-
-fn printOrigin(w: *std.Io.Writer, origin: Origin) std.Io.Writer.Error!void {
-    switch (origin) {
-        .regression => |i| try w.print("shakedown: property failed on regression {d}", .{i}),
-        .case => |c| try w.print("shakedown: property failed after {d} passing cases (seed 0x{x}, case {d})", .{ c.passed, c.seed, c.index }),
-        .replay => try w.writeAll("shakedown: property failed on SHAKEDOWN_TAPE"),
-        .explored => |run| try w.print("shakedown: property failed on run {d} of the search", .{run}),
-        .targeted => |t| try w.print("shakedown: property failed after {d} passing cases, on run {d} of the climb toward the highest \"{s}\"", .{ t.passed, t.run, t.label }),
-    }
 }
 
 /// The highest score each label reached in a passing case.
@@ -903,11 +1164,7 @@ const Same = struct {
 /// returns. Whether a build fuzzes is the test's module's to know
 /// (`builtin.fuzz` there), not this one's, which a dependency's build
 /// compiles without the flag.
-const fuzz_capable = switch (builtin.zig_backend) {
-    // The test runner's simple mode, which never fuzzes and never calls.
-    .stage2_aarch64, .stage2_loongarch, .stage2_powerpc, .stage2_riscv64 => false,
-    else => true,
-};
+const fuzz_capable = isolate.served;
 
 /// The property under the fuzzer, each input one case, when the runner
 /// fuzzes; false, having run nothing, when it does not or the check is not
@@ -999,8 +1256,8 @@ test "an input of the fuzzer's ends std.testing.io with it: no thread of it is l
     // `Io` still has their workers free them after the await; before each
     // input ended its `Io`, a worker could free into an allocator already
     // checked, and the next input's leak check failed or a free panicked.
-    const kept = std.testing.allocator_instance;
-    defer std.testing.allocator_instance = kept;
+    const held = std.testing.allocator_instance;
+    defer std.testing.allocator_instance = held;
     var runner: Runner = try .init(std.heap.page_allocator, .{});
     defer runner.deinit();
     const Body = Bound(void, runsTasks);
