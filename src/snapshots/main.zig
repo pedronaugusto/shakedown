@@ -128,7 +128,8 @@ fn run(a: std.mem.Allocator, io: Io, w: *Io.Writer, o: Options) !u8 {
             },
         }
         // One that could not be accepted says nothing of the source any more.
-        if (o.action != .list) try dir.deleteFile(io, each.file);
+        // A test that ran at the same time may have taken it back.
+        if (o.action != .list) dir.deleteFile(io, each.file) catch |err| if (err != error.FileNotFound) return err;
     }
     switch (o.action) {
         .list => try w.print("{d} wait: --accept puts them in the source, --reject drops them\n", .{waiting.len}),
