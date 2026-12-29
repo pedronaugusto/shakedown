@@ -108,12 +108,13 @@ fn futexMismatch(_: Allocator, io: Io) !void {
 }
 
 fn futexTimeout(_: Allocator, io: Io) !void {
-    var word: aegis.Atomic(Word) = .init(.zero);
+    // The Io's own wait, made as it is given: aegis's cell asks the clock first on a 32-bit target.
+    const word: Word = .zero;
     const start = Io.Timestamp.now(io, .awake);
     // Spurious wakes are allowed: wait until the timeout has passed.
     const deadline: Io.Clock.Timestamp = .fromNow(io, .{ .raw = ms(2), .clock = .awake });
     while (deadline.compare(.gt, .now(io, .awake))) {
-        try word.waitTimeout(io, .zero, .{ .deadline = deadline });
+        try io.futexWaitTimeout(Word, &word, .zero, .{ .deadline = deadline });
     }
     if (start.durationTo(.now(io, .awake)).nanoseconds < ms(2).nanoseconds) return error.TimedOutEarly;
 }
