@@ -6,6 +6,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-29
+
 ### Added
 
 - `Machine.concurrently` draws commands, runs them at once in several tasks and fails with `error.NotLinearizable` when no order of them explains their responses; `Machine.replayConcurrently` runs commands given, for `explore` to run in every schedule.
@@ -20,8 +22,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `gen.pattern` draws text of a shape, and `Pattern` matches it: characters, classes, groups, alternatives and bounded repeats, read at compile time, matched without backtracking.
 - `gen.sliceAlloc`, a list whose elements allocate; `gen.distinct` and `gen.map`, whose values and keys stay distinct however a tape is shrunk; `gen.shuffle`, `gen.subset`, `gen.floatRange`, `gen.stringOf` (text in an alphabet of the caller's), and `gen.anyWith`, `gen.any` with some fields drawn by the test's own functions.
 
+### Changed
+
+- Pins aegis 0.7.0 and shuttle 0.8.0.
+
 ### Fixed
 
+- A simulation awaits an `Io.Group` that was awaited on another Io before. It took what that Io had left in the empty group for members, and ended as a deadlock.
 - A shrinker that has made its `max_shrink_runs` replays stops there. It went on making the candidates it had left, each a copy of the tape, and tried none: minutes for a tape of many thousand choices.
 
 ## [0.10.1] - 2026-12-27
