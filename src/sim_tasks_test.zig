@@ -144,6 +144,30 @@ test "a deferred member that a member adds while the group is awaited runs" {
     try t.expect(ran);
 }
 
+test "a group that was awaited on another Io is awaited and canceled in a simulation" {
+    const Root = struct {
+        fn run(io: Io, awaited: *Io.Group, canceled: *Io.Group, ran: *[2]bool) !void {
+            awaited.async(io, Deferred.mark, .{&ran[0]});
+            try awaited.await(io);
+            canceled.async(io, Deferred.mark, .{&ran[1]});
+            canceled.cancel(io);
+        }
+    };
+    var groups: [2]Io.Group = @splat(.init);
+    var ran: [2]bool = @splat(false);
+    for (&groups, &ran) |*group, *flag| {
+        group.async(t.io, Deferred.mark, .{flag});
+        try group.await(t.io);
+    }
+    // An empty group's state is the implementation's to leave as it was.
+    for (&groups) |*group| group.state = std.math.maxInt(usize);
+    ran = @splat(false);
+    const sim = try Sim.init(t.allocator, quiet);
+    defer sim.deinit();
+    try expect.equal(Sim.Outcome.finished, sim.run(Root.run, .{ sim.io(), &groups[0], &groups[1], &ran }));
+    try t.expect(ran[0] and ran[1]);
+}
+
 test "the test's own task is on no node, whichever node's Io the test called last" {
     const sim = try Sim.init(t.allocator, quiet);
     defer sim.deinit();

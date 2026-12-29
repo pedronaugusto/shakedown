@@ -553,8 +553,12 @@ fn spawnMember(
     const t = try c.spawn(.{ .member = start }, context, context_alignment, 0, .@"1", if (awaiter != null and state == .deferred) .ready else state);
     t.group = group;
     t.spawned_at = spawned_at;
+    // What a group with no member holds is whichever Io's it was last run on.
+    if (group.token.raw == null) {
+        group.state = 0;
+        group.token.raw = Core.groupMarker(group);
+    }
     group.state += 1;
-    if (group.token.raw == null) group.token.raw = Core.groupMarker(group);
     if (awaiter) |a| if (a.canceling_group) c.requestCancel(t);
     return t;
 }
