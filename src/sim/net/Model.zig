@@ -15,17 +15,101 @@ pub const Dist = union(enum) {
     uniform: struct { min: Io.Duration, max: Io.Duration },
     exponential: struct { mean: Io.Duration },
 };
+/// How much waits on a link, by one count or the other.
+pub const Size = union(enum) { packets: u32, bytes: u64 };
+/// When a link says that it is congested: it marks a datagram whose sender
+/// takes marks (ECT(0) or ECT(1)) as having met congestion (CE), and drops
+/// one whose sender does not, as RFC 3168 §5 has a router do.
+pub const Congestion = struct {
+    /// The chance of each datagram, in a million.
+    per_million: u32 = 0,
+    /// Once more than this waits as the datagram comes. Needs a `bandwidth`.
+    above: ?Size = null,
+};
+/// What a link does to the ECN mark of each datagram, its own aside: networks
+/// that rewrite the whole byte are why a sender must check that its marks
+/// arrive (RFC 9000 §13.4.2).
+pub const Marks = enum {
+    kept,
+    /// No datagram says that its sender takes marks.
+    cleared,
+    /// ECT(0) arrives as ECT(1), and ECT(1) as ECT(0).
+    swapped,
+    /// Each datagram whose sender takes marks arrives as one that met
+    /// congestion.
+    congested,
+};
+/// What each direction of a link does to what goes over it.
 pub const Link = struct {
     latency: Dist = .{ .fixed = .fromMicroseconds(100) },
     loss_per_million: u32 = 0,
     duplicate_per_million: u32 = 0,
     reorder_per_million: u32 = 0,
+    /// Bytes a second, one packet after another; null for no limit.
     bandwidth: ?u64 = null,
+    /// The room for datagrams that wait for the `bandwidth`, the one being
+    /// sent aside: one that finds too little left is dropped. A stream's
+    /// packets take room and are never dropped. Null for no bound.
+    queue: ?Size = null,
+    congestion: Congestion = .{},
+    marks: Marks = .kept,
+    /// The bytes a stream's receiver has room for.
     buffer: u32 = 256 * 1024,
 };
 pub const Options = struct { default_link: Link = .{}, max_packets: u32 = 1024 };
 pub const Error = error{ OutOfMemory, SystemResources, AddressInUse, AddressUnavailable, ConnectionRefused, ConnectionResetByPeer, ConnectionTimedOut, NetworkUnreachable, SocketUnconnected, MessageOversize, UnsupportedSocketMode, InvalidLink, AccessDenied };
-const State = struct { value: Link, held: bool = false, partitioned: bool = false, available: i64 = 0 };
+const State = struct {
+    value: Link,
+    held: bool = false,
+    partitioned: bool = false,
+    /// When what was sent over it is through, at its bandwidth.
+    available: i64 = 0,
+    /// What waits for the bandwidth, the first to go first, and its bytes.
+    waiting: std.ArrayList(Waiting) = .empty,
+    waiting_bytes: u64 = 0,
+
+    const Waiting = struct { start: i64, len: u32 };
+    /// Lets go of what no longer waits at `now`: its turn has come.
+    fn begun(s: *State, now: i64) void {
+        var count: usize = 0;
+        for (s.waiting.items) |w| {
+            if (w.start > now) break;
+            s.waiting_bytes -= w.len;
+            count += 1;
+        }
+        if (count != 0) s.waiting.replaceRangeAssumeCapacity(0, count, &.{});
+    }
+    /// Whether what waits, with `packets` and `bytes` more, is more than `most`.
+    fn exceeds(s: *const State, most: Size, packets: u32, bytes: u64) bool {
+        return switch (most) {
+            .packets => |n| s.waiting.items.len + packets > n,
+            .bytes => |n| s.waiting_bytes + bytes > n,
+        };
+    }
+};
+/// The ECN field of a traffic class (RFC 3168 §5).
+const ecn = struct {
+    const mask: u8 = 3;
+    const none: u8 = 0;
+    const ect1: u8 = 1;
+    const ect0: u8 = 2;
+    const ce: u8 = 3;
+};
+/// `class` as a link of `marks` hands it on.
+fn remarked(class: u8, marks: Marks) u8 {
+    const mark = class & ecn.mask;
+    const became = switch (marks) {
+        .kept => mark,
+        .cleared => ecn.none,
+        .swapped => switch (mark) {
+            ecn.ect0 => ecn.ect1,
+            ecn.ect1 => ecn.ect0,
+            else => mark,
+        },
+        .congested => if (mark == ecn.none) ecn.none else ecn.ce,
+    };
+    return (class & ~ecn.mask) | became;
+}
 pub const Socket = struct {
     handle: Handle,
     node: NodeId,
@@ -228,6 +312,8 @@ pub fn deinit(m: *Model) void {
     m.taken.deinit(m.gpa);
     m.owned.deinit(m.gpa);
     m.idle.deinit(m.gpa);
+    var links = m.links.valueIterator();
+    while (links.next()) |state| state.waiting.deinit(m.gpa);
     m.links.deinit(m.gpa);
     m.addresses.deinit(m.gpa);
     m.* = undefined;
@@ -307,6 +393,9 @@ fn sourceTo(m: *Model, node: NodeId, to: Address) ?Address {
 }
 pub fn validate(value: Link) error{InvalidLink}!void {
     if (value.loss_per_million > 1000000 or value.duplicate_per_million > 1000000 or value.reorder_per_million > 1000000 or value.buffer == 0 or value.bandwidth == 0) return error.InvalidLink;
+    if (value.congestion.per_million > 1000000) return error.InvalidLink;
+    // Nothing waits on a link that sends everything at once.
+    if (value.bandwidth == null and (value.queue != null or value.congestion.above != null)) return error.InvalidLink;
     switch (value.latency) {
         .fixed => |d| if (d.nanoseconds < 0) return error.InvalidLink,
         .uniform => |d| if (d.min.nanoseconds < 0 or d.max.nanoseconds < d.min.nanoseconds) return error.InvalidLink,
@@ -756,11 +845,24 @@ const Load = struct {
     gathered: Gathered,
     len: usize,
 };
+/// The traffic class a datagram of `len` bytes and `class` goes over a link
+/// with; null when the link drops it, for want of room or as congested.
+fn admitted(m: *Model, state: *const State, class: u8, len: usize) ?u8 {
+    const l = state.value;
+    if (l.queue) |room| if (state.available > m.now and state.exceeds(room, 1, len)) return null;
+    const marked = m.chance(l.congestion.per_million) or if (l.congestion.above) |most| state.exceeds(most, 0, 0) else false;
+    if (!marked) return remarked(class, l.marks);
+    if ((class & ecn.mask) == ecn.none) return null;
+    return remarked(class | ecn.ce, l.marks);
+}
 fn enqueue(m: *Model, sender: *Socket, receiver: *Socket, load: Load, kind: @FieldType(Packet, "kind")) Error!void {
     const len = load.len;
     const p = try m.packet();
     errdefer m.recycle(p);
     const state = m.links.getPtr(key(sender.node, receiver.node)).?;
+    if (state.value.bandwidth != null) try state.waiting.ensureUnusedCapacity(m.gpa, 1);
+    state.begun(m.now);
+    const class = if (kind == .datagram) m.admitted(state, load.class, len) orelse return m.recycle(p) else load.class;
     m.sequence += 1;
     var at = m.now;
     var born = m.now;
@@ -768,7 +870,12 @@ fn enqueue(m: *Model, sender: *Socket, receiver: *Socket, load: Load, kind: @Fie
     if (!sender.local) {
         if (state.value.bandwidth) |rate| {
             const service = std.math.lossyCast(i64, (@as(u128, len) * 1000000000 + rate - 1) / rate);
-            state.available = @max(state.available, m.now) +| service;
+            const start = @max(state.available, m.now);
+            if (start > m.now) {
+                state.waiting.appendAssumeCapacity(.{ .start = start, .len = @intCast(len) });
+                state.waiting_bytes += len;
+            }
+            state.available = start +| service;
             at = state.available;
             born = at;
         }
@@ -783,7 +890,7 @@ fn enqueue(m: *Model, sender: *Socket, receiver: *Socket, load: Load, kind: @Fie
         receiver.last_delivery = at;
         receiver.reserved += len;
     }
-    p.* = .{ .from = sender.handle, .to = receiver.handle, .source = load.source, .destination = load.destination, .class = load.class, .a = sender.node, .b = receiver.node, .kind = kind, .at = at, .born = born, .delivery = at, .lost = again >= expiry, .seq = m.sequence, .len = len, .data = p.data };
+    p.* = .{ .from = sender.handle, .to = receiver.handle, .source = load.source, .destination = load.destination, .class = class, .a = sender.node, .b = receiver.node, .kind = kind, .at = at, .born = born, .delivery = at, .lost = again >= expiry, .seq = m.sequence, .len = len, .data = p.data };
     _ = load.gathered.fill(p.data[0..len]);
     if (!sender.local and (state.held or state.partitioned)) m.adjust(p);
     try m.queue.push(m.gpa, p); // packet reserved the capacity

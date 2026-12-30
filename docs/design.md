@@ -964,6 +964,25 @@ that came by chance would be a second source of what a slow reader already shows
 The trace holds what a sender attached and not its bytes, whose padding a program may
 leave unset.
 
+## A link that fills
+
+Congestion control reads a network by what it does under load: datagrams come later,
+then some are lost or marked. A link had a rate and an endless queue, so a sender that
+never slowed down saw only delay. `Link.queue` bounds what waits for the rate and drops
+what comes after it is full, as a router with a plain queue does. `Link.congestion` marks
+by a threshold on the same queue, or by a chance. The threshold is the queue's length as
+the datagram comes, with no average and no draw, so a test can work out by hand which one
+is marked; the chance is for code that must bear a mark anywhere.
+
+A datagram whose sender takes no marks is dropped where another is marked, as RFC 3168
+has it: a link that let it through unmarked would tell nobody. What a network does to
+the marks on its way is another matter, `Link.marks`, applied last, so a link can mark a
+datagram and wipe the mark: the network for which a sender has to count its marks.
+
+Streams share the rate and take room in the queue, and none of their packets is dropped
+or marked. The model has no congestion window for a stream to close, and loses a stream's
+packet as a delay already.
+
 ## Why these choices
 
 - **One simulated `Io`, `Sim`.** Time moves only when the test or the simulator says so, and when no task can

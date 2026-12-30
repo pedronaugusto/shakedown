@@ -8,6 +8,9 @@ const Net = @This();
 pub const Options = Model.Options;
 pub const Dist = Model.Dist;
 pub const Link = Model.Link;
+pub const Size = Model.Size;
+pub const Congestion = Model.Congestion;
+pub const Marks = Model.Marks;
 core: *Core,
 fn changed(n: *Net) void {
     _ = n.core.wakeFutex(@intFromPtr(&n.core.network.change), std.math.maxInt(u32)); // safe: the network epoch has a stable address until Core.deinit

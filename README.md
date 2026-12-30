@@ -986,7 +986,11 @@ replays on fibers and threads. TCP handshakes take two latency draws. Streams
 preserve order and deliver bytes once; loss adds exponential retransmission
 backoff starting at 200 ms. Each direction has bounded buffering and partial
 writes; full buffers wait through the scheduler. UDP can lose, duplicate and
-reorder datagrams. Bandwidth serializes bytes per directed link. A receive
+reorder datagrams. Bandwidth serializes bytes per directed link; `queue` bounds what
+waits for it, in packets or bytes, and drops a datagram that finds no room. `congestion`
+marks a datagram as having met congestion, by chance or once more than so much waits, and
+drops one whose sender takes no ECN marks; `marks` clears, swaps or falsifies the marks a
+link hands on. A receive
 reports datagram truncation and supports peek; sent datagrams survive sender
 close. IPv4 limited broadcast requires `allow_broadcast` and reaches registered
 IPv4 receivers on the destination port; subnet-directed broadcast is not modeled.

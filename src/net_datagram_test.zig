@@ -415,3 +415,107 @@ test "a send of segments that runs out of memory anywhere leaks nothing" {
     var stable: alloc.NoResize = .init(t.allocator);
     try t.checkAllAllocationFailures(stable.allocator(), sendsWithoutMemory, .{});
 }
+
+// A link with a rate and a queue. At a billion bytes a second a byte takes a
+// nanosecond, so each time below is a sum of lengths.
+
+fn wire(queue: ?Model.Size, congestion: Model.Congestion) Model.Link {
+    return .{ .latency = .{ .fixed = .zero }, .bandwidth = 1_000_000_000, .queue = queue, .congestion = congestion };
+}
+
+test "a link drops the datagram its queue has no room for, and has room again as it sends" {
+    var model: Model = .init(t.allocator, .{ .default_link = wire(.{ .packets = 2 }, .{}) });
+    defer model.deinit();
+    const b: Bare = try .on(&model);
+    // The first is being sent and two wait: the others find no room.
+    for ([_][]const u8{ "1.........", "2.........", "3.........", "4.........", "5........." }) |bytes| try b.send(bytes, .{});
+    // At 10 the second is being sent, and one waits.
+    b.at(10);
+    try b.send("6.........", .{});
+    b.at(100);
+    var out: [16]u8 = undefined;
+    for ([_]struct { u8, i64 }{ .{ '1', 10 }, .{ '2', 20 }, .{ '3', 30 }, .{ '6', 40 } }) |expected| {
+        const got = b.receive(&out).?;
+        try expect.equal(expected[0], out[0]);
+        try expect.equal(expected[1], got.at);
+    }
+    try t.expect(b.receive(&out) == null);
+}
+
+test "a queue's room is counted in bytes too, so a short datagram goes where a long one does not" {
+    var model: Model = .init(t.allocator, .{ .default_link = wire(.{ .bytes = 15 }, .{}) });
+    defer model.deinit();
+    const b: Bare = try .on(&model);
+    for ([_][]const u8{ "1.........", "2.........", "3.........", "4....", "5" }) |bytes| try b.send(bytes, .{});
+    b.at(100);
+    var out: [16]u8 = undefined;
+    for ([_]struct { u8, i64 }{ .{ '1', 10 }, .{ '2', 20 }, .{ '4', 25 } }) |expected| {
+        const got = b.receive(&out).?;
+        try expect.equal(expected[0], out[0]);
+        try expect.equal(expected[1], got.at);
+    }
+    try t.expect(b.receive(&out) == null);
+}
+
+test "a congested link marks the datagrams whose sender takes marks, and drops the others" {
+    var model: Model = .init(t.allocator, .{ .default_link = wire(null, .{ .above = .{ .packets = 1 } }) });
+    defer model.deinit();
+    const b: Bare = try .on(&model);
+    // DSCP 46 with ECT(0) is 186, with CE 187, with no ECN 184.
+    for (0..4) |_| try b.send("ten bytes.", .{ .class = 186 });
+    try b.send("ten bytes.", .{ .class = 184 });
+    b.at(100);
+    var out: [16]u8 = undefined;
+    // The first is sent at once, and the second and third find none and one waiting.
+    for ([_]u8{ 186, 186, 186, 187 }) |class| try expect.equal(class, b.receive(&out).?.class);
+    try t.expect(b.receive(&out) == null);
+}
+
+test "a link keeps, clears, swaps or falsifies the marks it hands on, and leaves the rest of the class" {
+    // By the mark it comes with: none, ECT(1), ECT(0) and CE. Null is dropped.
+    for ([_]struct { Model.Marks, u32, [4]?u8 }{
+        .{ .kept, 0, .{ 0, 1, 2, 3 } },
+        .{ .cleared, 0, .{ 0, 0, 0, 0 } },
+        .{ .swapped, 0, .{ 0, 2, 1, 3 } },
+        .{ .congested, 0, .{ 0, 3, 3, 3 } },
+        .{ .kept, 1_000_000, .{ null, 3, 3, 3 } },
+        .{ .cleared, 1_000_000, .{ null, 0, 0, 0 } },
+    }) |case| {
+        const marks, const congested, const expected = case;
+        var model: Model = .init(t.allocator, .{ .default_link = .{ .marks = marks, .congestion = .{ .per_million = congested } } });
+        defer model.deinit();
+        const b: Bare = try .on(&model);
+        for (expected, 0..) |mark, came| {
+            const dscp: u8 = 40;
+            try b.send("x", .{ .class = dscp + @as(u8, @intCast(came)) });
+            b.at(model.now + 100_000);
+            var out: [1]u8 = undefined;
+            const got = b.receive(&out);
+            if (mark) |m| try expect.equal(dscp + m, got.?.class) else try t.expect(got == null);
+        }
+    }
+}
+
+test "a link whose settings contradict each other is refused" {
+    for ([_]Model.Link{
+        .{ .queue = .{ .packets = 1 } },
+        .{ .congestion = .{ .above = .{ .bytes = 1 } } },
+        .{ .congestion = .{ .per_million = 1_000_001 } },
+    }) |link| try expect.failure(error.InvalidLink, Model.validate(link));
+    try Model.validate(wire(.{ .packets = 0 }, .{ .above = .{ .bytes = 0 }, .per_million = 1_000_000 }));
+}
+
+fn queuesWithoutMemory(gpa: std.mem.Allocator) !void {
+    var model: Model = .init(gpa, .{ .default_link = wire(.{ .packets = 8 }, .{}) });
+    defer model.deinit();
+    const b: Bare = try .on(&model);
+    for (0..4) |_| try b.send("x", .{});
+    b.at(100);
+    var out: [1]u8 = undefined;
+    for (0..4) |_| try t.expect(b.receive(&out) != null);
+}
+
+test "a queue that runs out of memory anywhere leaks nothing" {
+    var stable: alloc.NoResize = .init(t.allocator);
+    try t.checkAllAllocationFailures(stable.allocator(), queuesWithoutMemory, .{});
+}
