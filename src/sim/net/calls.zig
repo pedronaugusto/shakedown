@@ -357,7 +357,6 @@ pub fn slot(comptime name: []const u8) @FieldType(Io.VTable, name) {
         else => @compileError("network slot arity"),
     };
 }
-/// Readiness is transactional: null leaves a submitted operation untouched.
 /// One message of a send, with what its control data attaches. What a kernel
 /// answers `EINVAL` std reports as `Unexpected`, as `mapped` does an error the
 /// call has no name for.
@@ -370,6 +369,7 @@ fn sendMessage(c: *Core, s: *Model.Socket, msg: *const Io.net.OutgoingMessage) (
     if (attached.segment != 0 and bytes.len > @as(usize, attached.segment) * control.most_segments) return error.Malformed;
     try c.network.send(s, msg.address.*, bytes, attached);
 }
+/// Readiness is transactional: null leaves a submitted operation untouched.
 pub fn perform(c: *Core, node: NodeId, operation: Io.Operation) ?Io.Operation.Result {
     const m = begin(c);
     return switch (operation) {
