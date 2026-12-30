@@ -983,6 +983,16 @@ Streams share the rate and take room in the queue, and none of their packets is 
 or marked. The model has no congestion window for a stream to close, and loses a stream's
 packet as a delay already.
 
+## The largest packet
+
+A program that searches for the largest datagram a path carries needs a path that has
+one. `Link.mtu` is that, in the bytes of an IP packet, the number such a program and its
+tests are written with. Fragments are not modeled one by one: a datagram that may be
+fragmented arrives whole, at the one delay and loss it draws. One that may not is lost
+in silence by default, which is the case a program gets wrong, or refused at the send,
+which is what its own system answers once it knows. The refusal comes for an address a
+node has, whether or not a socket is bound there, as the kernel's does.
+
 ## Why these choices
 
 - **One simulated `Io`, `Sim`.** Time moves only when the test or the simulator says so, and when no task can

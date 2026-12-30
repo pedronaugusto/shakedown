@@ -990,7 +990,9 @@ reorder datagrams. Bandwidth serializes bytes per directed link; `queue` bounds 
 waits for it, in packets or bytes, and drops a datagram that finds no room. `congestion`
 marks a datagram as having met congestion, by chance or once more than so much waits, and
 drops one whose sender takes no ECN marks; `marks` clears, swaps or falsifies the marks a
-link hands on. A receive
+link hands on. `mtu` is the largest IP packet a link carries: a longer datagram that may
+not be fragmented is lost in silence, or with `too_big = .refused` its send fails with
+`MessageOversize`. A receive
 reports datagram truncation and supports peek; sent datagrams survive sender
 close. IPv4 limited broadcast requires `allow_broadcast` and reaches registered
 IPv4 receivers on the destination port; subnet-directed broadcast is not modeled.
@@ -1005,8 +1007,9 @@ asks where the program would call `setsockopt`, which a simulated handle cannot 
 `Sim.socketsOf(io)` is null on any other `Io`, and on a simulation's
 `Sim.socketsOf(io).?.set(socket.handle, .{ .receive_marks = true })` turns on the traffic
 class, `receive_address` the local address, `receive_time` the time of arrival,
-`receive_segments` datagrams of one size gathered in one buffer (Linux's `UDP_GRO`), and
-`traffic_class` sets the class of what the socket sends. An option the target system
+`receive_segments` datagrams of one size gathered in one buffer (Linux's `UDP_GRO`).
+`traffic_class` sets the class of what the socket sends, and `dont_fragment` forbids
+fragmenting it, on every system. An option the target system
 lacks is `OptionUnsupported`. Control data that has no room sets `ctrunc`, and other
 control data ends the run as `unmodeled`.
 

@@ -72,6 +72,7 @@ pub fn supports(option: std.meta.Tag(Model.Option)) bool {
     return switch (option) {
         .receive_marks, .receive_address, .receive_time => spoken,
         .receive_segments => system == .linux,
+        .dont_fragment => true,
         .traffic_class => system != .windows,
     };
 }

@@ -39,6 +39,16 @@ pub const Marks = enum {
     /// congestion.
     congested,
 };
+/// What becomes of a datagram longer than a link's `mtu` that may not be
+/// fragmented.
+pub const TooBig = enum {
+    /// It is lost and nobody is told, as behind a router whose ICMP messages
+    /// are filtered (RFC 4821 §1).
+    swallowed,
+    /// The send fails with `MessageOversize`, as where the interface itself
+    /// has that size, or the system has learned the path's.
+    refused,
+};
 /// What each direction of a link does to what goes over it.
 pub const Link = struct {
     latency: Dist = .{ .fixed = .fromMicroseconds(100) },
@@ -53,6 +63,13 @@ pub const Link = struct {
     queue: ?Size = null,
     congestion: Congestion = .{},
     marks: Marks = .kept,
+    /// The longest IP packet the link carries, its headers counted: 28 bytes
+    /// of a datagram's over IPv4, 48 over IPv6. A longer datagram arrives all
+    /// the same, as its fragments put together, unless its socket forbids that
+    /// (`Sockets.Option.dont_fragment`) or it is one of a buffer cut into
+    /// segments. Streams keep below it by themselves. Null for no bound.
+    mtu: ?u32 = null,
+    too_big: TooBig = .swallowed,
     /// The bytes a stream's receiver has room for.
     buffer: u32 = 256 * 1024,
 };
@@ -201,6 +218,10 @@ pub const Option = union(enum) {
     /// Datagrams of one size that came one after another are received as one
     /// buffer, which tells the size: Linux's `UDP_GRO`.
     receive_segments: bool,
+    /// What it sends is not fragmented: Linux's `IP_MTU_DISCOVER` as
+    /// `IP_PMTUDISC_DO` or `IP_PMTUDISC_PROBE`, `IP_DONTFRAG` or
+    /// `IP_DONTFRAGMENT` elsewhere, and `IPV6_DONTFRAG`.
+    dont_fragment: bool,
     /// The traffic class of what it sends, unless a datagram says its own:
     /// `IP_TOS`, `IPV6_TCLASS`.
     traffic_class: u8,
@@ -211,6 +232,7 @@ pub const DatagramOptions = struct {
     receive_address: bool = false,
     receive_time: bool = false,
     receive_segments: bool = false,
+    dont_fragment: bool = false,
     traffic_class: u8 = 0,
 };
 /// What a sender attaches to one send.
@@ -394,6 +416,8 @@ fn sourceTo(m: *Model, node: NodeId, to: Address) ?Address {
 pub fn validate(value: Link) error{InvalidLink}!void {
     if (value.loss_per_million > 1000000 or value.duplicate_per_million > 1000000 or value.reorder_per_million > 1000000 or value.buffer == 0 or value.bandwidth == 0) return error.InvalidLink;
     if (value.congestion.per_million > 1000000) return error.InvalidLink;
+    // RFC 791 §3.2: every link carries 68 bytes whole.
+    if (value.mtu) |most| if (most < 68) return error.InvalidLink;
     // Nothing waits on a link that sends everything at once.
     if (value.bandwidth == null and (value.queue != null or value.congestion.above != null)) return error.InvalidLink;
     switch (value.latency) {
@@ -955,14 +979,31 @@ pub fn read(m: *Model, s: *Socket, out: []u8) Error!?usize {
     return n;
 }
 /// One buffer sent as datagrams, all alike but the last, which may be shorter.
-const Sent = struct { source: Address, destination: Address, class: u8, segment: usize };
+const Sent = struct {
+    source: Address,
+    destination: Address,
+    class: u8,
+    segment: usize,
+    /// Whether none of them may be fragmented.
+    whole: bool,
+
+    /// Whether a link carries no datagram of `len` bytes of these: longer than
+    /// its largest packet, less the header of IPv4 (20 bytes) or IPv6 (40) and
+    /// UDP's (8).
+    fn tooBig(s: Sent, l: Link, len: usize) bool {
+        const most = l.mtu orelse return false;
+        const headers: usize = if (s.destination == .ip4) 28 else 48;
+        return s.whole and headers + len > most;
+    }
+};
 /// Whether `a` is IPv4's limited broadcast (RFC 919 §7).
 fn everyone(a: Address) bool {
     return a == .ip4 and std.mem.allEqual(u8, &a.ip4.bytes, 255);
 }
 /// Sends `bytes`, as one datagram or cut into those `attached` asks for. A
-/// source the node does not have is `AddressUnavailable`. Datagrams of one
-/// buffer have packets for all of them or are not sent.
+/// source the node does not have is `AddressUnavailable`, and a datagram the
+/// link refuses as too big `MessageOversize`. Datagrams of one buffer have
+/// packets for all of them or are not sent.
 pub fn send(m: *Model, s: *Socket, addr: Address, bytes: []const u8, attached: Attached) Error!void {
     if (s.kind != .datagram or s.send_closed) return error.SocketUnconnected;
     if (bytes.len > 65535) return error.MessageOversize;
@@ -979,18 +1020,28 @@ pub fn send(m: *Model, s: *Socket, addr: Address, bytes: []const u8, attached: A
         .destination = addr,
         .class = attached.class orelse s.options.traffic_class,
         .segment = if (attached.segment == 0) bytes.len else attached.segment,
+        .whole = s.options.dont_fragment or attached.segment != 0,
     };
+    const longest = @min(sent.segment, bytes.len);
     if (broadcast) {
+        for (m.owned.items) |receiver| if (m.hears(receiver, addr) and m.refuses(s.node, receiver.node, sent, longest)) return error.MessageOversize;
         // Allocation order is stable across OS handle widths; hash-table order is not.
-        for (m.owned.items) |receiver| {
-            if (m.sockets.get(receiver.handle) != receiver or receiver.kind != .datagram or receiver.address != .ip4 or receiver.address.getPort() != addr.getPort()) continue;
-            try m.sendTo(s, receiver, sent, bytes);
-        }
+        for (m.owned.items) |receiver| if (m.hears(receiver, addr)) try m.sendTo(s, receiver, sent, bytes);
         return;
     }
     const destination = m.route(s.node, addr) orelse return;
+    if (m.refuses(s.node, destination, sent, longest)) return error.MessageOversize;
     const receiver = m.bound(destination, addr, .datagram) orelse return;
     try m.sendTo(s, receiver, sent, bytes);
+}
+/// Whether `s` is an open socket a broadcast to `addr` comes to.
+fn hears(m: *const Model, s: *Socket, addr: Address) bool {
+    return m.sockets.get(s.handle) == s and s.kind == .datagram and s.address == .ip4 and s.address.getPort() == addr.getPort();
+}
+/// Whether the link from `a` to `b` refuses a datagram of `len` bytes.
+fn refuses(m: *const Model, a: NodeId, b: NodeId, sent: Sent, len: usize) bool {
+    const l = m.links.getPtr(key(a, b)).?.value;
+    return l.too_big == .refused and sent.tooBig(l, len);
 }
 fn sendTo(m: *Model, sender: *Socket, receiver: *Socket, sent: Sent, bytes: []const u8) Error!void {
     const l = m.links.getPtr(key(sender.node, receiver.node)).?.value;
@@ -998,9 +1049,9 @@ fn sendTo(m: *Model, sender: *Socket, receiver: *Socket, sent: Sent, bytes: []co
     const count = if (bytes.len <= sent.segment) 1 else (bytes.len + sent.segment - 1) / sent.segment;
     if (count > 1) try m.reservePackets(count);
     for (0..count) |i| {
-        if (m.chance(l.loss_per_million)) continue;
         const from = i * sent.segment;
         const part = bytes[from..@min(bytes.len, from + sent.segment)];
+        if (sent.tooBig(l, part.len) or m.chance(l.loss_per_million)) continue;
         const load: Load = .{ .source = sent.source, .destination = sent.destination, .class = sent.class, .gathered = .{ .header = part }, .len = part.len };
         try m.enqueue(sender, receiver, load, .datagram);
         // With a packet for each datagram still to go and none beside, the

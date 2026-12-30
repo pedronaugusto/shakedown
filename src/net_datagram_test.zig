@@ -501,6 +501,7 @@ test "a link whose settings contradict each other is refused" {
         .{ .queue = .{ .packets = 1 } },
         .{ .congestion = .{ .above = .{ .bytes = 1 } } },
         .{ .congestion = .{ .per_million = 1_000_001 } },
+        .{ .mtu = 67 },
     }) |link| try expect.failure(error.InvalidLink, Model.validate(link));
     try Model.validate(wire(.{ .packets = 0 }, .{ .above = .{ .bytes = 0 }, .per_million = 1_000_000 }));
 }
@@ -518,4 +519,73 @@ fn queuesWithoutMemory(gpa: std.mem.Allocator) !void {
 test "a queue that runs out of memory anywhere leaks nothing" {
     var stable: alloc.NoResize = .init(t.allocator);
     try t.checkAllAllocationFailures(stable.allocator(), queuesWithoutMemory, .{});
+}
+
+test "a datagram past a link's largest packet is swallowed or refused where it may not be fragmented" {
+    // Over IPv4 a packet of 100 bytes has 72 of a datagram's.
+    const long: [73]u8 = @splat('x');
+    for ([_]Model.TooBig{ .swallowed, .refused }) |too_big| {
+        var model: Model = .init(t.allocator, .{ .default_link = .{ .mtu = 100, .too_big = too_big } });
+        defer model.deinit();
+        const b: Bare = try .on(&model);
+        var out: [80]u8 = undefined;
+        // It goes in fragments, which arrive as one datagram.
+        try b.send(&long, .{});
+        b.at(100_000);
+        try expect.equal(@as(usize, 73), b.receive(&out).?.len);
+        b.from.set(.{ .dont_fragment = true });
+        try b.send(long[0..72], .{});
+        b.at(200_000);
+        try expect.equal(@as(usize, 72), b.receive(&out).?.len);
+        switch (too_big) {
+            .swallowed => try b.send(&long, .{}),
+            .refused => try expect.failure(error.MessageOversize, b.send(&long, .{})),
+        }
+        b.at(300_000);
+        try t.expect(b.receive(&out) == null);
+        // The datagrams a buffer is cut into are never fragmented.
+        b.from.set(.{ .dont_fragment = false });
+        const two: [146]u8 = @splat('y');
+        try b.send(two[0..144], .{ .segment = 72 });
+        b.at(400_000);
+        for (0..2) |_| try expect.equal(@as(usize, 72), b.receive(&out).?.len);
+        switch (too_big) {
+            .swallowed => try b.send(&two, .{ .segment = 73 }),
+            .refused => try expect.failure(error.MessageOversize, b.send(&two, .{ .segment = 73 })),
+        }
+        b.at(500_000);
+        try t.expect(b.receive(&out) == null);
+    }
+}
+
+test "a packet's headers over IPv6 are 48 bytes of a link's largest" {
+    var model: Model = .init(t.allocator, .{ .default_link = .{ .mtu = 100, .too_big = .refused } });
+    defer model.deinit();
+    const a = try model.addNode(&.{try .parseIp6("fd00::1", 0)});
+    const to: Io.net.IpAddress = try .parseIp6("fd00::2", 800);
+    _ = try model.addNode(&.{to});
+    const from = try model.bind(a, model.address(a), .datagram, false);
+    from.set(.{ .dont_fragment = true });
+    const long: [53]u8 = @splat('x');
+    // Nobody receives there, which a sender is not told; that it is too big it is.
+    try model.send(from, to, long[0..52], .{});
+    try expect.failure(error.MessageOversize, model.send(from, to, &long, .{}));
+}
+
+test "a program asks for datagrams whole, and is told of one too big for the link" {
+    const w: World = try .init(steady, .{ .mtu = 1280, .too_big = .refused });
+    defer w.deinit();
+    const Work = struct {
+        fn run(world: World) !void {
+            const io = world.a.io();
+            const out = try world.from.bind(io, .{ .mode = .dgram });
+            defer out.close(io);
+            const long: [1253]u8 = @splat('x');
+            try out.send(io, &world.to, &long);
+            try Sim.socketsOf(io).?.set(out.handle, .{ .dont_fragment = true });
+            try out.send(io, &world.to, long[0..1252]);
+            try expect.failure(error.MessageOversize, out.send(io, &world.to, &long));
+        }
+    };
+    try finished(w.sim.run(Work.run, .{w}));
 }
