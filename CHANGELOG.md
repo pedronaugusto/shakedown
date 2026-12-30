@@ -6,6 +6,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- `FaultIo.count` counts a call once the plan has decided its fault. It counted first, so a test that waited for a count and then had another task make the same call could see the fault fall on that one.
+
 ## [0.11.0] - 2026-12-29
 
 ### Added

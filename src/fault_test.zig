@@ -494,6 +494,40 @@ test "a layer over FaultIo forwards to it, as airlock's hooked Io does" {
     try expect.equal(@as(u64, 1), fio.count(.dirCreateFile));
 }
 
+/// The base of a `FaultIo` whose test waits for a count: at each of its own
+/// steps `FaultIo` calls the base, and the first time a stat is counted
+/// there, another task makes one too.
+const Beside = struct {
+    fio: ?*FaultIo = null,
+    /// What the other task's stat returned.
+    other: ?anyerror!void = null,
+
+    const Over = shakedown.Layer(@This(), .{ .swapCancelProtection = swap });
+
+    fn swap(userdata: ?*anyopaque, new: Io.CancelProtection) Io.CancelProtection {
+        const over = Over.of(userdata);
+        const beside = &over.state;
+        if (beside.fio) |fio| if (fio.count(.dirStatFile) == 1) {
+            beside.fio = null;
+            const made: anyerror!void = if (Io.Dir.cwd().statFile(fio.io(), ".", .{})) |_| {} else |err| err;
+            beside.other = made;
+        };
+        return over.base.vtable.swapCancelProtection(over.base.userdata, new);
+    }
+};
+
+test "a call is counted once its fault is decided, so one made by whoever waited for the count is a later one to the plan" {
+    var base: Beside.Over = .init(testing.io, .{});
+    const fio = try FaultIo.init(testing.allocator, base.io(), .{ .plan = &.{
+        .{ .at = .{ .nth = .{ .call = .dirStatFile, .n = 1 } }, .fault = .{ .fail = error.AccessDenied } },
+    } });
+    defer fio.deinit();
+    base.state.fio = fio;
+    try expect.failure(error.AccessDenied, Io.Dir.cwd().statFile(fio.io(), ".", .{}));
+    try (base.state.other orelse return error.NeverCounted);
+    try expect.equal(@as(u64, 2), fio.count(.dirStatFile));
+}
+
 const Hooked = shakedown.Layer(struct { syncs: u32 = 0 }, .{ .fileSync = hookedSync });
 
 /// As airlock's production `hookedSync`: a std-level sync goes through to

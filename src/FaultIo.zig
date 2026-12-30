@@ -401,9 +401,25 @@ fn watch(f: *FaultIo, s: *const Locked) void {
     f.watching.set(calls);
 }
 
-/// How many times `call` was made.
+/// How many times `call` was made. A call is counted once its fault is
+/// decided, so a call made by whoever saw the count is a later one to the
+/// plan: a test may wait for a count and then let another task make the same
+/// call. The call itself may still be under way.
 pub fn count(f: *const FaultIo, call: IoCall) u64 {
     return f.counts[@backingInt(call)].load(.monotonic).raw();
+}
+
+/// Counts `call`: under the lock, once the plan has decided it, where the
+/// plan is asked.
+fn counted(f: *FaultIo, call: IoCall) void {
+    _ = f.counts[@backingInt(call)].fetchAddWrapping(.fromRaw(1), .monotonic);
+}
+
+/// The step of a call nothing is asked about, counted.
+fn unwatched(f: *FaultIo, call: IoCall) u64 {
+    const step = f.steps_.take();
+    f.counted(call);
+    return step;
 }
 
 /// The trace, to read with no call in flight.
@@ -505,7 +521,6 @@ pub const Foreign = struct {
 /// hands the outcome to `endForeign`. A planned `Canceled` comes only
 /// where a cancel lands: never to a task whose protection is blocked.
 pub fn beginForeign(f: *FaultIo, comptime Call: type, call: Call, path: ?[]const u8) Foreign {
-    _ = f.counts[@backingInt(IoCall.foreign)].fetchAddWrapping(.fromRaw(1), .monotonic);
     const event: IoEvent = .{
         .call = .foreign,
         .subject = .{ .path = path },
@@ -515,6 +530,7 @@ pub fn beginForeign(f: *FaultIo, comptime Call: type, call: Call, path: ?[]const
     var fault: ?IoFault = locked: {
         var held = f.acquire();
         defer held.deinit(f.base);
+        defer f.counted(.foreign);
         const s = held.value();
         f.begin(s, step, event);
         if (!s.planned.contains(.foreign)) break :locked null;
@@ -543,8 +559,7 @@ pub fn endForeign(f: *FaultIo, begun: Foreign, outcome: IoEvent.Outcome) void {
 /// and trace. The plan is not asked: use `beginForeign` for a call a plan
 /// may fault.
 pub fn recordForeign(f: *FaultIo, comptime Call: type, call: Call, path: ?[]const u8, outcome: IoEvent.Outcome) void {
-    _ = f.counts[@backingInt(IoCall.foreign)].fetchAddWrapping(.fromRaw(1), .monotonic);
-    const step = f.steps_.take();
+    const step = f.unwatched(.foreign);
     f.record(step, .{
         .call = .foreign,
         .subject = .{ .path = path },
@@ -605,9 +620,8 @@ fn shimOf(ptr: *anyopaque) *AllocatorShim {
 fn shimAlloc(ptr: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
     const s = shimOf(ptr);
     const f = s.fio;
-    _ = f.counts[@backingInt(IoCall.alloc)].fetchAddWrapping(.fromRaw(1), .monotonic);
     if (!f.watching.contains(.alloc)) {
-        _ = f.steps_.take();
+        _ = f.unwatched(.alloc);
         return s.child.rawAlloc(len, alignment, ret_addr);
     }
     const d = f.decide(.alloc, .{});
@@ -650,9 +664,8 @@ fn shimRemap(ptr: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_le
 /// A resize's or remap's step, count and record: refused, a planned delay
 /// or callback still run first.
 fn refuseInPlace(f: *FaultIo, call: IoCall) void {
-    _ = f.counts[@backingInt(call)].fetchAddWrapping(.fromRaw(1), .monotonic);
     if (!f.watching.contains(call)) {
-        _ = f.steps_.take();
+        _ = f.unwatched(call);
         return;
     }
     const d = f.decide(call, .{});
@@ -675,8 +688,8 @@ fn shimFree(ptr: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_add
 
 const Decision = struct { step: u64, fault: ?IoFault };
 
-/// Takes the call's step and asks the plan about it, under the lock so
-/// that steps and plan counters move together.
+/// Takes the call's step, asks the plan about it and counts it, under the
+/// lock so that steps, plan counters and counts move together.
 fn decide(f: *FaultIo, call: IoCall, subject: IoEvent.Subject) Decision {
     var held = f.acquire();
     defer held.deinit(f.base);
@@ -685,6 +698,7 @@ fn decide(f: *FaultIo, call: IoCall, subject: IoEvent.Subject) Decision {
 
 fn decideLocked(f: *FaultIo, s: *Locked, call: IoCall, subject: IoEvent.Subject) Decision {
     const step = f.steps_.take();
+    defer f.counted(call);
     f.begin(s, step, .{ .call = call, .subject = subject });
     if (s.silence.covers(call, subject.handle)) return .{ .step = step, .fault = .stall };
     if (!s.planned.contains(call)) return .{ .step = step, .fault = null };
@@ -878,9 +892,8 @@ fn passOn(f: *FaultIo, comptime name: []const u8, args: anytype) Return(name) {
     // Not a call of the code under test: no step, no count.
     if (comptime std.mem.eql(u8, name, "futexWake")) if (asking.asked(args[0])) return f.forward(name, args);
     const call = comptime @field(IoCall, name);
-    _ = f.counts[@backingInt(call)].fetchAddWrapping(.fromRaw(1), .monotonic);
     if (!f.watching.contains(call)) {
-        _ = f.steps_.take();
+        _ = f.unwatched(call);
         return f.forward(name, args);
     }
     return f.slow(name, args);
@@ -1063,9 +1076,8 @@ fn operate(f: *FaultIo, operation: Io.Operation) Io.Cancelable!Io.Operation.Resu
     switch (operation) {
         inline else => |op, tag| {
             const call = comptime @field(IoCall, @tagName(tag));
-            _ = f.counts[@backingInt(call)].fetchAddWrapping(.fromRaw(1), .monotonic);
             if (!f.watching.contains(call)) {
-                _ = f.steps_.take();
+                _ = f.unwatched(call);
                 return f.base.vtable.operate(f.base.userdata, operation);
             }
             return f.operateSlow(tag, op);
@@ -1607,11 +1619,10 @@ fn AwaitError(comptime concurrent: bool) type {
 /// an operation is the await's, whatever was planned for the await itself.
 fn batchAwait(f: *FaultIo, comptime concurrent: bool, b: *Io.Batch, timeout: Io.Timeout) AwaitError(concurrent)!void {
     const call: IoCall = if (concurrent) .batchAwaitConcurrent else .batchAwaitAsync;
-    _ = f.counts[@backingInt(call)].fetchAddWrapping(.fromRaw(1), .monotonic);
     const state = f.batchOf(b, true);
     defer if (state) |s| hold(b, s);
     const work = if (state) |s| f.takeOperations(b, s) else false;
-    const d: Decision = if (f.watching.contains(call)) f.decide(call, .{}) else .{ .step = f.steps_.take(), .fault = null };
+    const d: Decision = if (f.watching.contains(call)) f.decide(call, .{}) else .{ .step = f.unwatched(call), .fault = null };
     var event: IoEvent = .{ .call = call, .fault = if (d.fault) |x| x else null };
     if (work and f.applyOperations(b, state.?)) {
         if (d.fault) |x| if (!plansCancel(x)) {
@@ -1663,7 +1674,6 @@ fn takeOperations(f: *FaultIo, b: *Io.Batch, state: *Batched) bool {
         switch (submission.operation) {
             inline else => |o, tag| {
                 const call = comptime @field(IoCall, @tagName(tag));
-                _ = f.counts[@backingInt(call)].fetchAddWrapping(.fromRaw(1), .monotonic);
                 op.* = .{};
                 if (f.watching.contains(call)) {
                     const handle = operationHandle(@TypeOf(o), o);
@@ -1674,7 +1684,7 @@ fn takeOperations(f: *FaultIo, b: *Io.Batch, state: *Batched) bool {
                     op.step = d.step;
                     op.fault = d.fault;
                     work = true;
-                } else op.step = f.steps_.take();
+                } else op.step = f.unwatched(call);
             },
         }
     }
@@ -1922,9 +1932,8 @@ fn callOff(b: *Io.Batch, state: *Batched) void {
 fn batchCancel(f: *FaultIo, b: *Io.Batch) void {
     const state = if (f.batch_count.load(.monotonic).eql(.fromRaw(0))) null else f.batchOf(b, false);
     if (state) |s| callOff(b, s);
-    _ = f.counts[@backingInt(IoCall.batchCancel)].fetchAddWrapping(.fromRaw(1), .monotonic);
     if (!f.watching.contains(.batchCancel)) {
-        _ = f.steps_.take();
+        _ = f.unwatched(.batchCancel);
         f.base.vtable.batchCancel(f.base.userdata, b);
     } else {
         const d = f.decide(.batchCancel, .{});
