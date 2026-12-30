@@ -13,6 +13,7 @@ test {
     _ = @import("b6_test.zig");
     _ = @import("fs_test.zig");
     _ = @import("net_test.zig");
+    _ = @import("net_datagram_test.zig");
     _ = @import("process_test.zig");
     _ = @import("sim/programs/Pipes.zig");
     _ = @import("sim/programs/Heap.zig");

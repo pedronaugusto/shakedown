@@ -4,6 +4,7 @@ const builtin = @import("builtin");
 const Io = std.Io;
 const Core = @import("../Core.zig");
 const Model = @import("Model.zig");
+const control = @import("control.zig");
 const NodeId = Model.NodeId;
 const Disk = @import("../fs/Model.zig");
 const IoCall = @import("../../io_call.zig").IoCall;
@@ -357,6 +358,18 @@ pub fn slot(comptime name: []const u8) @FieldType(Io.VTable, name) {
     };
 }
 /// Readiness is transactional: null leaves a submitted operation untouched.
+/// One message of a send, with what its control data attaches. What a kernel
+/// answers `EINVAL` std reports as `Unexpected`, as `mapped` does an error the
+/// call has no name for.
+fn sendMessage(c: *Core, s: *Model.Socket, msg: *const Io.net.OutgoingMessage) (Model.Error || error{Malformed})!void {
+    const bytes = msg.data_ptr[0..msg.data_len];
+    const attached = control.attached(msg.address.*, msg.control) catch |err| switch (err) {
+        error.Malformed => |e| return e,
+        error.Unmodeled => c.unmodeled(.net_send, null, "control data other than a traffic class, a source address without an interface and, on Linux, a segment size"),
+    };
+    if (attached.segment != 0 and bytes.len > @as(usize, attached.segment) * control.most_segments) return error.Malformed;
+    try c.network.send(s, msg.address.*, bytes, attached);
+}
 pub fn perform(c: *Core, node: NodeId, operation: Io.Operation) ?Io.Operation.Result {
     const m = begin(c);
     return switch (operation) {
@@ -383,7 +396,7 @@ pub fn perform(c: *Core, node: NodeId, operation: Io.Operation) ?Io.Operation.Re
         .net_send => |w| blk: {
             const s = m.get(w.socket_handle, node) catch |err| break :blk .{ .net_send = .{ mapped(Io.Operation.NetSend.Error, err), 0 } };
             for (w.messages, 0..) |*msg, i| {
-                m.send(s, msg.address.*, msg.data_ptr[0..msg.data_len]) catch |err| break :blk .{ .net_send = .{ mapped(Io.Operation.NetSend.Error, err), i } };
+                sendMessage(c, s, msg) catch |err| break :blk .{ .net_send = .{ mapped(Io.Operation.NetSend.Error, err), i } };
             }
             break :blk .{ .net_send = .{ null, w.messages.len } };
         },
@@ -393,7 +406,8 @@ pub fn perform(c: *Core, node: NodeId, operation: Io.Operation) ?Io.Operation.Re
             var count: usize = 0;
             for (r.message_buffer) |*msg| {
                 const received = m.receive(s, r.data_buffer[used..], r.flags.peek) orelse break;
-                msg.* = .{ .from = received.address, .data = r.data_buffer[used..][0..received.len], .control = &.{}, .flags = .{ .trunc = received.truncated, .eor = false, .ctrunc = false, .oob = false, .errqueue = false } };
+                const told = control.tell(msg.control, s.options, received, c.realAt(node, received.at));
+                msg.* = .{ .from = received.address, .data = r.data_buffer[used..][0..received.len], .control = msg.control[0..told.len], .flags = .{ .trunc = received.truncated, .eor = false, .ctrunc = told.truncated, .oob = false, .errqueue = false } };
                 used += received.len;
                 count += 1;
                 if (r.flags.peek or used == r.data_buffer.len) break;
@@ -444,6 +458,14 @@ fn addressDigest(hash: *std.hash.Wyhash, address: Io.net.IpAddress) void {
         .ip4 => |ip| hash.update(&ip.bytes),
         .ip6 => |ip| hash.update(&ip.bytes),
     }
+}
+/// What `msg` attaches, and not its bytes: a program may leave the padding
+/// between them as it found it.
+fn attachedDigest(hash: *std.hash.Wyhash, msg: Io.net.OutgoingMessage) void {
+    const attached = control.attached(msg.address.*, msg.control) catch |err| return hash.update(@errorName(err));
+    if (attached.class) |class| number(hash, class);
+    if (attached.source) |source| addressDigest(hash, source);
+    number(hash, attached.segment);
 }
 fn inputs(node: NodeId, args: anytype) u64 {
     var hash = std.hash.Wyhash.init(node.raw());
@@ -499,6 +521,7 @@ pub fn operationDigest(node: NodeId, op: Io.Operation, result: Io.Operation.Resu
             for (r.message_buffer[0..count]) |msg| {
                 addressDigest(&hash, msg.from);
                 hash.update(msg.data);
+                hash.update(msg.control);
             }
         },
         .net_send => |s| {
@@ -506,6 +529,7 @@ pub fn operationDigest(node: NodeId, op: Io.Operation, result: Io.Operation.Resu
             for (s.messages) |msg| {
                 addressDigest(&hash, msg.address.*);
                 hash.update(msg.data_ptr[0..msg.data_len]);
+                if (msg.control.len != 0) attachedDigest(&hash, msg);
             }
             const err, const count = result.net_send;
             if (err) |e| hash.update(@errorName(e));

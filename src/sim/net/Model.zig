@@ -48,6 +48,8 @@ pub const Socket = struct {
     reset: bool = false,
     timed_out: bool = false,
     allow_broadcast: bool = false,
+    /// What its program turned on for its datagrams.
+    options: DatagramOptions = .{},
     /// Its port shared, as `SO_REUSEADDR` and `SO_REUSEPORT` share it: a
     /// later bind of the port that shares it too is let through.
     reuse: bool = false,
@@ -78,6 +80,12 @@ pub const Socket = struct {
     /// and then the end of the stream, as TCP's orderly close has it.
     closed: bool = false,
 
+    /// Sets one of a datagram socket's options.
+    pub fn set(s: *Socket, option: Option) void {
+        switch (option) {
+            inline else => |value, name| @field(s.options, @tagName(name)) = value,
+        }
+    }
     /// Whether its connection ended with no one left who holds this end: its
     /// owner closed it, or nobody accepted it yet.
     fn over(s: *const Socket) bool {
@@ -95,10 +103,54 @@ pub const Socket = struct {
         return wildcard(s.address) or wildcard(addr) or sameIp(s.address, addr);
     }
 };
+/// One option of a datagram socket, as `Sim.Sockets.set` takes it.
+pub const Option = union(enum) {
+    /// Each datagram received tells its traffic class, the ECN mark in its
+    /// two low bits: `IP_RECVTOS`, `IPV6_RECVTCLASS`.
+    receive_marks: bool,
+    /// Each tells the local address it came to: `IP_PKTINFO`,
+    /// `IPV6_RECVPKTINFO`.
+    receive_address: bool,
+    /// Each tells when it came: `SO_TIMESTAMPNS`, or `SO_TIMESTAMP` on the
+    /// Darwin systems.
+    receive_time: bool,
+    /// Datagrams of one size that came one after another are received as one
+    /// buffer, which tells the size: Linux's `UDP_GRO`.
+    receive_segments: bool,
+    /// The traffic class of what it sends, unless a datagram says its own:
+    /// `IP_TOS`, `IPV6_TCLASS`.
+    traffic_class: u8,
+};
+/// A datagram socket's options, as `Socket.set` left them.
+pub const DatagramOptions = struct {
+    receive_marks: bool = false,
+    receive_address: bool = false,
+    receive_time: bool = false,
+    receive_segments: bool = false,
+    traffic_class: u8 = 0,
+};
+/// What a sender attaches to one send.
+pub const Attached = struct {
+    /// The traffic class; null for the socket's.
+    class: ?u8 = null,
+    /// The address it is sent from; null for the socket's.
+    source: ?Address = null,
+    /// The bytes of each datagram the buffer is cut into, the last one what is
+    /// left; 0 sends it as one.
+    segment: u16 = 0,
+};
 const Packet = struct {
     from: Handle,
     to: Handle,
     source: Address,
+    /// Where a datagram was sent; null for a stream's.
+    destination: ?Address = null,
+    /// A datagram's traffic class: the DSCP, and the ECN mark in the two low
+    /// bits (RFC 2474, RFC 3168 §5).
+    class: u8 = 0,
+    /// The bytes of each datagram gathered in it, the last one's aside; 0
+    /// where it is one datagram.
+    segment: u16 = 0,
     a: NodeId,
     b: NodeId,
     kind: enum { stream, datagram, handshake, end, reset },
@@ -115,6 +167,9 @@ const Packet = struct {
     data: []u8,
 };
 const most_carried = 65536;
+/// The most datagrams gathered in one buffer, and the most bytes: Linux's
+/// `UDP_GRO_CNT_MAX`, and what a UDP datagram over IPv4 has room for.
+const most_gathered = .{ .datagrams = 64, .bytes = 65507 };
 const expiry = 60000000000;
 fn order(_: void, a: *Packet, b: *Packet) std.math.Order {
     if (a.blocked != b.blocked) return if (a.blocked) .gt else .lt;
@@ -362,7 +417,18 @@ fn latency(m: *Model, d: Dist) i64 {
     };
 }
 fn packet(m: *Model) Error!*Packet {
-    if (m.free_packets.pop()) |p| return p;
+    return m.free_packets.pop() orelse m.freshPacket();
+}
+/// How many packets there is room for beside those in use.
+fn unused(m: *const Model) usize {
+    return m.free_packets.items.len + (m.options.max_packets - m.packets.items.len);
+}
+/// Has `count` packets free, or takes none.
+fn reservePackets(m: *Model, count: usize) Error!void {
+    if (m.unused() < count) return error.SystemResources;
+    while (m.free_packets.items.len < count) m.recycle(try m.freshPacket());
+}
+fn freshPacket(m: *Model) Error!*Packet {
     if (m.packets.items.len >= m.options.max_packets) return error.SystemResources;
     try m.queue.ensureTotalCapacity(m.gpa, m.options.max_packets + m.signals.items.len);
     try m.packets.ensureUnusedCapacity(m.gpa, 1);
@@ -682,8 +748,16 @@ const Gathered = struct {
         return n;
     }
 };
-/// Sends the first `len` bytes of `gathered`, as from `source`.
-fn enqueue(m: *Model, sender: *Socket, receiver: *Socket, source: Address, gathered: Gathered, len: usize, kind: @FieldType(Packet, "kind")) Error!void {
+/// What one packet of bytes carries: the first `len` of `gathered`.
+const Load = struct {
+    source: Address,
+    destination: ?Address = null,
+    class: u8 = 0,
+    gathered: Gathered,
+    len: usize,
+};
+fn enqueue(m: *Model, sender: *Socket, receiver: *Socket, load: Load, kind: @FieldType(Packet, "kind")) Error!void {
+    const len = load.len;
     const p = try m.packet();
     errdefer m.recycle(p);
     const state = m.links.getPtr(key(sender.node, receiver.node)).?;
@@ -709,8 +783,8 @@ fn enqueue(m: *Model, sender: *Socket, receiver: *Socket, source: Address, gathe
         receiver.last_delivery = at;
         receiver.reserved += len;
     }
-    p.* = .{ .from = sender.handle, .to = receiver.handle, .source = source, .a = sender.node, .b = receiver.node, .kind = kind, .at = at, .born = born, .delivery = at, .lost = again >= expiry, .seq = m.sequence, .len = len, .data = p.data };
-    _ = gathered.fill(p.data[0..len]);
+    p.* = .{ .from = sender.handle, .to = receiver.handle, .source = load.source, .destination = load.destination, .class = load.class, .a = sender.node, .b = receiver.node, .kind = kind, .at = at, .born = born, .delivery = at, .lost = again >= expiry, .seq = m.sequence, .len = len, .data = p.data };
+    _ = load.gathered.fill(p.data[0..len]);
     if (!sender.local and (state.held or state.partitioned)) m.adjust(p);
     try m.queue.push(m.gpa, p); // packet reserved the capacity
 }
@@ -748,7 +822,7 @@ pub fn writeVector(m: *Model, s: *Socket, header: []const u8, data: []const []co
     const available = capacity -| (to.len + to.reserved);
     if (available == 0 and wanted != 0) return null;
     const n = @min(wanted, available);
-    if (n != 0) m.enqueue(s, to, s.address, gathered, n, .stream) catch |err| switch (err) {
+    if (n != 0) m.enqueue(s, to, .{ .source = s.address, .gathered = gathered, .len = n }, .stream) catch |err| switch (err) {
         error.SystemResources => if (to.reserved != 0) return null else return err,
         else => return err,
     };
@@ -773,45 +847,91 @@ pub fn read(m: *Model, s: *Socket, out: []u8) Error!?usize {
     if (n != 0) m.change +%= 1;
     return n;
 }
-pub fn send(m: *Model, s: *Socket, addr: Address, bytes: []const u8) Error!void {
+/// One buffer sent as datagrams, all alike but the last, which may be shorter.
+const Sent = struct { source: Address, destination: Address, class: u8, segment: usize };
+/// Whether `a` is IPv4's limited broadcast (RFC 919 §7).
+fn everyone(a: Address) bool {
+    return a == .ip4 and std.mem.allEqual(u8, &a.ip4.bytes, 255);
+}
+/// Sends `bytes`, as one datagram or cut into those `attached` asks for. A
+/// source the node does not have is `AddressUnavailable`. Datagrams of one
+/// buffer have packets for all of them or are not sent.
+pub fn send(m: *Model, s: *Socket, addr: Address, bytes: []const u8, attached: Attached) Error!void {
     if (s.kind != .datagram or s.send_closed) return error.SocketUnconnected;
     if (bytes.len > 65535) return error.MessageOversize;
-    const broadcast = addr == .ip4 and std.mem.allEqual(u8, &addr.ip4.bytes, 255);
+    const broadcast = everyone(addr);
     if (broadcast and !s.allow_broadcast) return error.AccessDenied;
     // UDP has no delivery guarantee: what no address of the node can send,
     // and what nobody receives, is lost.
-    var source = if (wildcard(s.address)) m.sourceTo(s.node, addr) orelse return else s.address;
+    var source = attached.source orelse s.address;
+    if (wildcard(source)) source = m.sourceTo(s.node, addr) orelse return;
+    if (m.route(s.node, source) != s.node) return error.AddressUnavailable;
     source.setPort(s.address.getPort());
+    const sent: Sent = .{
+        .source = source,
+        .destination = addr,
+        .class = attached.class orelse s.options.traffic_class,
+        .segment = if (attached.segment == 0) bytes.len else attached.segment,
+    };
     if (broadcast) {
         // Allocation order is stable across OS handle widths; hash-table order is not.
         for (m.owned.items) |receiver| {
             if (m.sockets.get(receiver.handle) != receiver or receiver.kind != .datagram or receiver.address != .ip4 or receiver.address.getPort() != addr.getPort()) continue;
-            try m.sendTo(s, receiver, source, bytes);
+            try m.sendTo(s, receiver, sent, bytes);
         }
         return;
     }
     const destination = m.route(s.node, addr) orelse return;
     const receiver = m.bound(destination, addr, .datagram) orelse return;
-    try m.sendTo(s, receiver, source, bytes);
+    try m.sendTo(s, receiver, sent, bytes);
 }
-fn sendTo(m: *Model, sender: *Socket, receiver: *Socket, source: Address, bytes: []const u8) Error!void {
+fn sendTo(m: *Model, sender: *Socket, receiver: *Socket, sent: Sent, bytes: []const u8) Error!void {
     const l = m.links.getPtr(key(sender.node, receiver.node)).?.value;
-    if (m.chance(l.loss_per_million)) return;
-    try m.enqueue(sender, receiver, source, .{ .header = bytes }, bytes.len, .datagram);
-    if (m.chance(l.duplicate_per_million)) {
-        m.enqueue(sender, receiver, source, .{ .header = bytes }, bytes.len, .datagram) catch |err| switch (err) {
-            error.SystemResources => {}, // every packet in flight: the duplicate is not sent
-            else => return err,
-        };
+    // An empty buffer is a datagram too.
+    const count = if (bytes.len <= sent.segment) 1 else (bytes.len + sent.segment - 1) / sent.segment;
+    if (count > 1) try m.reservePackets(count);
+    for (0..count) |i| {
+        if (m.chance(l.loss_per_million)) continue;
+        const from = i * sent.segment;
+        const part = bytes[from..@min(bytes.len, from + sent.segment)];
+        const load: Load = .{ .source = sent.source, .destination = sent.destination, .class = sent.class, .gathered = .{ .header = part }, .len = part.len };
+        try m.enqueue(sender, receiver, load, .datagram);
+        // With a packet for each datagram still to go and none beside, the
+        // duplicate is not sent.
+        if (m.chance(l.duplicate_per_million) and m.unused() > count - 1 - i) try m.enqueue(sender, receiver, load, .datagram);
     }
 }
-pub const Received = struct { address: Address, len: usize, truncated: bool };
+/// A datagram received, or several gathered into one buffer.
+pub const Received = struct {
+    address: Address,
+    len: usize,
+    truncated: bool,
+    /// Where it was sent, and the address of the socket's node it came to:
+    /// they differ for a broadcast.
+    destination: Address,
+    local: Address,
+    class: u8,
+    /// The bytes of each datagram of several, the last one's aside; 0 for one.
+    segment: u16,
+    /// When it came, on the network's clock; the first of several.
+    at: i64,
+};
 pub fn receive(m: *Model, s: *Socket, out: []u8, peek: bool) ?Received {
     if (s.datagrams.items.len == 0) return null;
     const p = s.datagrams.items[0];
     const n = @min(out.len, p.len);
     @memcpy(out[0..n], p.data[0..n]);
-    const result: Received = .{ .address = p.source, .len = n, .truncated = n != p.len };
+    const destination = p.destination.?; // a datagram's
+    const result: Received = .{
+        .address = p.source,
+        .len = n,
+        .truncated = n != p.len,
+        .destination = destination,
+        .local = if (everyone(destination)) m.sourceTo(s.node, p.source) orelse destination else destination,
+        .class = p.class,
+        .segment = p.segment,
+        .at = p.at,
+    };
     if (!peek) {
         _ = s.datagrams.orderedRemove(0);
         m.recycle(p);
@@ -1042,10 +1162,26 @@ fn arrive(m: *Model, s: *Socket, p: *Packet, expired: bool) bool {
         .end => s.ended = true,
         .reset => s.reset = true,
         .datagram => {
+            if (s.options.receive_segments and coalesced(s, p)) return false;
             if (s.datagrams.items.len >= m.options.max_packets) return false;
             s.datagrams.appendAssumeCapacity(p);
             return true;
         },
     }
     return false;
+}
+/// Puts the datagram `p` behind the last one `s` has not received, as Linux
+/// gathers a flow's (`udp_gro_receive`): one from the same address to the same
+/// address, its class the same, every datagram there of one size and `p` no
+/// longer. Whether it did.
+fn coalesced(s: *Socket, p: *const Packet) bool {
+    const last = s.datagrams.last() orelse return false;
+    const segment = if (last.segment == 0) last.len else last.segment;
+    if (p.len == 0 or p.len > segment or last.len % segment != 0) return false;
+    if (last.len / segment >= most_gathered.datagrams or last.len + p.len > most_gathered.bytes) return false;
+    if (!last.source.eql(&p.source) or !last.destination.?.eql(&p.destination.?) or last.class != p.class) return false;
+    @memcpy(last.data[last.len..][0..p.len], p.data[0..p.len]);
+    last.segment = @intCast(segment);
+    last.len += p.len;
+    return true;
 }

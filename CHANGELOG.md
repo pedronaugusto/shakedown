@@ -6,6 +6,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- Simulated datagrams carry control data, in the target system's own form on Linux and macOS: a sender's traffic class with its ECN mark, source address and, on Linux, segment size, which cuts one buffer into many. A receiver is told the mark, the local address, the time of arrival and the size of segments gathered in one buffer.
+- `Sim.Sockets.set` sets an option (`Sim.Sockets.Option`) of a simulated datagram socket, where a program calls `setsockopt`.
+
 ### Fixed
 
 - `FaultIo.count` counts a call once the plan has decided its fault. It counted first, so a test that waited for a count and then had another task make the same call could see the fault fall on that one.

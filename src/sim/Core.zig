@@ -1180,6 +1180,12 @@ pub fn nowOn(c: *Core, node: NodeId, which: Io.Clock) Io.Timestamp {
     return nanoseconds.timestamp(c.localAt(c.skewOn(node), kept, c.clocks[@backingInt(kept)]));
 }
 
+/// What `.real` read on `node` when the simulation's `.awake` read `at`, the
+/// node's clock being as it is now.
+pub fn realAt(c: *Core, node: NodeId, at: i64) Io.Timestamp {
+    return nanoseconds.timestamp(c.localAt(c.skewOn(node), .real, at +| c.lead(.real)));
+}
+
 /// What `which` reads on the node of the call being made.
 pub fn nowHere(c: *Core, which: Io.Clock) Io.Timestamp {
     return c.nowOn(c.nodeId(), which);

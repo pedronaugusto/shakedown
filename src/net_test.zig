@@ -1661,7 +1661,7 @@ test "Net what a stream had on its way goes with it whole, whatever else is on i
     }) |sent| {
         const own, const late = sent;
         try model.configure(if (own) a else c, b, .{ .latency = .{ .fixed = .fromNanoseconds(late) } });
-        if (own) try expect.equal(1, (try model.write(stream[0], "s")).?) else try model.send(from, to.address, "d");
+        if (own) try expect.equal(1, (try model.write(stream[0], "s")).?) else try model.send(from, to.address, "d", .{});
     }
     try model.configure(a, b, .{ .latency = .{ .fixed = .fromNanoseconds(1000) } });
     model.abort(gone);

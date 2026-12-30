@@ -935,6 +935,35 @@ effect at any time after it began, or never. A model that declares
 placed or left out by the search; one that does not gets `unknown` for them as
 before, since only the model knows what a call without an answer can have done.
 
+## Control data on datagrams
+
+`std.Io` carries control data already: a sender's `OutgoingMessage.control`, a
+receiver's `IncomingMessage.control`. So the simulation adds no call for it and speaks
+the form the program is built for, Linux's or the Darwin systems': code that writes an
+ECN mark for `sendmsg` and reads one from `recvmsg` is tested as it is, its parsing
+included. A form of the simulation's own would test another program. The bytes are
+read as a kernel reads them. What a kernel refuses with `EINVAL` is `Unexpected`, as std
+reports it, and a message the simulation has no answer for ends the run, named, where
+passing over it would test a program that thinks it was heard. On Windows std's `Io`
+sends no control data and receives none, and neither does the simulation there.
+
+What a receiver is told it has to ask for, and `std.Io` has no call for that: a program
+calls `setsockopt` on the handle. A simulated handle is no descriptor, so that call
+cannot be made and nothing can see it tried. The place for it was there:
+`Sim.socketsOf(io)`, which a seam with raw socket calls asks already for a connect from
+a bound port. `set` takes one option and answers for that one, as `setsockopt` does,
+because a program turns on what its system has and goes on without the rest. A link that
+told every receiver everything would pass the program that forgot to ask.
+
+A segment size cuts the buffer into datagrams before the link, so each is lost,
+delayed, doubled and marked by itself, as each is on a wire; they take packets for all
+or are not sent. A receiver that asked for segments has them put together as they come,
+behind the last one it has not read, by the kernel's rules and no draw: a coalescing
+that came by chance would be a second source of what a slow reader already shows.
+
+The trace holds what a sender attached and not its bytes, whose padding a program may
+leave unset.
+
 ## Why these choices
 
 - **One simulated `Io`, `Sim`.** Time moves only when the test or the simulator says so, and when no task can

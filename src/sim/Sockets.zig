@@ -1,12 +1,14 @@
 //! The sockets of a simulated node, for a seam whose raw socket calls go
 //! past the `Io`: a connect from a local endpoint bound before it, as a
-//! socket made by hand is bound. `Sim.socketsOf` hands one out for a
-//! simulation's `Io`.
+//! socket made by hand is bound, and the options `setsockopt` turns on.
+//! `Sim.socketsOf` hands one out for a simulation's `Io`.
 const std = @import("std");
 const Io = std.Io;
 const Core = @import("Core.zig");
 const calls = @import("calls.zig");
 const net_calls = @import("net/calls.zig");
+const control = @import("net/control.zig");
+const Model = @import("net/Model.zig");
 const Sockets = @This();
 
 /// Private: the node's context.
@@ -42,4 +44,30 @@ pub fn connect(s: Sockets, address: *const Io.net.IpAddress, options: ConnectOpt
         return calls.vtable.netConnectIp(s.context, address, plain);
     };
     return net_calls.connectBound(s.context, address, plain, &local, options.reuse_address, @returnAddress());
+}
+
+/// An option of a datagram socket. What a `receive_` option tells comes in
+/// `IncomingMessage.control`, in the target system's own form.
+pub const Option = Model.Option;
+
+pub const SetError = error{
+    /// The handle is no open datagram socket of this node's.
+    SocketUnconnected,
+    /// The target system has no such option. Those that tell a receiver
+    /// something are Linux's and the Darwin systems', `receive_segments`
+    /// Linux's alone, and Windows takes no traffic class.
+    OptionUnsupported,
+};
+
+/// Sets one option of the socket `handle`, as `setsockopt` does, from the next
+/// datagram it sends or is asked to receive on. `std.Io` has no call for it, so
+/// a program makes the system's; the seam that makes it asks `Sim.socketsOf`
+/// first, and on a simulation makes this one instead.
+pub fn set(s: Sockets, handle: Io.net.Socket.Handle, option: Option) SetError!void {
+    if (!control.supports(option)) return error.OptionUnsupported;
+    const c = s.context.core;
+    c.touch(Core.Object.network, true);
+    const socket = c.network.sockets.get(handle) orelse return error.SocketUnconnected;
+    if (socket.closed or socket.node != s.context.node or socket.kind != .datagram) return error.SocketUnconnected;
+    socket.set(option);
 }
