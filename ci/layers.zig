@@ -52,7 +52,7 @@ pub const layers: []const gantry.rules.Layer = &.{
     .{ .name = "disk model", .patterns = &.{"src/sim/fs/Model.zig"} },
     .{ .name = "disk crash states", .patterns = &.{"src/sim/fs/classes.zig"} },
     .{ .name = "disk", .patterns = &.{"src/sim/Fs.zig"} },
-    .{ .name = "network model", .patterns = &.{"src/sim/net/Model.zig"} },
+    .{ .name = "network model", .patterns = &.{ "src/sim/net/Model.zig", "src/sim/net/control.zig" } },
     .{ .name = "process parts", .patterns = &.{ "src/sim/programs/Pipes.zig", "src/sim/programs/Heap.zig" } },
     .{ .name = "process model", .patterns = &.{"src/sim/programs/Model.zig"} },
     .{ .name = "simulation parts", .patterns = &.{
