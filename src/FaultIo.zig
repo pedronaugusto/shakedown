@@ -138,6 +138,11 @@ const Locked = struct {
     /// The tasks holding a cancel this `FaultIo` landed, theirs to re-arm
     /// with `recancel`.
     cancels: std.ArrayList(Held) = .empty,
+    /// The one task planned cancels are for, whichever task makes the call
+    /// one is planned at, and how far one that came to another's call has
+    /// got; null, each is the calling task's (`claimCancels`).
+    claimed_by: ?u64 = null,
+    carried: Carried = .none,
     /// The cancel protection each task set through this `FaultIo`. A base
     /// need not keep one for a thread no task of its runs on (std's
     /// `Threaded` keeps none for a test's own thread), and a cancel planned
@@ -1362,10 +1367,12 @@ fn askBase(base: Io) bool {
 }
 
 /// Lands a planned cancel on the calling task, unless its protection is
-/// blocked, and holds it for `recancel`. Returns whether it landed.
+/// blocked or the cancel is another's (`claimCancels`), and holds it for
+/// `recancel`. Returns whether it landed.
 fn land(f: *FaultIo) bool {
-    if (f.tasks.blocked(f.base)) return false;
     const task = f.tasks.id(f.base);
+    if (f.carry(task)) return false;
+    if (f.tasks.blocked(f.base)) return false;
     var held = f.acquire();
     defer held.deinit(f.base);
     const s = held.value();
@@ -1432,6 +1439,76 @@ fn rearmedLands(f: *FaultIo) bool {
     if (blockedHereLocked(s, task)) return false;
     s.cancels.items[index].rearmed = false;
     f.disarmOne(s);
+    if (s.carried == .waiting and s.claimed_by == task) s.carried = .landed;
+    return true;
+}
+
+/// What became of a cancel planned at a call another task made, for the task
+/// that claimed it.
+pub const Carried = enum {
+    /// None was.
+    none,
+    /// The task has met no cancelation point since.
+    waiting,
+    /// It landed on the task.
+    landed,
+};
+
+/// Internal: from here on a planned cancel is the calling task's. A call
+/// another task makes where one is planned is made, and the cancel lands on
+/// this task at its next cancelation point: what cancels an operation cancels
+/// the task that runs it, and never a helper that task started, which would
+/// tell its caller of a cancel nobody asked for. Until `releaseCancels`.
+pub fn claimCancels(f: *FaultIo) void {
+    const task = f.tasks.id(f.base);
+    var held = f.acquire();
+    defer held.deinit(f.base);
+    const s = held.value();
+    s.claimed_by = task;
+    s.carried = .none;
+}
+
+/// Internal: ends `claimCancels`, and calls off a cancel that has not landed.
+/// Returns what became of one planned at another task's call.
+pub fn releaseCancels(f: *FaultIo) Carried {
+    var held = f.acquire();
+    defer held.deinit(f.base);
+    const s = held.value();
+    const task = s.claimed_by orelse return .none;
+    const carried = s.carried;
+    s.claimed_by = null;
+    s.carried = .none;
+    if (carried == .waiting) for (s.cancels.items) |*h| if (h.task == task and h.rearmed) {
+        h.* = .{ .task = null };
+        f.disarmOne(s);
+    };
+    return carried;
+}
+
+/// Whether a cancel planned at a call of `task`'s is another's, who claimed
+/// it: then it waits for that one as a re-armed cancel does.
+fn carry(f: *FaultIo, task: u64) bool {
+    var held = f.acquire();
+    defer held.deinit(f.base);
+    const s = held.value();
+    const to = s.claimed_by orelse return false;
+    if (to == task) return false;
+    const entry = for (s.cancels.items) |*h| {
+        if (h.task == to) break h;
+    } else for (s.cancels.items) |*h| {
+        if (h.task == null) break h;
+    } else room: {
+        s.cancels.append(f.gpa, .{ .task = null }) catch {
+            f.notMade();
+            return true;
+        };
+        break :room &s.cancels.items[s.cancels.items.len - 1];
+    };
+    const armed = entry.task == to and entry.rearmed;
+    entry.* = .{ .task = to, .rearmed = true };
+    if (!armed) _ = f.rearmed.fetchAddWrapping(.fromRaw(1), .monotonic);
+    s.carried = .waiting;
+    f.watch(s);
     return true;
 }
 

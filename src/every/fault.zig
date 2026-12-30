@@ -57,8 +57,12 @@ pub const EveryFaultOptions = struct {
     /// or on a network read the peer's close (and is not tried on a positional
     /// read, where it is the end of the file), and `short(half)`.
     short: bool = true,
-    /// `cancel` at every cancelation point. A run whose cancel could not
-    /// land, under blocked cancel protection, is checked as a clean run.
+    /// `cancel` at every cancelation point. What is canceled is the task
+    /// `run` is called on: at a call another task makes, one `run` started,
+    /// the call is made and the cancel lands on `run`'s own task, at its next
+    /// cancelation point. A run whose cancel could not land, under blocked
+    /// cancel protection or for want of a point to land at, is checked as a
+    /// clean run.
     cancel: bool = true,
     /// Errors tried as lost answers (`fail_after`): the call is made, then
     /// returns the error, at every step whose call can.
@@ -439,6 +443,7 @@ fn onceOn(gpa: Allocator, ctx: anytype, fio: *FaultIo, io: Io, sim: ?*Sim, optio
     const judged = if (sim) |s| s.unfaultedIo() else io;
     const faulted = kind.fault();
     const silent = if (faulted) |f| f.injected.silent else false;
+    if (faulted != null) fio.claimCancels();
     report.runs += 1;
     ctx.setUp(fio) catch |err| {
         if (options.diagnostics) |d| d.* = .{ .runs = report.runs, .failure = .{ .injected = null, .err = err, .trace = "" } };
@@ -458,6 +463,7 @@ fn onceOn(gpa: Allocator, ctx: anytype, fio: *FaultIo, io: Io, sim: ?*Sim, optio
     if (silent) sim.?.boundTime(options.silent_peer); // `everyFault` refuses a silent peer without a simulation
     const result = ctx.run(io);
     if (silent) sim.?.boundTime(null);
+    const carried = fio.releaseCancels();
     if (stated) switch (kind) {
         .clean => |swept| swept.end = fio.steps().peek(),
         .faulted => {},
@@ -470,7 +476,12 @@ fn onceOn(gpa: Allocator, ctx: anytype, fio: *FaultIo, io: Io, sim: ?*Sim, optio
         if (divergence(f.clean, fio, f.injected, &report.excused)) |at| {
             return failWith(gpa, options, fio, f.clean_run, "", report.*, .{ .injected = injected, .err = error.Nondeterministic, .difference = at, .trace = "" });
         }
-        if (!landed(f.clean, fio, f.injected.step)) injected = null;
+        const made = switch (carried) {
+            .none => landed(f.clean, fio, f.injected.step),
+            .waiting => false,
+            .landed => true,
+        };
+        if (!made) injected = null;
         // The peer is heard again: what follows the call has no fault.
         if (silent) fio.setPlan(&.{}) catch |err| return outOfMemory(err);
     }
@@ -524,7 +535,8 @@ fn stateChanged(gpa: Allocator, options: EveryFaultOptions, fio: *FaultIo, repor
 }
 
 /// Whether the faulted run's fault did something at its step: a cancel
-/// under blocked protection did not, and its record is the clean run's.
+/// under blocked protection did not, and its record is the clean run's. One
+/// planned at another task's call is asked of `FaultIo.releaseCancels`.
 fn landed(clean: []const Entry, faulted: *FaultIo, step: u64) bool {
     const ours = atStep(clean, step) orelse return true;
     for (faulted.trace().entriesKept() orelse return true) |e| if (e.step == step) return e.whole != ours.whole;

@@ -9,6 +9,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Fixed
 
 - `FaultIo.count` counts a call once the plan has decided its fault. It counted first, so a test that waited for a count and then had another task make the same call could see the fault fall on that one.
+- `everyFault`'s cancel lands on the task that calls the context's `run`, never on a helper that task started. A cancel tried at a helper's call waits for the task's next cancelation point, and is called off when `run` returns first, which `check` sees as a clean run. It landed on the helper, whose caller was told of a cancel it never had, and a `recancel` there panicked.
 
 ## [0.11.0] - 2026-12-29
 

@@ -467,6 +467,22 @@ and `check` make through an `Io` that counts them. `writeState` is called before
 `run` in every run, the clean one too, so what it calls takes the same steps in
 each. A context without `writeState` is swept over every step of the clean run.
 
+## Whom a cancel cancels
+
+A `FaultIo`'s planned cancel lands on the task that makes the call it is planned at. In
+a sweep that task may be a helper the operation started for itself, and nothing cancels
+such a helper but the operation: a cancel from outside goes to the task the operation
+runs on. A helper that returned `Canceled` for a cancel nobody asked for told its caller
+something no `Io` does, and a caller that then put the cancel back, as it should one of
+its own, met std's assertion that it had one.
+
+So in `everyFault` the task that calls `run` claims the plan's cancel. At another task's
+call the call is made, and the cancel waits for the task that claimed it, as one put back
+with `recancel` waits: it lands at that task's next cancelation point. The step stays
+the moment the cancel is asked for, so each step still tries a different one. A task
+already inside a wait is not woken: the cancel meets it at the call after. When `run`
+returns first, the cancel is called off and the run is a clean one.
+
 ## A silent peer
 
 An error, a short read and a cancel all come back to the code under test. A peer that

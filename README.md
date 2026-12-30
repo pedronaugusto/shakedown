@@ -317,8 +317,10 @@ that differed. It therefore never reports a pass for a run that tested
 something else. A call still waiting when the fault came, and one that never
 returned because its process was killed, is excused how it ended and counted in
 `EveryFaultReport.excused`. No fault is tried at a call that never returned in the clean
-run: `EveryFaultReport.untried` counts them. A cancel that cannot land, under blocked
-protection, leaves its run clean, and `check` is told no fault was injected. `options.lost_answers`
+run: `EveryFaultReport.untried` counts them. A cancel cancels the task `run` is called
+on: tried at a call of a helper `run` started, it lands at that task's own next
+cancelation point. A cancel that cannot land, under blocked protection or because `run`
+returned first, leaves its run clean, and `check` is told no fault was injected. `options.lost_answers`
 tries each of its errors after the call, at every step that can lose its answer.
 Every run's `io.random` draws from `options.random_seed`, so a temp name drawn
 from it is the same name in every run.

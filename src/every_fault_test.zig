@@ -313,8 +313,7 @@ test "check judges a run before its tearDown, on passing and failing runs" {
 }
 
 /// Writes a file with cancel protection blocked, as code does that must
-/// not be interrupted halfway, then sleeps where a cancel may land: on a
-/// task of its own, since a task is what has a protection to block.
+/// not be interrupted halfway, then sleeps where a cancel may land.
 pub const Protected = struct {
     dir: Io.Dir,
     /// Runs whose fault landed, and runs given none.
@@ -326,23 +325,16 @@ pub const Protected = struct {
         _ = fio;
     }
 
-    fn work(io: Io, dir: Io.Dir) !void {
+    pub fn run(p: *Protected, io: Io) !void {
         const was = io.swapCancelProtection(.blocked);
         {
             defer _ = io.swapCancelProtection(was);
-            dir.writeFile(io, .{ .sub_path = "whole", .data = "written whole" }) catch |err| switch (err) {
+            p.dir.writeFile(io, .{ .sub_path = "whole", .data = "written whole" }) catch |err| switch (err) {
                 error.Canceled => unreachable, // unreachable: cancel protection is blocked
                 else => |e| return e,
             };
         }
         try io.sleep(.zero, .awake);
-    }
-
-    pub fn run(p: *Protected, io: Io) !void {
-        // Only the child's file calls and sleep belong to the compared trace.
-        // Tracing the parent's await races those calls on native threads.
-        var task = try testing.io.concurrent(work, .{ io, p.dir });
-        try task.await(testing.io);
     }
 
     pub fn check(p: *Protected, io: Io, result: anyerror!void, injected: ?shakedown.Injected) !void {
@@ -363,18 +355,96 @@ pub const Protected = struct {
 };
 
 test "a cancel the protection keeps out is no fault, and its run is checked as a clean one" {
-    for (0..64) |_| {
-        var tmp = testing.tmpDir(.{});
-        defer tmp.cleanup();
-        var protected: Protected = .{ .dir = tmp.dir };
-        const report = try shakedown.everyFault(testing.allocator, testing.io, &protected, .{ .errors = &.{}, .short = false });
-        // Every cancelation point in the child was tried; only its sleep's
-        // landed. The clean run, and each one inside the protection, were
-        // checked as clean.
-        try expect.equal(report.runs, protected.faulted + protected.clean);
-        try testing.expect(protected.clean > 1);
-        try testing.expect(protected.faulted >= 1);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var protected: Protected = .{ .dir = tmp.dir };
+    const report = try shakedown.everyFault(testing.allocator, testing.io, &protected, .{ .errors = &.{}, .short = false });
+    // Every cancelation point was tried; only the sleep's landed. The clean
+    // run, and each one inside the protection, were checked as clean.
+    try expect.equal(report.runs, protected.faulted + protected.clean);
+    try testing.expect(protected.clean > 1);
+    try expect.equal(@as(u32, 1), protected.faulted);
+}
+
+/// Hands its work to a helper and, when the helper says it was canceled, puts
+/// the cancel back for its own caller, as code does that was canceled itself.
+/// Then it sleeps, or asks nothing more.
+const Helped = struct {
+    /// Whether it sleeps after the helper is done.
+    sleeps: bool,
+    /// Runs whose helper was canceled.
+    helper_canceled: u32 = 0,
+    faulted: u32 = 0,
+    clean: u32 = 0,
+
+    pub fn setUp(_: *Helped, _: *FaultIo) !void {}
+
+    pub fn run(h: *Helped, io: Io) !void {
+        var helper = try io.concurrent(Io.sleep, .{ io, .fromMilliseconds(1), .awake });
+        helper.await(io) catch |err| switch (err) {
+            error.Canceled => {
+                h.helper_canceled += 1;
+                io.recancel();
+                return err;
+            },
+        };
+        if (!h.sleeps) return;
+        io.sleep(.fromMilliseconds(1), .awake) catch |err| switch (err) {
+            // The cancel is this task's own, so it can be put back.
+            error.Canceled => {
+                io.recancel();
+                return io.checkCancel();
+            },
+        };
     }
+
+    pub fn check(h: *Helped, _: Io, result: anyerror!void, injected: ?shakedown.Injected) !void {
+        const fault = injected orelse {
+            h.clean += 1;
+            return result;
+        };
+        h.faulted += 1;
+        try testing.expect(fault.fault == .cancel);
+        try expect.failure(error.Canceled, result);
+    }
+
+    pub fn tearDown(_: *Helped) void {}
+
+    fn sweep(h: *Helped, report: *shakedown.EveryFaultReport) shakedown.EveryFaultError!shakedown.EveryFaultReport {
+        return shakedown.everyFault(testing.allocator, testing.io, h, .{
+            .errors = &.{},
+            .short = false,
+            .alloc = false,
+            .diagnostics = report,
+            .sim = .{ .schedule = .fifo, .watchdog = null },
+        });
+    }
+};
+
+test "a cancel planned at a helper's call lands on the task that runs the operation, which can put it back" {
+    for (0..2) |_| {
+        var report: shakedown.EveryFaultReport = .{};
+        defer report.deinit();
+        var helped: Helped = .{ .sleeps = true };
+        const done = try helped.sweep(&report);
+        // The helper's sleep and the task's own were each tried, and each
+        // cancel landed at the task's.
+        try expect.equal(@as(u64, 3), done.runs);
+        try expect.equal(@as(u32, 0), helped.helper_canceled);
+        try expect.equal(@as(u32, 2), helped.faulted);
+        try expect.equal(@as(u32, 1), helped.clean);
+    }
+}
+
+test "a cancel planned at a helper's call that meets no cancelation point after is no fault" {
+    var report: shakedown.EveryFaultReport = .{};
+    defer report.deinit();
+    var helped: Helped = .{ .sleeps = false };
+    const done = try helped.sweep(&report);
+    try expect.equal(@as(u64, 2), done.runs);
+    try expect.equal(@as(u32, 0), helped.helper_canceled);
+    try expect.equal(@as(u32, 0), helped.faulted);
+    try expect.equal(@as(u32, 2), helped.clean);
 }
 
 test "lost answers are tried where asked, and a save through a rename survives them" {
