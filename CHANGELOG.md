@@ -11,6 +11,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Simulated datagrams carry control data, in the target system's own form on Linux and macOS: a sender's traffic class with its ECN mark, source address and, on Linux, segment size, which cuts one buffer into many. A receiver is told the mark, the local address, the time of arrival and the size of segments gathered in one buffer.
 - `Sim.Net.Link.queue` bounds what waits for a link's bandwidth and drops a datagram that finds no room; `Link.congestion` marks datagrams with ECN, by chance or by the queue's length; `Link.marks` clears, swaps or falsifies marks.
 - `Sim.Net.Link.mtu` is the largest packet a link carries. A longer datagram that may not be fragmented is swallowed, or refused with `MessageOversize`, as `Link.too_big` says.
+- `Sim.Net.move` gives a node other addresses while its sockets stay open, and `Sim.Net.changePorts` new ports before a router, as other nodes see them.
 - `Sim.Sockets.set` sets an option (`Sim.Sockets.Option`) of a simulated datagram socket, where a program calls `setsockopt`.
 
 ### Fixed

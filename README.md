@@ -1017,7 +1017,11 @@ control data ends the run as `unmodeled`.
 leaves streams timed out. `partitionOneWay(from, to)` cuts one direction: what
 `from` sends is lost and what `to` sends arrives, and a connect times out from
 either side. `heal` ends both. `hold` queues without expiry and `release` resumes
-pending delivery. `resetConnections` and `node.kill()` reset streams. A close
+pending delivery. `move(node, addresses)` gives a node other addresses in the middle of a
+run, and `changePorts(node)` has the router before it show its datagram sockets to other
+nodes at new ports: the sockets stay open, what is on its way to the old address or port
+is lost, and connections made with it are cut for good, expiring as in a partition.
+`resetConnections` and `node.kill()` reset streams. A close
 is TCP's: a stream that read all it was sent closes in order, its peer reading
 what was sent and then the end of the stream (a write to it then resets the
 writer), and one that leaves bytes unread resets its peer. `shutdown(.send)`

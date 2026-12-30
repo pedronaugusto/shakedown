@@ -993,6 +993,25 @@ in silence by default, which is the case a program gets wrong, or refused at the
 which is what its own system answers once it knows. The refusal comes for an address a
 node has, whether or not a socket is bound there, as the kernel's does.
 
+## Addresses that change
+
+A protocol that survives a new address, a new port or a changed network has to be shown
+one in the middle of a run. `Net.move` gives a node other addresses and leaves its sockets
+open, as a kernel does: a socket bound to every address speaks from the new one, and one
+bound to an address the node no longer has can send nothing. `Net.changePorts` is the
+router in front of a node, which the node cannot see: its sockets keep the ports they
+bound, and other nodes meet new ones. The router is no node with rules of its own, only
+the ports it keeps, which is all that a peer can tell of it.
+
+A datagram is delivered by where it was sent, asked again as it arrives. So one that was
+on its way when the address changed is lost, without a second list of what to lose. A
+connection is its two addresses, so one of them gone leaves both ends open and nothing
+passing: that is a partition nobody heals, and it expires as one. Nobody is told, since
+no packet could tell them; code that must notice does so by a timeout of its own, or by
+its ends' after a minute.
+
+The new port is the next free one and no draw, as the port of any socket is here.
+
 ## Why these choices
 
 - **One simulated `Io`, `Sim`.** Time moves only when the test or the simulator says so, and when no task can

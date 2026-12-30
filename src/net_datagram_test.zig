@@ -5,6 +5,7 @@ const builtin = @import("builtin");
 const expect = @import("expect.zig");
 const Sim = @import("Sim.zig");
 const Model = @import("sim/net/Model.zig");
+const Source = @import("Source.zig");
 const alloc = @import("alloc.zig");
 const Io = std.Io;
 const t = std.testing;
@@ -588,4 +589,264 @@ test "a program asks for datagrams whole, and is told of one too big for the lin
         }
     };
     try finished(w.sim.run(Work.run, .{w}));
+}
+
+// Addresses that change under a socket.
+
+test "a router that changes its ports has a socket's datagrams come from a new one, and loses what goes to the old" {
+    var model: Model = .init(t.allocator, .{ .default_link = .{ .latency = .{ .fixed = .fromNanoseconds(10) } } });
+    defer model.deinit();
+    const b: Bare = try .on(&model);
+    var out: [8]u8 = undefined;
+    try b.send("1", .{});
+    b.at(10);
+    const before = b.receive(&out).?.address;
+    try t.expect(before.eql(&b.from.address));
+    // An answer under way when the port changes finds it gone, as one sent after does.
+    try model.send(b.to, before, "lost", .{});
+    try model.changePorts(b.a);
+    try model.send(b.to, before, "late", .{});
+    b.at(20);
+    try t.expect(model.receive(b.from, &out, false) == null);
+    try b.send("2", .{});
+    b.at(30);
+    const after = b.receive(&out).?.address;
+    try t.expect(after.getPort() != before.getPort());
+    try expect.equal(before.ip4.bytes, after.ip4.bytes);
+    try model.send(b.to, after, "found", .{});
+    b.at(40);
+    try expect.equal(@as(usize, 5), model.receive(b.from, &out, false).?.len);
+    // A socket of the same node is not behind the router: it sees the port the other bound.
+    const beside = try model.bind(b.a, model.address(b.a), .datagram, false);
+    try model.send(beside, before, "near", .{});
+    b.at(50);
+    const near = model.receive(b.from, &out, false).?;
+    try expect.equal(@as(usize, 4), near.len);
+    try expect.equal(beside.address.getPort(), near.address.getPort());
+    // A second change gives a third port.
+    try model.changePorts(b.a);
+    try b.send("3", .{});
+    b.at(60);
+    const again = b.receive(&out).?.address.getPort();
+    try t.expect(again != after.getPort() and again != before.getPort());
+}
+
+test "a node that moves goes on from its new address, and what goes to the old one is lost" {
+    var model: Model = .init(t.allocator, .{ .default_link = .{ .latency = .{ .fixed = .fromNanoseconds(10) } } });
+    defer model.deinit();
+    const old: Io.net.IpAddress = try .parseIp4("10.8.2.1", 0);
+    const new: Io.net.IpAddress = try .parseIp4("10.8.2.2", 0);
+    const a = try model.addNode(&.{old});
+    const b = try model.addNode(&.{});
+    const any = try model.bind(a, .{ .ip4 = .unspecified(700) }, .datagram, false);
+    const fixed = try model.bind(a, old, .datagram, false);
+    const peer = try model.bind(b, model.address(b), .datagram, false);
+    var at_old = old;
+    at_old.setPort(700);
+    var at_new = new;
+    at_new.setPort(700);
+    var out: [8]u8 = undefined;
+    try model.send(peer, at_old, "lost", .{});
+    try model.move(a, &.{new});
+    try model.send(peer, at_old, "late", .{});
+    try model.send(peer, at_new, "found", .{});
+    model.now = 10;
+    model.pump();
+    try expect.equal(@as(usize, 5), model.receive(any, &out, false).?.len);
+    try t.expect(model.receive(any, &out, false) == null);
+    try model.send(any, peer.address, "x", .{});
+    try expect.failure(error.AddressUnavailable, model.send(fixed, peer.address, "x", .{}));
+    model.now = 20;
+    model.pump();
+    try t.expect(model.receive(peer, &out, false).?.address.eql(&at_new));
+    // Off the network nothing goes out, and nothing fails: UDP promises nothing.
+    try model.move(a, &.{});
+    try model.send(any, peer.address, "x", .{});
+    model.now = 30;
+    model.pump();
+    try t.expect(model.receive(peer, &out, false) == null);
+    try model.move(a, &.{old});
+    try model.send(fixed, peer.address, "back", .{});
+    model.now = 40;
+    model.pump();
+    try expect.equal(@as(usize, 4), model.receive(peer, &out, false).?.len);
+}
+
+fn movesWithoutMemory(gpa: std.mem.Allocator) !void {
+    var model: Model = .init(gpa, .{});
+    defer model.deinit();
+    const a = try model.addNode(&.{try .parseIp4("10.8.2.1", 0)});
+    const new = [_]Io.net.IpAddress{ try .parseIp4("10.8.2.2", 0), try .parseIp4("10.8.2.3", 0), try .parseIp4("10.8.2.4", 0) };
+    const was = model.address(a);
+    // It moves, or it stays where it was.
+    model.move(a, &new) catch |err| {
+        try t.expect(model.address(a).eql(&was));
+        return err;
+    };
+    try t.expect(model.address(a).eql(&new[0]));
+}
+
+test "a move that runs out of memory leaves the node where it was" {
+    var stable: alloc.NoResize = .init(t.allocator);
+    try t.checkAllAllocationFailures(stable.allocator(), movesWithoutMemory, .{});
+}
+
+/// A connection between the nodes of a `World` and one from its second node to
+/// itself, then a change of what the second node is reached at.
+const Cut = struct {
+    const How = enum { moved, ports };
+
+    fn write(io: Io, stream: Io.net.Stream, bytes: []const u8) !void {
+        const n = try (try io.operate(.{ .net_write = .{ .socket_handle = stream.socket.handle, .header = bytes, .data = &.{} } })).net_write;
+        try expect.equal(bytes.len, n);
+    }
+    fn read(io: Io, stream: Io.net.Stream, out: []u8) !usize {
+        var data = [_][]u8{out};
+        return stream.read(io, &data);
+    }
+    fn run(world: World, how: How) !void {
+        const near = world.a.io();
+        const far = world.b.io();
+        const any: Io.net.IpAddress = .{ .ip4 = .unspecified(800) };
+        var server = try any.listen(far, .{});
+        defer server.deinit(far);
+        const client = try world.to.connect(near, .{ .mode = .stream });
+        defer client.close(near);
+        const served = try server.accept(far);
+        defer served.close(far);
+        const itself: Io.net.IpAddress = .{ .ip4 = .loopback(800) };
+        const inside = try itself.connect(far, .{ .mode = .stream });
+        defer inside.close(far);
+        const inside_served = try server.accept(far);
+        defer inside_served.close(far);
+
+        try write(near, client, "on its way");
+        const next: Io.net.IpAddress = try .parseIp4("10.8.0.3", 800);
+        switch (how) {
+            .moved => try world.sim.net().move(world.b, &.{next}),
+            .ports => try world.sim.net().changePorts(world.b),
+        }
+        const from = world.sim.now(.awake);
+        var out: [16]u8 = undefined;
+        // What was under way is never answered, and a minute later both ends know.
+        try expect.failure(error.ConnectionTimedOut, read(far, served, &out));
+        try expect.equal(@as(i96, 60_000_000_000), from.durationTo(world.sim.now(.awake)).nanoseconds);
+        try expect.failure(error.ConnectionTimedOut, read(near, client, &out));
+        // What the node says to itself goes on.
+        try write(far, inside, "here");
+        try expect.equal(@as(usize, 4), try read(far, inside_served, &out));
+        // A connection made anew, to where the node is now, is served.
+        const again = try (if (how == .moved) next else world.to).connect(near, .{ .mode = .stream });
+        defer again.close(near);
+        const again_served = try server.accept(far);
+        defer again_served.close(far);
+        try write(near, again, "new");
+        try expect.equal(@as(usize, 3), try read(far, again_served, &out));
+    }
+};
+
+test "a connection does not outlive the address or the port it was made to, and a new one is made" {
+    for ([_]Cut.How{ .moved, .ports }) |how| {
+        const w: World = try .init(steady, .{});
+        defer w.deinit();
+        try finished(w.sim.run(Cut.run, .{ w, how }));
+    }
+}
+
+/// Every way a datagram's path treats it, at once: bursts over a link that
+/// loses, doubles, queues, marks and swaps marks, from a node whose ports
+/// change and which then moves.
+const Everything = struct {
+    const Seen = struct { hash: u64, received: u64, count: u32, time: i96 };
+
+    fn sends(world: World) !void {
+        const io = world.a.io();
+        const any: Io.net.IpAddress = .{ .ip4 = .unspecified(700) };
+        const out = try any.bind(io, .{ .mode = .dgram });
+        defer out.close(io);
+        if (builtin.target.os.tag != .windows) try Sim.socketsOf(io).?.set(out.handle, .{ .traffic_class = 2 });
+        for (0..8) |burst| {
+            if (burst == 3) try world.sim.net().changePorts(world.a);
+            if (burst == 6) try world.sim.net().move(world.a, &.{try .parseIp4("10.8.0.9", 0)});
+            for (0..8) |i| {
+                const bytes: [100]u8 = @splat(@intCast(burst * 8 + i));
+                try out.send(io, &world.to, &bytes);
+            }
+            try io.sleep(.fromMicroseconds(300), .awake);
+        }
+    }
+    fn receives(world: World, seen: *Seen) !void {
+        const io = world.b.io();
+        const in = try world.to.bind(io, .{ .mode = .dgram });
+        defer in.close(io);
+        if (spoken) {
+            const sockets = Sim.socketsOf(io).?;
+            try sockets.set(in.handle, .{ .receive_marks = true });
+            try sockets.set(in.handle, .{ .receive_time = true });
+        }
+        var data: [128]u8 = undefined;
+        var control: [128]u8 = undefined;
+        while (true) {
+            var messages = [_]Io.net.IncomingMessage{.init};
+            messages[0].control = &control;
+            const result = io.operateTimeout(.{ .net_receive = .{ .socket_handle = in.handle, .message_buffer = &messages, .data_buffer = &data, .flags = .{} } }, .{ .duration = .{ .raw = .fromSeconds(1), .clock = .awake } }) catch |err| switch (err) {
+                error.Timeout => return,
+                else => |e| return e,
+            };
+            const err, const count = result.net_receive;
+            if (err) |e| return e;
+            try expect.equal(@as(usize, 1), count);
+            var hash: std.hash.Wyhash = .init(seen.received);
+            hash.update(messages[0].data);
+            hash.update(messages[0].control);
+            hash.update(&messages[0].from.ip4.bytes);
+            hash.update(std.mem.asBytes(&messages[0].from.ip4.port));
+            seen.received = hash.final();
+            seen.count += 1;
+        }
+    }
+    fn both(world: World, seen: *Seen) !void {
+        const io = world.sim.io();
+        var sender = try io.concurrent(sends, .{world});
+        const received = receives(world, seen);
+        try sender.await(io);
+        try received;
+    }
+    fn run(source: *Source, executor: Sim.Executor) !Seen {
+        const w: World = try .init(.{ .watchdog = null, .source = source, .executor = executor }, .{
+            .latency = .{ .uniform = .{ .min = .fromMicroseconds(10), .max = .fromMicroseconds(400) } },
+            .loss_per_million = 100_000,
+            .duplicate_per_million = 100_000,
+            .reorder_per_million = 100_000,
+            .bandwidth = 2_000_000,
+            .queue = .{ .packets = 6 },
+            .congestion = .{ .per_million = 100_000, .above = .{ .bytes = 350 } },
+            .marks = .swapped,
+            .mtu = 1280,
+        });
+        defer w.deinit();
+        var seen: Seen = .{ .hash = 0, .received = 0, .count = 0, .time = 0 };
+        try finished(w.sim.run(both, .{ w, &seen }));
+        seen.hash = w.sim.trace().hash();
+        seen.time = w.sim.now(.awake).nanoseconds;
+        return seen;
+    }
+};
+
+test "one seed gives one run, whatever the way does to the datagrams, on both executors" {
+    var fewest: u32 = std.math.maxInt(u32);
+    for (0..12) |seed| {
+        var recording: Source = try .initRecording(t.allocator, .{ .prng = seed }, .{ .max_choices = 1 << 14 });
+        defer recording.deinit();
+        const first = try Everything.run(&recording, .auto);
+        fewest = @min(fewest, first.count);
+        var again: Source = try .init(t.allocator, .{ .prng = seed });
+        defer again.deinit();
+        try expect.equal(first, try Everything.run(&again, .auto));
+        var replayed: Source = try .init(t.allocator, .{ .replay = recording.tape().choices });
+        defer replayed.deinit();
+        try expect.equal(first, try Everything.run(&replayed, .threads));
+    }
+    // The way did lose some of the sixty-four.
+    try t.expect(fewest > 0 and fewest < 64);
 }

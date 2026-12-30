@@ -163,6 +163,12 @@ pub const Socket = struct {
     dialed: ?struct { node: NodeId, address: Address } = null,
     /// Where the accepted end's client connects from.
     remote: ?Address = null,
+    /// The port other nodes see a datagram socket at, once a router between
+    /// has given it one (`changePorts`); null while it is its own.
+    outside: ?u16 = null,
+    /// Its connection's way is gone: an end's address is another now, or the
+    /// port a router kept for it. What goes either way is lost.
+    stranded: bool = false,
     /// No listener was there, or none with room, when the handshake came.
     refused: bool = false,
     /// The end of what its peer sends has come.
@@ -202,6 +208,15 @@ pub const Socket = struct {
         if (s.node != node or s.path.len != 0 or s.local) return false;
         if (std.meta.activeTag(s.address) != std.meta.activeTag(addr) or s.address.getPort() != addr.getPort()) return false;
         return wildcard(s.address) or wildcard(addr) or sameIp(s.address, addr);
+    }
+    /// Whether what is sent to `addr` on `node` comes to it: from another node
+    /// (`outer`), at the port that one sees.
+    fn answers(s: *const Socket, node: NodeId, addr: Address, outer: bool) bool {
+        const port = s.outside orelse return s.at(node, addr);
+        if (!outer) return s.at(node, addr);
+        var own = addr;
+        own.setPort(s.address.getPort());
+        return port == addr.getPort() and s.at(node, own);
     }
 };
 /// One option of a datagram socket, as `Sim.Sockets.set` takes it.
@@ -371,6 +386,58 @@ pub fn addNode(m: *Model, addresses: []const Address) error{OutOfMemory}!NodeId 
     m.node_count += 1;
     return id;
 }
+/// Gives `node` other addresses, in place of those it had: a machine that went
+/// to another network, or, given none, to no network at all. A socket bound to
+/// every address goes on from the new one. What is on its way to an old
+/// address is lost, and so is all that a connection from or to one sends from
+/// now on: neither end is told, and what is unanswered expires as in a
+/// partition.
+pub fn move(m: *Model, node: NodeId, addresses: []const Address) error{OutOfMemory}!void {
+    try m.addresses.ensureUnusedCapacity(m.gpa, addresses.len);
+    for (addresses) |addr| {
+        const by = m.holder(addr) orelse node;
+        aegis.assert.invariant(by == node, "an address is one node's: another node has this one");
+    }
+    var kept: usize = 0;
+    for (m.addresses.items) |item| if (item.node != node) {
+        m.addresses.items[kept] = item;
+        kept += 1;
+    };
+    m.addresses.shrinkRetainingCapacity(kept);
+    for (addresses) |addr| m.addresses.appendAssumeCapacity(.{ .node = node, .address = addr });
+    var it = m.sockets.valueIterator();
+    while (it.next()) |item| {
+        const s = item.*;
+        // The router it was behind is not where it is now.
+        if (s.node == node) s.outside = null;
+        const to = s.dialed orelse continue;
+        if (m.route(s.node, s.address) != s.node or m.route(to.node, to.address) != to.node) m.strand(s);
+    }
+    m.relinked();
+}
+/// Has the router `node` is behind forget every port it keeps for the node's
+/// sockets, and keep a new one for each: other nodes see its datagrams come
+/// from there, and reach it nowhere else. What is on its way to an old port is
+/// lost, and so is all that its connections with other nodes send from now on.
+/// What the node sends itself passes no router.
+pub fn changePorts(m: *Model, node: NodeId) error{SystemResources}!void {
+    // In the order they were opened, which is the same in each run.
+    for (m.owned.items) |s| {
+        if (m.sockets.get(s.handle) != s) continue;
+        if (s.kind == .datagram and s.node == node) {
+            var addr = s.address;
+            try m.freePort(node, &addr, .datagram);
+            s.outside = addr.getPort();
+        } else if (s.dialed) |to| {
+            if (s.node != to.node and (s.node == node or to.node == node)) m.strand(s);
+        }
+    }
+    m.relinked();
+}
+fn strand(m: *Model, s: *Socket) void {
+    s.stranded = true;
+    if (m.sockets.get(s.peer orelse return)) |peer| peer.stranded = true;
+}
 /// The node that has `addr`; null for one no node has. A loopback address is
 /// every node's own.
 fn holder(m: *Model, addr: Address) ?NodeId {
@@ -378,9 +445,10 @@ fn holder(m: *Model, addr: Address) ?NodeId {
     for (m.addresses.items) |a| if (sameIp(a.address, addr)) return a.node;
     return null;
 }
+/// The first address of `node`; its loopback one when it has moved to none.
 pub fn address(m: *Model, node: NodeId) Address {
     for (m.addresses.items) |item| if (item.node == node) return item.address;
-    unreachable; // node IDs are made only by addNode
+    return .{ .ip4 = .loopback(0) };
 }
 fn sameIp(a: Address, b: Address) bool {
     if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
@@ -444,7 +512,8 @@ pub fn cutOneWay(m: *Model, from: NodeId, to: NodeId) void {
     m.links.getPtr(key(from, to)).?.partitioned = true;
     m.relinked();
 }
-/// A link's holds or partitions changed: what is under way goes by them.
+/// A link's holds or partitions changed, or a node's addresses: what is under
+/// way goes by them.
 fn relinked(m: *Model) void {
     for (m.queue.items) |p| m.adjust(p);
     m.requeue();
@@ -480,9 +549,10 @@ fn unqueue(m: *Model, handle: Handle, comptime goes: fn (*const Packet, Handle) 
     m.requeue();
 }
 fn adjust(m: *Model, p: *Packet) void {
-    if (m.sockets.get(p.to)) |s| if (s.local) return;
+    const to = m.sockets.get(p.to);
+    if (to) |s| if (s.local) return;
     const state = m.links.getPtr(key(p.a, p.b)).?;
-    const cut = m.isCut(p.a, p.b, p.kind);
+    const cut = m.isCut(p.a, p.b, p.kind) or (to != null and to.?.stranded);
     const blocked = state.held and !cut;
     // What was held is under way from when it is let go.
     if (p.blocked and !blocked) p.born = @max(p.born, m.now);
@@ -495,6 +565,7 @@ fn isCut(m: *const Model, a: NodeId, b: NodeId, kind: @FieldType(Packet, "kind")
     if (m.links.getPtr(key(a, b)).?.partitioned) return true;
     return kind == .handshake and m.links.getPtr(key(b, a)).?.partitioned;
 }
+
 fn draw(m: *Model, max: u64) u64 {
     return m.draw_fn.?(m.drawn_by.?, max);
 }
@@ -593,7 +664,7 @@ fn signal(m: *Model, from: *Socket, to: *Socket, kind: enum { end, reset }, trip
     m.sequence += 1;
     const p = m.free_signals.pop().?; // `reserveSignals` left two for each socket
     p.* = .{ .from = from.handle, .to = to.handle, .source = from.address, .a = from.node, .b = to.node, .kind = if (kind == .end) .end else .reset, .at = at, .born = m.now, .delivery = at, .lost = again >= expiry, .seq = m.sequence, .data = p.data };
-    if (state.held or state.partitioned) m.adjust(p);
+    if (state.held or state.partitioned or to.stranded) m.adjust(p);
     // `reserveSignals` left room for every signal.
     m.queue.push(m.gpa, p) catch @panic("shakedown: the network's queue has no room for a signal");
 }
@@ -664,13 +735,14 @@ pub fn bind(m: *Model, node: NodeId, requested: Address, kind: @FieldType(Socket
     return s;
 }
 /// The socket of `kind` that answers at `addr`: one bound to that address
-/// before one bound to every address, then the oldest.
-fn bound(m: *Model, node: NodeId, addr: Address, kind: @FieldType(Socket, "kind")) ?*Socket {
+/// before one bound to every address, then the oldest. `outer` asks for
+/// another node.
+fn bound(m: *Model, node: NodeId, addr: Address, kind: @FieldType(Socket, "kind"), outer: bool) ?*Socket {
     var found: ?*Socket = null;
     var it = m.sockets.valueIterator();
     while (it.next()) |item| {
         const s = item.*;
-        if (s.kind != kind or !s.at(node, addr)) continue;
+        if (s.kind != kind or !s.answers(node, addr, outer)) continue;
         const best = found orelse {
             found = s;
             continue;
@@ -748,13 +820,19 @@ fn portTaken(m: *Model, node: NodeId, addr: Address, kind: @FieldType(Socket, "k
     }
     return false;
 }
+/// Whether other nodes see a socket of `node` at `port`, its own being another.
+fn seenAt(m: *Model, node: NodeId, port: u16) bool {
+    var it = m.sockets.valueIterator();
+    while (it.next()) |s| if (s.*.node == node and s.*.outside == port) return true;
+    return false;
+}
 /// Gives `addr` the next ephemeral port nothing of `node` holds against one
-/// of `kind`.
+/// of `kind`, inside its router or out.
 fn freePort(m: *Model, node: NodeId, addr: *Address, kind: @FieldType(Socket, "kind")) error{SystemResources}!void {
     for (0..16384) |_| {
         addr.setPort(m.next_port);
         m.next_port = if (m.next_port == 65535) 49152 else m.next_port + 1;
-        if (!m.portTaken(node, addr.*, kind, false)) return;
+        if (!m.portTaken(node, addr.*, kind, false) and !m.seenAt(node, addr.getPort())) return;
     }
     return error.SystemResources;
 }
@@ -916,7 +994,7 @@ fn enqueue(m: *Model, sender: *Socket, receiver: *Socket, load: Load, kind: @Fie
     }
     p.* = .{ .from = sender.handle, .to = receiver.handle, .source = load.source, .destination = load.destination, .class = class, .a = sender.node, .b = receiver.node, .kind = kind, .at = at, .born = born, .delivery = at, .lost = again >= expiry, .seq = m.sequence, .len = len, .data = p.data };
     _ = load.gathered.fill(p.data[0..len]);
-    if (!sender.local and (state.held or state.partitioned)) m.adjust(p);
+    if (!sender.local and (state.held or state.partitioned or receiver.stranded)) m.adjust(p);
     try m.queue.push(m.gpa, p); // packet reserved the capacity
 }
 pub fn write(m: *Model, s: *Socket, bytes: []const u8) Error!?usize {
@@ -1015,7 +1093,7 @@ pub fn send(m: *Model, s: *Socket, addr: Address, bytes: []const u8, attached: A
     if (wildcard(source)) source = m.sourceTo(s.node, addr) orelse return;
     if (m.route(s.node, source) != s.node) return error.AddressUnavailable;
     source.setPort(s.address.getPort());
-    const sent: Sent = .{
+    var sent: Sent = .{
         .source = source,
         .destination = addr,
         .class = attached.class orelse s.options.traffic_class,
@@ -1031,7 +1109,9 @@ pub fn send(m: *Model, s: *Socket, addr: Address, bytes: []const u8, attached: A
     }
     const destination = m.route(s.node, addr) orelse return;
     if (m.refuses(s.node, destination, sent, longest)) return error.MessageOversize;
-    const receiver = m.bound(destination, addr, .datagram) orelse return;
+    const outer = destination != s.node;
+    if (outer) if (s.outside) |port| sent.source.setPort(port);
+    const receiver = m.bound(destination, addr, .datagram, outer) orelse return;
     try m.sendTo(s, receiver, sent, bytes);
 }
 /// Whether `s` is an open socket a broadcast to `addr` comes to.
@@ -1260,7 +1340,7 @@ pub fn pump(m: *Model) void {
             m.recycle(p);
             continue;
         };
-        const cut = m.isCut(p.a, p.b, p.kind);
+        const cut = s.stranded or m.isCut(p.a, p.b, p.kind);
         const from = p.from;
         const kind = p.kind;
         const kept = m.arrive(s, p, !s.local and (cut or p.lost));
@@ -1294,7 +1374,7 @@ fn arrive(m: *Model, s: *Socket, p: *Packet, expired: bool) bool {
         .handshake => {
             const client = sender.?; // a socket let go takes its handshake with it
             if (s.listener == null) {
-                const listener = m.bound(s.node, client.dialed.?.address, .listener);
+                const listener = m.bound(s.node, client.dialed.?.address, .listener, false);
                 if (listener == null or m.waiting(listener.?) >= listener.?.backlog) {
                     client.refused = true;
                     m.release(s.handle, false);
@@ -1320,6 +1400,9 @@ fn arrive(m: *Model, s: *Socket, p: *Packet, expired: bool) bool {
         .end => s.ended = true,
         .reset => s.reset = true,
         .datagram => {
+            // The address or the port it was sent to is the socket's no more.
+            const to = p.destination.?; // a datagram's
+            if (!everyone(to) and (m.route(s.node, to) != s.node or !s.answers(s.node, to, p.a != p.b))) return false;
             if (s.options.receive_segments and coalesced(s, p)) return false;
             if (s.datagrams.items.len >= m.options.max_packets) return false;
             s.datagrams.appendAssumeCapacity(p);
