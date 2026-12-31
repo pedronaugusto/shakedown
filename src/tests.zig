@@ -54,6 +54,8 @@ test {
     _ = @import("shrink.zig");
     _ = @import("check.zig");
     _ = @import("kept.zig");
+    _ = @import("cache.zig");
+    _ = @import("stderr.zig");
     _ = @import("at_once_test.zig");
     _ = @import("linearizable_test.zig");
     _ = @import("Shares.zig");

@@ -25,8 +25,11 @@ const nanoseconds = @import("nanoseconds.zig");
 const Source = @import("Source.zig");
 const Tape = Source.Tape;
 const expect = @import("expect.zig");
+const cache = @import("cache.zig");
+const stderr = @import("stderr.zig");
 
 const Span = nanoseconds.Span;
+const notice = std.log.scoped(.shakedown);
 /// A reading of the clock that the waits of both processes are measured by.
 pub const Reading = nanoseconds.Reading(Io.Clock.awake);
 
@@ -148,6 +151,9 @@ const Shared = struct {
     answered: aegis.Atomic(RequestNumber),
     outcome: u32,
     err: u32,
+    /// Whether the line that ends what the request wrote is on its way
+    /// (`answered_line`).
+    is_marked: u32,
     /// How long a case may run before the child takes its parent for gone:
     /// longer than this parent lets one.
     gone_after: Span,
@@ -250,10 +256,7 @@ pub const Hand = struct {
         const recorded = h.view.recorded();
         @memset(recorded.bounds[0..last.tape().bounds.len], 0);
         @memset(recorded.spans[0..last.tape().spans.len], .{ .start = 0, .end = 0, .depth = 0 });
-        var w: Io.Writer = .fixed(&s.origin);
-        // glint-ignore: Z026 -- a label too long for the room is cut there
-        w.print("{f}", .{origin}) catch {};
-        s.origin_len = @intCast(w.end); // safe: at most the room's 240
+        s.origin_len = @intCast(fitted(&s.origin, origin).len); // safe: at most the room's 240
         s.begun.store(@fromBackingInt(@backingInt(s.begun.load(.monotonic)) +% 1), .release);
         s.running.store(.yes, .release);
     }
@@ -273,16 +276,19 @@ pub const Hand = struct {
         const s = h.view.shared;
         s.outcome = @backingInt(outcome);
         s.err = if (err) |e| @intFromError(e) else 0;
-        {
-            var buffer: [64]u8 = undefined;
-            const stderr = std.debug.lockStderr(&buffer).terminal();
-            defer std.debug.unlockStderr();
-            // glint-ignore: Z026 -- the answer is given all the same: the parent waits its longest for the line, and goes on
-            stderr.writer.print(answered_line, .{s.number}) catch {};
-        }
+        // Without its line the parent does not wait for it.
+        s.is_marked = @intFromBool(if (stderr.print(answered_line, .{s.number})) true else |_| false);
         s.answered.store(@fromBackingInt(s.number), .release);
     }
 };
+
+/// `label` written in `room`; one that does not fit ends in three dots there.
+fn fitted(room: []u8, label: anytype) []const u8 {
+    return std.mem.print(room, "{f}", .{label}) catch {
+        @memcpy(room[room.len - 3 ..], "...");
+        return room;
+    };
+}
 
 /// The child's hand, for the life of the process: its guard reads it.
 var hand: ?Hand = null;
@@ -303,10 +309,11 @@ pub fn role(gpa: Allocator) Allocator.Error!Role {
     };
     defer gpa.free(path);
     hand = .{ .view = openView(path) catch return .{ .child = null } };
-    // glint-ignore: Z026 -- without its guard the process still runs its cases, and the parent still ends one that hangs
     if (std.Thread.spawn(.{}, guard, .{hand.?.view.shared})) |thread| {
         thread.detach();
-    } else |_| {}
+    } else |err| {
+        notice.warn("a case that hangs outlives a test run that is killed: its process has no thread to end it: {t}", .{err});
+    }
     return .{ .child = &hand.? };
 }
 
@@ -333,8 +340,7 @@ fn guard(shared: *const Shared) void {
     var before = shared.begun.load(.acquire);
     var since = awake(io);
     while (true) {
-        // glint-ignore: Z026 -- a sleep fails only as canceled, and this thread has nobody to cancel it
-        wait.sleep(io) catch {};
+        wait.sleep(io) catch aegis.assert.never("nobody cancels a thread that is no task");
         const begun = shared.begun.load(.acquire);
         const now = awake(io);
         if (begun != before or shared.running.load(.acquire) != .yes) {
@@ -429,8 +435,7 @@ pub const Parent = struct {
         const file = try dir.createFile(io, &names[0], .{ .read = true, .exclusive = true });
         errdefer {
             file.close(io);
-            // glint-ignore: Z026 -- what cannot be deleted is a file of the cache, left in it; the caller is told of the first error
-            dir.deleteFile(io, &names[0]) catch {};
+            cache.forget(io, dir, &names[0]);
         }
         try file.setLength(io, size);
         const path = try dir.realPathFileAlloc(io, &names[0], gpa);
@@ -449,6 +454,7 @@ pub const Parent = struct {
             .answered = .init(.none),
             .outcome = 0,
             .err = 0,
+            .is_marked = 0,
             .gone_after = waits.limit.saturatingMul(2).saturatingAdd(waits.start),
             .begun = .init(.none),
             .running = .init(.no),
@@ -462,8 +468,7 @@ pub const Parent = struct {
         _ = p.end();
         p.map.destroy(p.io);
         p.file.deinit(p.io);
-        // glint-ignore: Z026 -- what cannot be deleted is a file of the cache, left in it
-        for (&p.names) |*name| p.dir.borrow().deleteFile(p.io, name) catch {};
+        for (&p.names) |*name| cache.forget(p.io, p.dir.borrow().*, name);
         p.dir.deinit(p.io);
         p.gpa.free(p.path);
         p.spans.deinit(p.gpa);
@@ -550,16 +555,18 @@ pub const Parent = struct {
 
     /// Waits until the log has what the child wrote before its answer, two
     /// seconds at most: a runner that keeps the tests in one more process has it
-    /// from there, and may write it after the test's result.
+    /// from there, and may write it after the test's result. A cancel waits as long.
     fn heard(p: *Parent) Allocator.Error!void {
+        if (p.view.shared.is_marked == 0) return;
+        const before = p.io.swapCancelProtection(.blocked);
+        defer _ = p.io.swapCancelProtection(before);
         const from = awake(p.io);
         const look: Io.Clock.Duration = .{ .raw = Span.literal("1ms").toIoDuration(), .clock = .awake };
         while (from.saturatingDurationTo(awake(p.io)).compare(drain) == .lt) {
             const text = try p.logged(p.gpa);
             defer p.gpa.free(text);
             if (beforeAnswer(text, p.view.shared.number) != null) return;
-            // glint-ignore: Z026 -- a canceled wait is over: the answer stands, and its report goes without what is late
-            look.sleep(p.io) catch return;
+            look.sleep(p.io) catch aegis.assert.never("cancels are blocked");
         }
     }
 
@@ -687,10 +694,13 @@ pub const Parent = struct {
     }
 
     /// Ends the child, if there is one, with every process of its group, and
-    /// reaps it. How it ended, where the system says.
+    /// reaps it. How it ended, where the system says. A cancel waits for it, and
+    /// each wait here has an end.
     fn end(p: *Parent) ?std.process.Child.Term {
         const process = p.process orelse return null;
         p.process = null;
+        const before = p.io.swapCancelProtection(.blocked);
+        defer _ = p.io.swapCancelProtection(before);
         defer {
             process.log.deinit(p.io);
             p.gpa.destroy(process);
@@ -702,20 +712,25 @@ pub const Parent = struct {
         }
         var child: std.process.Child = undefined;
         process.child.take(&child);
-        // glint-ignore: Z026 -- a group that is gone needs no signal, and its leader is still to be reaped
-        if (child.id) |id| std.posix.kill(-id, .KILL) catch {};
+        const id = child.id orelse return null;
+        endGroup(id);
         // A runner may keep the tests in one more process, which ends when it
         // does: the output ends with the last that could write to the file.
         const until = after(p.io, drain);
-        // glint-ignore: Z026 -- the error is the output's end or the wait's, and the child is reaped after either
-        while (process.reader.fill(4096, until)) |_| {
+        const over = while (true) {
+            process.reader.fill(4096, until) catch |err| break err;
             process.reader.reader(0).tossBuffered();
-        } else |_| {}
-        process.reader.deinit();
-        return child.wait(p.io) catch {
-            child.kill(p.io);
-            return null;
         };
+        switch (over) {
+            error.EndOfStream => {},
+            error.Timeout => notice.warn("a process that a case started is left running, and may write to its output still", .{}),
+            else => |err| notice.warn("the output of a case's process was not read to its end: {t}", .{err}),
+        }
+        process.reader.deinit();
+        child.stdin.?.close(p.io);
+        child.stdout.?.close(p.io);
+        // Std's own wait has no end, and a process the system holds may not go.
+        return reaped(p.io, id, if (p.waits.start.compare(drain) == .lt) drain else p.waits.start);
     }
 
     fn send(p: *Parent, process: *Process, tag: std.zig.Client.Message.Tag, body: []const u8) Error!void {
@@ -758,6 +773,43 @@ fn beforeAnswer(text: []const u8, number: u32) ?[]const u8 {
     var buffer: [64]u8 = undefined;
     const line = std.mem.print(&buffer, answered_line, .{number}) catch aegis.assert.never("the line and a u32 are 42 bytes at most");
     return text[0 .. std.mem.find(u8, text, line) orelse return null];
+}
+
+/// Kills every process of the group `leader` leads.
+fn endGroup(leader: std.posix.pid_t) void {
+    std.posix.kill(-leader, .KILL) catch |err| switch (err) {
+        // Each of its processes has ended.
+        error.ProcessNotFound => {},
+        else => |e| {
+            // What Darwin says of a group of which only the ended leader is left.
+            if (comptime builtin.target.os.tag.isDarwin()) if (e == error.PermissionDenied) return;
+            notice.warn("the processes a case started were not ended with it: {t}", .{e});
+        },
+    };
+}
+
+/// How the child `id` ended, its entry with the system let go; null when it has not
+/// within `most`. The task's cancels are blocked.
+fn reaped(io: Io, id: std.posix.pid_t, most: Span) ?std.process.Child.Term {
+    const from = awake(io);
+    const look: Io.Clock.Duration = .{ .raw = Span.literal("1ms").toIoDuration(), .clock = .awake };
+    while (true) {
+        var status: if (builtin.link_libc) c_int else i32 = 0;
+        const answer = std.posix.system.waitpid(id, &status, std.posix.W.NOHANG);
+        switch (std.posix.errno(answer)) {
+            .SUCCESS => if (answer != 0) return Io.Threaded.statusToTerm(@bitCast(status)),
+            .INTR => {},
+            else => |e| {
+                notice.warn("how a case's process ended is not known: {t}", .{e});
+                return null;
+            },
+        }
+        if (from.saturatingDurationTo(awake(io)).compare(most) != .lt) {
+            notice.warn("a case's process was killed and has not ended in {f}: it is left", .{most});
+            return null;
+        }
+        look.sleep(io) catch aegis.assert.never("cancels are blocked");
+    }
 }
 
 /// Whether the parent's own signal ended the child, or nothing says what did.
@@ -865,6 +917,41 @@ test "two panics are one when only their numbers differ" {
     try std.testing.expect(panicHash(a) != panicHash("thread 71 panic: integer overflow\n"));
     try expect.equal(panicHash("Segmentation fault at address 0x7fab\n"), panicHash("Segmentation fault at address 0x0\n"));
     try expect.equal(panicHash(""), panicHash("nothing of the kind\n"));
+}
+
+test "a label that does not fit ends in dots" {
+    const Label = struct {
+        text: []const u8,
+
+        pub fn format(l: @This(), w: *Io.Writer) Io.Writer.Error!void {
+            try w.writeAll(l.text);
+        }
+    };
+    var room: [8]u8 = undefined;
+    try std.testing.expectEqualStrings("12345678", fitted(&room, Label{ .text = "12345678" }));
+    try std.testing.expectEqualStrings("12345...", fitted(&room, Label{ .text = "123456789" }));
+}
+
+test "the parent does not wait for a line its child could not write" {
+    if (!supported) return error.SkipZigTest;
+    var p: Parent = undefined;
+    try p.init(std.testing.allocator, @src(), .{ .limit = .fromSeconds(1) }, 16);
+    defer p.deinit();
+    const from = awake(p.io);
+    try p.heard();
+    try std.testing.expect(from.saturatingDurationTo(awake(p.io)).compare(drain) == .lt);
+}
+
+test "a process that does not end is waited for no longer than said, and one that ends says how" {
+    if (is_windows or !std.process.can_spawn) return error.SkipZigTest;
+    const io = std.testing.io;
+    const protection = io.swapCancelProtection(.blocked);
+    defer _ = io.swapCancelProtection(protection);
+    // It ends with its input.
+    var child = try std.process.spawn(io, .{ .argv = &.{"/bin/cat"}, .stdin = .pipe, .stdout = .ignore, .stderr = .ignore });
+    try expect.equal(null, reaped(io, child.id.?, .literal("5ms")));
+    child.stdin.?.close(io);
+    try expect.equal(std.process.Child.Term{ .exited = 0 }, reaped(io, child.id.?, .literal("1m")).?);
 }
 
 test "what a request's process wrote ends where it answered that request" {

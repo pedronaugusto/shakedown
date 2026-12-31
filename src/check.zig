@@ -45,6 +45,7 @@ const points = @import("points.zig");
 const crash = @import("crash.zig");
 const isolate = @import("isolate.zig");
 const kept = @import("kept.zig");
+const stderr = @import("stderr.zig");
 const Shares = @import("Shares.zig");
 
 /// One run of a property's body.
@@ -420,8 +421,8 @@ fn isolated(given: Allocator, options: CheckOptions, isolation: isolate.Isolatio
     defer given.free(said);
     var text: std.Io.Writer.Allocating = .init(given);
     defer text.deinit();
-    printIsolated(&text.writer, .{ .origin = origin, .first = first, .last = last, .limit = isolation.limit, .choices = result.choices, .runs = again.runs, .said = said, .is_kept = options.diagnostics == null }) catch return error.OutOfMemory;
-    if (options.diagnostics == null) try kept.add(given, std.testing.io, .cwd(), place, result.choices);
+    const is_kept = options.diagnostics == null and try kept.add(given, std.testing.io, .cwd(), place, result.choices);
+    printIsolated(&text.writer, .{ .origin = origin, .first = first, .last = last, .limit = isolation.limit, .choices = result.choices, .runs = again.runs, .said = said, .is_kept = is_kept }) catch return error.OutOfMemory;
     const err = switch (first) {
         .failed => |err| err,
         .hung => error.Hung,
@@ -979,10 +980,9 @@ pub const Runner = struct {
         if (r.trace_len == 0) return;
         const t: std.lang.StackTrace = .{ .instruction_addresses = r.trace[0..r.trace_len], .index = r.trace_len };
         var buffer: [256]u8 = undefined;
-        const stderr = std.debug.lockStderr(&buffer).terminal();
+        const locked = std.debug.lockStderr(&buffer);
         defer std.debug.unlockStderr();
-        // glint-ignore: Z026 -- the report goes without a trace that is not written
-        std.debug.writeErrorReturnTrace(&t, stderr) catch {};
+        stderr.end(locked.file_writer, std.debug.writeErrorReturnTrace(&t, locked.terminal())) catch |err| stderr.missing("the failing case's error return trace was", err);
     }
 
     /// Every case passed: the counts go to `point_counts`, and the run fails,
@@ -1072,20 +1072,21 @@ pub const Runner = struct {
         if (r.leaked) |leak| return r.leakReport(leak, origin);
         var text: std.Io.Writer.Allocating = .init(r.gpa);
         defer text.deinit();
-        print(&text.writer, err, origin, choices, shrink_runs, outcome, r.notes.?.items, r.place != null) catch return error.OutOfMemory;
+        const is_kept = r.keep(choices) catch return error.OutOfMemory;
+        print(&text.writer, err, origin, choices, shrink_runs, outcome, r.notes.?.items, is_kept) catch return error.OutOfMemory;
         if (r.targets) |*t| printTargets(&text.writer, t) catch return error.OutOfMemory;
         if (r.trace_len > 0) {
             const t: std.lang.StackTrace = .{ .instruction_addresses = r.trace[0..r.trace_len], .index = r.trace_len };
             std.debug.writeErrorReturnTrace(&t, .{ .writer = &text.writer, .mode = .no_color }) catch return error.OutOfMemory;
         }
-        r.keep(choices) catch return error.OutOfMemory;
         return conclude(r.gpa, r.report_gpa, r.options.diagnostics, .{ .err = err, .choices = choices, .shrink_runs = shrink_runs, .text = text.written() });
     }
 
-    /// Keeps a failing tape for the next run to try first, where the property has a place.
-    fn keep(r: *Runner, choices: []const u64) error{OutOfMemory}!void {
-        if (comptime !builtin.is_test) return;
-        try kept.add(r.gpa, std.testing.io, .cwd(), r.place orelse return, choices);
+    /// Keeps a failing tape for the next run to try first, where the property has a
+    /// place, and says whether that run will find it.
+    fn keep(r: *Runner, choices: []const u64) error{OutOfMemory}!bool {
+        if (comptime !builtin.is_test) return false;
+        return kept.add(r.gpa, std.testing.io, .cwd(), r.place orelse return false, choices);
     }
 
     /// A case left memory of its allocator live at its end: reported as it
@@ -1094,8 +1095,8 @@ pub const Runner = struct {
     fn leakReport(r: *Runner, leak: Leaked, origin: Origin) CheckError {
         var text: std.Io.Writer.Allocating = .init(r.gpa);
         defer text.deinit();
-        printLeak(&text.writer, leak, origin, r.options.diagnostics == null) catch return error.OutOfMemory;
-        r.keep(leak.choices) catch return error.OutOfMemory;
+        const is_kept = r.keep(leak.choices) catch return error.OutOfMemory;
+        printLeak(&text.writer, leak, origin, .{ .is_logged = r.options.diagnostics == null, .is_kept = is_kept }) catch return error.OutOfMemory;
         return conclude(r.gpa, r.report_gpa, r.options.diagnostics, .{ .err = error.Leaked, .choices = leak.choices, .text = text.written() });
     }
 };
@@ -1248,11 +1249,7 @@ pub fn say(text: []const u8) void {
 
 /// Written to standard error at once: what a case says whose process may end.
 fn aside(comptime fmt: []const u8, args: anytype) void {
-    var buffer: [256]u8 = undefined;
-    const stderr = std.debug.lockStderr(&buffer).terminal();
-    defer std.debug.unlockStderr();
-    // glint-ignore: Z026 -- a note is lost where standard error is, and the case fails or passes without it
-    stderr.writer.print(fmt, args) catch {};
+    stderr.print(fmt, args) catch |err| stderr.missing("a note of the failing case was", err);
 }
 
 /// The tape, and what may be done with it.
@@ -1273,13 +1270,13 @@ fn print(w: *std.Io.Writer, err: anyerror, origin: Origin, choices: []const u64,
 }
 
 /// A case that left memory live: where it came from, what it left, and its tape.
-fn printLeak(w: *std.Io.Writer, leak: Leaked, origin: Origin, logged: bool) std.Io.Writer.Error!void {
+fn printLeak(w: *std.Io.Writer, leak: Leaked, origin: Origin, where: struct { is_logged: bool, is_kept: bool }) std.Io.Writer.Error!void {
     try w.print("{f}", .{origin});
     if (leak.shrinking) try w.writeAll(", on a replay while shrinking that failure");
     try w.writeAll(": error.Leaked\n");
-    try w.print("  the case left {d} allocation{s} of its std.testing.allocator live at its end{s}: memory one case keeps for the next, which the fuzzer, giving each input an allocator of its own, fails as a leak\n", .{ leak.count, if (leak.count == 1) "" else "s", if (logged) ", logged above with where each was made" else "" });
+    try w.print("  the case left {d} allocation{s} of its std.testing.allocator live at its end{s}: memory one case keeps for the next, which the fuzzer, giving each input an allocator of its own, fails as a leak\n", .{ leak.count, if (leak.count == 1) "" else "s", if (where.is_logged) ", logged above with where each was made" else "" });
     if (leak.returned) |err| try w.print("  the case returned error.{t}\n", .{err});
-    try w.print("  tape: {f}\n  (SHAKEDOWN_TAPE=<tape> replays it; it is not shrunk, and no case ran after it: what it kept went with its allocator, and nothing may touch it after)\n", .{Tape{ .choices = leak.choices }});
+    try w.print("  tape: {f}\n  (SHAKEDOWN_TAPE=<tape> replays it; {s}it is not shrunk, and no case ran after it: what it kept went with its allocator, and nothing may touch it after)\n", .{ Tape{ .choices = leak.choices }, if (where.is_kept) "the next run here tries it first; " else "" });
 }
 
 /// The highest score each label reached in a passing case.
@@ -1381,10 +1378,7 @@ fn fuzzInput(r: *Runner, backend: Source.Backend) anyerror!void {
     switch (try own.once(backend)) {
         .pass, .discard => {},
         .fail => |err| {
-            var buffer: [256]u8 = undefined;
-            const stderr = std.debug.lockStderr(&buffer).terminal();
-            defer std.debug.unlockStderr();
-            try stderr.writer.print("shakedown: the fuzzer found error.{t}; shrink it with SHAKEDOWN_TAPE={f}\n", .{ err, own.source.tape() });
+            try stderr.print("shakedown: the fuzzer found error.{t}; shrink it with SHAKEDOWN_TAPE={f}\n", .{ err, own.source.tape() });
             return err;
         },
     }

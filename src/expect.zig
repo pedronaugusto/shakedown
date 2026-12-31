@@ -10,6 +10,7 @@
 //! stay std's. `wellFormed` is shakedown's own: what `equalDeep` cannot see.
 const std = @import("std");
 const Writer = std.Io.Writer;
+const stderr = @import("stderr.zig");
 
 /// `expected` and `actual` are equal, as std.testing.expectEqual compares
 /// them: a struct field by field, a union by its tag and then its payload,
@@ -231,9 +232,9 @@ fn aligned(comptime pointer: std.lang.Type.Pointer, at: usize) bool {
 }
 
 fn failForm(text: []const u8) error{TestUnexpectedResult} {
-    const w = lock() orelse return error.TestUnexpectedResult;
+    const to = lock() orelse return error.TestUnexpectedResult;
     defer unlock();
-    written(w.print("{s}\n", .{text}));
+    written(to, to.interface.print("{s}\n", .{text}));
     return error.TestUnexpectedResult;
 }
 
@@ -246,23 +247,25 @@ pub fn equalSlices(comptime T: type, expected: []const T, actual: []const T) !vo
     while (index < shortest and std.meta.eql(actual[index], expected[index])) index += 1;
     if (index == shortest and expected.len == actual.len) return;
     if (T == u8) return failBytes(expected, actual, index);
-    const w = lock() orelse return error.TestExpectedEqual;
+    const to = lock() orelse return error.TestExpectedEqual;
     defer unlock();
-    written(header(w, @typeName(T), expected.len, actual.len, index));
-    if (index < shortest) {
-        written(describeLine(w, "expected: ", expected[index]));
-        written(describeLine(w, "found:    ", actual[index]));
-    }
+    written(to, printSlices(T, &to.interface, expected, actual, index));
     return error.TestExpectedEqual;
+}
+
+fn printSlices(comptime T: type, w: *Writer, expected: []const T, actual: []const T, index: usize) Writer.Error!void {
+    try header(w, @typeName(T), expected.len, actual.len, index);
+    if (index == @min(expected.len, actual.len)) return;
+    try describeLine(w, "expected: ", expected[index]);
+    try describeLine(w, "found:    ", actual[index]);
 }
 
 /// `actual_error_union` is the error `expected_error`.
 pub fn failure(expected_error: anyerror, actual_error_union: anytype) !void {
     if (actual_error_union) |actual_payload| {
-        const w = lock() orelse return error.TestExpectedError;
+        const to = lock() orelse return error.TestExpectedError;
         defer unlock();
-        written(expectedError(w, @errorName(expected_error)));
-        written(describeLine(w, "", actual_payload));
+        written(to, printNoError(&to.interface, @errorName(expected_error), actual_payload));
         return error.TestExpectedError;
     } else |actual_error| if (expected_error != actual_error) {
         failText2("expected error.", @errorName(expected_error), ", found error.", @errorName(actual_error));
@@ -330,17 +333,16 @@ fn show(value: anytype) Shown {
     };
 }
 
-/// A failure's line written to stderr, or not: the test fails with its error
-/// either way.
-fn written(result: Writer.Error!void) void {
-    // glint-ignore: Z026 -- a failure's line on stderr; the test fails with its error whether or not it is written
-    result catch {};
+/// The end of a failure's lines on standard error. The test fails with its error
+/// either way; the log says when they are not there to read.
+fn written(to: *std.Io.File.Writer, result: Writer.Error!void) void {
+    stderr.end(to, result) catch |err| stderr.missing("a failed expectation's values were", err);
 }
 
-fn lock() ?*Writer {
+fn lock() ?*std.Io.File.Writer {
     if (!std.testing.backend_can_print) return null;
     // Std's own printing takes the debug stderr, not the test's Io.
-    return &std.debug.lockStderr(&.{}).file_writer.interface;
+    return std.debug.lockStderr(&.{}).file_writer;
 }
 
 fn unlock() void {
@@ -348,51 +350,51 @@ fn unlock() void {
 }
 
 fn failText(text: []const u8) error{TestExpectedEqual} {
-    const w = lock() orelse return error.TestExpectedEqual;
+    const to = lock() orelse return error.TestExpectedEqual;
     defer unlock();
-    written(w.print("{s}\n", .{text}));
+    written(to, to.interface.print("{s}\n", .{text}));
     return error.TestExpectedEqual;
 }
 
 fn failText2(a: []const u8, b: []const u8, c: []const u8, d: []const u8) void {
-    const w = lock() orelse return;
+    const to = lock() orelse return;
     defer unlock();
-    written(w.print("{s}{s}{s}{s}\n", .{ a, b, c, d }));
+    written(to, to.interface.print("{s}{s}{s}{s}\n", .{ a, b, c, d }));
 }
 
 fn failLengths(what: []const u8, expected: usize, actual: usize) error{TestExpectedEqual} {
-    const w = lock() orelse return error.TestExpectedEqual;
+    const to = lock() orelse return error.TestExpectedEqual;
     defer unlock();
-    written(w.print("{s} len not the same, expected {d}, found {d}\n", .{ what, expected, actual }));
+    written(to, to.interface.print("{s} len not the same, expected {d}, found {d}\n", .{ what, expected, actual }));
     return error.TestExpectedEqual;
 }
 
 /// The element at `index` of what differed, after the difference inside it.
 fn failAt(index: usize, expected: anytype, actual: anytype) void {
-    const w = lock() orelse return;
+    const to = lock() orelse return;
     defer unlock();
-    written(w.print("index {d} incorrect. expected ", .{index}));
-    written(describe(w, expected));
-    written(w.writeAll(", found "));
-    written(describe(w, actual));
-    written(w.writeByte('\n'));
+    written(to, printPart(&to.interface, "index {d}", .{index}, expected, actual));
 }
 
 /// The field `name` of what differed, after the difference inside it.
 fn failField(name: []const u8, expected: anytype, actual: anytype) void {
-    const w = lock() orelse return;
+    const to = lock() orelse return;
     defer unlock();
-    written(w.print("Field {s} incorrect. expected ", .{name}));
-    written(describe(w, expected));
-    written(w.writeAll(", found "));
-    written(describe(w, actual));
-    written(w.writeByte('\n'));
+    written(to, printPart(&to.interface, "Field {s}", .{name}, expected, actual));
+}
+
+fn printPart(w: *Writer, comptime part: []const u8, args: anytype, expected: anytype, actual: anytype) Writer.Error!void {
+    try w.print(part ++ " incorrect. expected ", args);
+    try describe(w, expected);
+    try w.writeAll(", found ");
+    try describe(w, actual);
+    try w.writeByte('\n');
 }
 
 fn failEqual(what: []const u8, expected: Shown, actual: Shown) error{TestExpectedEqual} {
-    const w = lock() orelse return error.TestExpectedEqual;
+    const to = lock() orelse return error.TestExpectedEqual;
     defer unlock();
-    written(printEqual(w, what, expected, actual));
+    written(to, printEqual(&to.interface, what, expected, actual));
     return error.TestExpectedEqual;
 }
 
@@ -404,8 +406,9 @@ fn printEqual(w: *Writer, what: []const u8, expected: Shown, actual: Shown) Writ
     try w.writeByte('\n');
 }
 
-fn expectedError(w: *Writer, name: []const u8) Writer.Error!void {
+fn printNoError(w: *Writer, name: []const u8, payload: anytype) Writer.Error!void {
     try w.print("expected error.{s}, found ", .{name});
+    try describeLine(w, "", payload);
 }
 
 fn header(w: *Writer, type_name: []const u8, expected_len: usize, actual_len: usize, index: usize) Writer.Error!void {
@@ -415,9 +418,9 @@ fn header(w: *Writer, type_name: []const u8, expected_len: usize, actual_len: us
 /// Bytes around the first difference: up to 16 before it and 48 from it on,
 /// as a string and in hex.
 fn failBytes(expected: []const u8, actual: []const u8, index: usize) error{TestExpectedEqual} {
-    const w = lock() orelse return error.TestExpectedEqual;
+    const to = lock() orelse return error.TestExpectedEqual;
     defer unlock();
-    written(printBytes(w, expected, actual, index));
+    written(to, printBytes(&to.interface, expected, actual, index));
     return error.TestExpectedEqual;
 }
 

@@ -271,11 +271,11 @@ The raw sites that remain, each with the reason it is allowed:
 The package's glint configuration (`ci/preflight.json`) gates P003 (a function's
 length), A001 (the internal fields of aegis's types), A004 (a bare value of theirs given
 to arithmetic or a comparison) and Z026 (an error discarded) over `src` and `bench`, tests
-and benchmarks included. A site that carries `glint-ignore` says why; one that glint no
-longer finds fails as stale. In `src` they are errors nobody could act on: a line of
-a report that is not written (`expect.zig`, `check.zig`), a file of the build's cache
-that cannot be written or deleted (`kept.zig`, `snapshot/Pending.zig`), and what a
-process that ends leaves undone (`isolate.zig`). No other site needs one: the link
+and benchmarks included, and no site is exempt. An error that changes neither a test's
+result nor its report goes to the log, scope `.shakedown`, as a warning: a line standard
+error did not take (`stderr.zig`), a file of the build's cache that cannot be written or
+deleted (`cache.zig`, `kept.zig`), a process of a case's that was not ended
+(`isolate.zig`). The link
 table is keyed by its two node ids (`net/Model.LinkKey`), a node's context is found by
 its id, and a search's actor numbers are issued as tasks are spawned, none of them
 reading an id's number.
@@ -829,7 +829,9 @@ child's standard input, which ends it between requests, and a thread of the
 child ends it when a case has run for longer than a parent would let it. A test
 runner may itself keep the tests in one more process and take its ending, so
 after a kill the parent also waits, two seconds at most, for the child's output to
-end: until then something may still write to the file they share.
+end: until then something may still write to the file they share. The child itself is
+then waited for as long as `Isolation.start` at most: the system may hold a killed
+process, and std's wait has no end. A cancel waits for both.
 
 **An answer stands whatever the test does next.** `check` returns nothing in the
 child, so the test may fail, panic or hang after it there. Once the request is

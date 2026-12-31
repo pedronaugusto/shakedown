@@ -97,8 +97,7 @@ pub fn main(init: std.process.Init) !void {
     // The file the reads read, in the working directory, gone at the end.
     const cwd = Io.Dir.cwd();
     var scratch = try cwd.createDirPathOpen(io, "shakedown-bench-scratch", .{});
-    // glint-ignore: Z026 -- the scratch directory is the run's own: one this run cannot remove stays in the working directory, where the next run opens it again
-    defer cwd.deleteTree(io, "shakedown-bench-scratch") catch {};
+    defer cwd.deleteTree(io, "shakedown-bench-scratch") catch |err| std.log.warn("shakedown-bench-scratch stays in the working directory: {t}", .{err});
     defer scratch.close(io);
     var page: [4096]u8 = @splat(0x5a);
     try scratch.writeFile(io, .{ .sub_path = "data", .data = &page });
@@ -714,9 +713,9 @@ const Queue = struct {
     }
 
     fn produce(io: Io, q: *Queue) !void {
-        var consumer = try io.concurrent(consume, .{ io, q });
-        // glint-ignore: Z026 -- the consumer's one error is the Canceled this cancel asks for: it ends at its last item or here
-        defer consumer.cancel(io) catch {};
+        var consumer: Io.Group = .init;
+        defer consumer.cancel(io);
+        try consumer.concurrent(io, consume, .{ io, q });
         for (0..items) |_| {
             try pause(io);
             q.depth += 1;

@@ -79,25 +79,31 @@ pub fn read(gpa: Allocator, io: Io, dir: Io.Dir, place: Place) Allocator.Error!T
     return tapes;
 }
 
-/// Keeps `choices` as the newest failing tape of `place`. An empty tape, which
-/// fails whatever is drawn, is found again without being kept.
-pub fn add(gpa: Allocator, io: Io, dir: Io.Dir, place: Place, choices: []const u64) Allocator.Error!void {
-    if (choices.len == 0) return;
+/// Keeps `choices` as the newest failing tape of `place`, and says whether the next
+/// run finds it there: the cache may refuse it. An empty tape, which fails whatever
+/// is drawn, is found again without being kept.
+pub fn add(gpa: Allocator, io: Io, dir: Io.Dir, place: Place, choices: []const u64) Allocator.Error!bool {
+    if (choices.len == 0) return false;
+    // A canceled read would take the older tapes for gone.
+    const protection = io.swapCancelProtection(.blocked);
+    defer _ = io.swapCancelProtection(protection);
     var before = try read(gpa, io, dir, place);
     defer before.deinit();
     var text: Io.Writer.Allocating = .init(gpa);
     defer text.deinit();
     writeAll(&text.writer, place, choices, before.list.items) catch return error.OutOfMemory;
     var buffer: [directory.len + 17]u8 = undefined;
-    // glint-ignore: Z026 -- nothing is kept where the cache cannot be written, and the run reports its failure all the same
-    cache.replace(io, dir, place.path(&buffer), text.written()) catch return;
+    cache.replace(io, dir, place.path(&buffer), text.written()) catch |err| {
+        std.log.scoped(.shakedown).warn("the failing case is not kept for the next run: {t}", .{err});
+        return false;
+    };
+    return true;
 }
 
 /// Keeps nothing for `place` any more.
 pub fn forget(io: Io, dir: Io.Dir, place: Place) void {
     var buffer: [directory.len + 17]u8 = undefined;
-    // glint-ignore: Z026 -- most often there is no file; the tapes of one that stays are tried again on the next run
-    dir.deleteFile(io, place.path(&buffer)) catch {};
+    cache.forget(io, dir, place.path(&buffer));
 }
 
 fn writeAll(w: *Io.Writer, place: Place, newest: []const u64, before: []const []const u64) Io.Writer.Error!void {
@@ -124,9 +130,9 @@ test "the newest tape is first, none is twice, and the oldest of too many goes" 
     var none = try read(gpa, io, tmp.dir, place);
     defer none.deinit();
     try expect.equal(0, none.list.items.len);
-    for (0..most + 2) |i| try add(gpa, io, tmp.dir, place, &.{ i, 7 });
-    try add(gpa, io, tmp.dir, place, &.{ 9, 7 });
-    try add(gpa, io, tmp.dir, place, &.{});
+    for (0..most + 2) |i| try std.testing.expect(try add(gpa, io, tmp.dir, place, &.{ i, 7 }));
+    try std.testing.expect(try add(gpa, io, tmp.dir, place, &.{ 9, 7 }));
+    try std.testing.expect(!try add(gpa, io, tmp.dir, place, &.{}));
     var tapes = try read(gpa, io, tmp.dir, place);
     defer tapes.deinit();
     try expect.equal(most, tapes.list.items.len);
@@ -153,9 +159,18 @@ test "a file someone edited gives the tapes that are left in it" {
     try expect.equalSlices(u64, &.{3}, tapes.list.items[1]);
 }
 
+test "a tape the cache has no place for is not called kept" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    // A file where the cache's directory would be made.
+    try tmp.dir.writeFile(io, .{ .sub_path = ".zig-cache", .data = "" });
+    try std.testing.expect(!try add(std.testing.allocator, io, tmp.dir, placeOf("refused"), &.{ 1, 2 }));
+}
+
 fn keepsAndReads(gpa: Allocator, dir: Io.Dir) !void {
     const io = std.testing.io;
-    try add(gpa, io, dir, placeOf("memory"), &.{ 1, 2 });
+    try std.testing.expect(try add(gpa, io, dir, placeOf("memory"), &.{ 1, 2 }));
     var tapes = try read(gpa, io, dir, placeOf("memory"));
     defer tapes.deinit();
 }

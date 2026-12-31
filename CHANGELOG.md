@@ -16,6 +16,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- A failure's report says that the next run tries its case first only when the case was kept. It said so also where `.zig-cache` could not be written; the log now says why nothing was kept, and a leak's report says when its case was.
+- A cancel that reaches `check` while it keeps a failing case, ends a case's process or reads what that process wrote waits until that is done. It could lose the cases kept before, or the end of the report.
+- Under `CheckOptions.isolate`, a case's process that was killed and does not end is waited for as long as `Isolation.start` at most, and then left with a warning. The wait had no end.
+- What shakedown could not write to standard error, delete from `.zig-cache` or end of a case's processes is a warning in the log, scope `.shakedown`. It was dropped.
+- Under `CheckOptions.isolate`, a label of `Case.target` too long for the report's first line ends in `...` there.
 - `FaultIo.count` counts a call once the plan has decided its fault. It counted first, so a test that waited for a count and then had another task make the same call could see the fault fall on that one.
 - `everyFault`'s cancel lands on the task that calls the context's `run`, never on a helper that task started. A cancel tried at a helper's call waits for the task's next cancelation point, and is called off when `run` returns first, which `check` sees as a clean run. It landed on the helper, whose caller was told of a cancel it never had, and a `recancel` there panicked.
 
