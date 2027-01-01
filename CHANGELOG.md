@@ -6,6 +6,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.11.2] - 2027-01-01
+
 ### Added
 
 - Simulated datagrams carry control data in the forms of FreeBSD, DragonFly, NetBSD and OpenBSD, each with what its kernel takes and refuses.
