@@ -941,13 +941,22 @@ before, since only the model knows what a call without an answer can have done.
 
 `std.Io` carries control data already: a sender's `OutgoingMessage.control`, a
 receiver's `IncomingMessage.control`. So the simulation adds no call for it and speaks
-the form the program is built for, Linux's or the Darwin systems': code that writes an
-ECN mark for `sendmsg` and reads one from `recvmsg` is tested as it is, its parsing
-included. A form of the simulation's own would test another program. The bytes are
-read as a kernel reads them. What a kernel refuses with `EINVAL` is `Unexpected`, as std
-reports it, and a message the simulation has no answer for ends the run, named, where
-passing over it would test a program that thinks it was heard. On Windows std's `Io`
-sends no control data and receives none, and neither does the simulation there.
+the form the program is built for, Linux's, the Darwin systems' or a BSD's: code that
+writes an ECN mark for `sendmsg` and reads one from `recvmsg` is tested as it is, its
+parsing included. A form of the simulation's own would test another program. The bytes are
+read as a kernel reads them. What a kernel refuses is `Unexpected`, as std reports it, and
+a message the simulation has no answer for ends the run, named, where passing over it would
+test a program that thinks it was heard. On Windows std's `Io` sends no control data and
+receives none, and neither does the simulation there.
+
+The BSDs differ among themselves, and a program meets each as it is. FreeBSD and DragonFly
+take one byte for an IPv4 traffic class where Linux and Darwin take an `int`, and a source
+address only on a socket bound to none (DragonFly also the bound one). NetBSD refuses an
+IPv4 class and OpenBSD passes over it, and neither tells a receiver one, so `set` answers
+`OptionUnsupported` for an IPv4 socket there. On a system whose form the simulation does
+not know, every option that tells a receiver something is `OptionUnsupported`, and a send
+with control data ends the run: the datagram would go unmarked and from another address
+than the program named, and the run would pass.
 
 What a receiver is told it has to ask for, and `std.Io` has no call for that: a program
 calls `setsockopt` on the handle. A simulated handle is no descriptor, so that call

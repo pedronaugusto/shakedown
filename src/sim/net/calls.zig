@@ -358,14 +358,15 @@ pub fn slot(comptime name: []const u8) @FieldType(Io.VTable, name) {
     };
 }
 /// One message of a send, with what its control data attaches. What a kernel
-/// answers `EINVAL` std reports as `Unexpected`, as `mapped` does an error the
-/// call has no name for.
+/// answers `EINVAL` or `ENOPROTOOPT` std reports as `Unexpected`, as `mapped`
+/// does an error the call has no name for.
 fn sendMessage(c: *Core, s: *Model.Socket, msg: *const Io.net.OutgoingMessage) (Model.Error || error{Malformed})!void {
     const bytes = msg.data_ptr[0..msg.data_len];
     const attached = control.attached(msg.address.*, msg.control) catch |err| switch (err) {
         error.Malformed => |e| return e,
-        error.Unmodeled => c.unmodeled(.net_send, null, "control data other than a traffic class, a source address without an interface and, on Linux, a segment size"),
+        error.Unmodeled => c.unmodeled(.net_send, null, if (control.spoken) "control data other than a traffic class, a source address without an interface and, on Linux, a segment size" else "control data on a system whose form of it the simulation does not know"),
     };
+    if (attached.source) |source| if (!control.sendsFrom(s.address, source)) return error.Malformed;
     if (attached.segment != 0 and bytes.len > @as(usize, attached.segment) * control.most_segments) return error.Malformed;
     try c.network.send(s, msg.address.*, bytes, attached);
 }

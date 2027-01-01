@@ -998,20 +998,23 @@ close. IPv4 limited broadcast requires `allow_broadcast` and reaches registered
 IPv4 receivers on the destination port; subnet-directed broadcast is not modeled.
 Unsupported protocols and socket modes return their named Io errors.
 
-Datagrams carry control data, in the form of the system the program is built for (Linux
-and macOS; std's `Io` has none on Windows). `OutgoingMessage.control` sets one's traffic
-class (`IP_TOS`, `IPV6_TCLASS`), the ECN mark in it, and the address it is sent from
-(`IP_PKTINFO`, `IPV6_PKTINFO`), and on Linux cuts one buffer into datagrams of a size
-(`UDP_SEGMENT`). A receiver is told what it asked for, in `IncomingMessage.control`. It
-asks where the program would call `setsockopt`, which a simulated handle cannot take:
+Datagrams carry control data, in the form of the system the program is built for (Linux,
+macOS and the BSDs; std's `Io` has none on Windows). `OutgoingMessage.control` sets one's
+traffic class (`IP_TOS`, `IPV6_TCLASS`), the ECN mark in it, and the address it is sent
+from (`IP_PKTINFO`, the BSDs' `IP_SENDSRCADDR`, `IPV6_PKTINFO`), and on Linux cuts one
+buffer into datagrams of a size (`UDP_SEGMENT`). A receiver is told what it asked for, in
+`IncomingMessage.control`. It asks where the program would call `setsockopt`, which a
+simulated handle cannot take:
 `Sim.socketsOf(io)` is null on any other `Io`, and on a simulation's
 `Sim.socketsOf(io).?.set(socket.handle, .{ .receive_marks = true })` turns on the traffic
 class, `receive_address` the local address, `receive_time` the time of arrival,
 `receive_segments` datagrams of one size gathered in one buffer (Linux's `UDP_GRO`).
 `traffic_class` sets the class of what the socket sends, and `dont_fragment` forbids
-fragmenting it, on every system. An option the target system
-lacks is `OptionUnsupported`. Control data that has no room sets `ctrunc`, and other
-control data ends the run as `unmodeled`.
+fragmenting it. An option the target system lacks is `OptionUnsupported`: NetBSD and
+OpenBSD have no traffic class in an IPv4 datagram's control data, and FreeBSD alone of
+the BSDs has `dont_fragment` for IPv4. Control data that has no room sets `ctrunc`. Other
+control data ends the run as `unmodeled`, and on a system not named here any does: a
+program leaves `control` empty there.
 
 `partition` queues packets until healing or a 60-second virtual expiry, which
 leaves streams timed out. `partitionOneWay(from, to)` cuts one direction: what

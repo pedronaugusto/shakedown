@@ -224,11 +224,11 @@ pub const Option = union(enum) {
     /// Each datagram received tells its traffic class, the ECN mark in its
     /// two low bits: `IP_RECVTOS`, `IPV6_RECVTCLASS`.
     receive_marks: bool,
-    /// Each tells the local address it came to: `IP_PKTINFO`,
-    /// `IPV6_RECVPKTINFO`.
+    /// Each tells the local address it came to: `IP_PKTINFO`, the BSDs'
+    /// `IP_RECVDSTADDR`, `IPV6_RECVPKTINFO`.
     receive_address: bool,
     /// Each tells when it came: `SO_TIMESTAMPNS`, or `SO_TIMESTAMP` on the
-    /// Darwin systems.
+    /// Darwin systems and the BSDs.
     receive_time: bool,
     /// Datagrams of one size that came one after another are received as one
     /// buffer, which tells the size: Linux's `UDP_GRO`.

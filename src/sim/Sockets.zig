@@ -53,9 +53,11 @@ pub const Option = Model.Option;
 pub const SetError = error{
     /// The handle is no open datagram socket of this node's.
     SocketUnconnected,
-    /// The target system has no such option. Those that tell a receiver
-    /// something are Linux's and the Darwin systems', `receive_segments`
-    /// Linux's alone, and Windows takes no traffic class.
+    /// The target system has no such option for the socket's IP family. Those
+    /// that tell a receiver something are Linux's, the Darwin systems' and the
+    /// BSDs', but NetBSD and OpenBSD tell no IPv4 datagram's traffic class;
+    /// `receive_segments` is Linux's alone; DragonFly, NetBSD and OpenBSD have
+    /// no `dont_fragment` for IPv4; and Windows takes no traffic class.
     OptionUnsupported,
 };
 
@@ -64,10 +66,10 @@ pub const SetError = error{
 /// a program makes the system's; the seam that makes it asks `Sim.socketsOf`
 /// first, and on a simulation makes this one instead.
 pub fn set(s: Sockets, handle: Io.net.Socket.Handle, option: Option) SetError!void {
-    if (!control.supports(option)) return error.OptionUnsupported;
     const c = s.context.core;
     c.touch(Core.Object.network, true);
     const socket = c.network.sockets.get(handle) orelse return error.SocketUnconnected;
     if (socket.closed or socket.node != s.context.node or socket.kind != .datagram) return error.SocketUnconnected;
+    if (!control.supports(option, socket.address)) return error.OptionUnsupported;
     socket.set(option);
 }

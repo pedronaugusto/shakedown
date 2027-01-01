@@ -10,25 +10,36 @@ const alloc = @import("alloc.zig");
 const Io = std.Io;
 const t = std.testing;
 
-const linux = builtin.target.os.tag == .linux;
-const darwin = builtin.target.os.tag == .macos;
+const os = builtin.target.os.tag;
+const linux = os == .linux;
+const darwin = os.isDarwin();
 /// Whether these tests know the target's control data.
-const spoken = linux or darwin;
+const spoken = linux or darwin or os.isBSD();
+/// Whether an IPv4 datagram carries a traffic class in it, both ways.
+const marks4 = spoken and os != .netbsd and os != .openbsd;
+/// Whether a socket can forbid that its IPv4 datagrams are cut up.
+const whole4 = os != .dragonfly and os != .netbsd and os != .openbsd;
 
-/// Levels and types, from Linux's uapi headers and the macOS SDK's.
+/// Levels and types, from Linux's uapi headers, the macOS SDK's and the BSDs'.
 const number = struct {
     const ip4 = 0;
     const ip6 = 41;
     const udp = 17;
     const socket: i32 = if (linux) std.os.linux.SOL.SOCKET else 0xffff;
     const tos: i32 = if (linux) 1 else 3;
-    const received_tos: i32 = if (linux) 1 else 27;
-    const pktinfo: i32 = if (linux) 8 else 26;
-    const tclass: i32 = if (linux) 67 else 36;
+    const received_tos: i32 = if (linux) 1 else if (darwin) 27 else 68;
+    /// `IP_PKTINFO`, or the BSDs' `IP_SENDSRCADDR` and `IP_RECVDSTADDR`.
+    const address: i32 = if (linux) 8 else if (darwin) 26 else 7;
+    const tclass: i32 = if (linux) 67 else if (darwin) 36 else 61;
     const pktinfo6: i32 = if (linux) 50 else 46;
     const segment = 103;
     const gro = 104;
-    const time: i32 = if (!linux) 2 else if (@sizeOf(usize) == 8) std.os.linux.SO.TIMESTAMPNS_OLD else std.os.linux.SO.TIMESTAMPNS_NEW;
+    const time: i32 = switch (os) {
+        .linux => if (@sizeOf(usize) == 8) std.os.linux.SO.TIMESTAMPNS_OLD else std.os.linux.SO.TIMESTAMPNS_NEW,
+        .netbsd => 8,
+        .openbsd => 4,
+        else => 2,
+    };
 };
 
 /// Control data to send, written as a C program writes it with `CMSG_DATA`.
@@ -43,6 +54,17 @@ const Attach = struct {
         @memcpy(a.bytes[a.len..][0..@sizeOf(std.posix.cmsghdr)], std.mem.asBytes(&header));
         @memcpy(a.bytes[a.len + from ..][0..data.len], &data);
         a.len += Io.net.cmsg.space(data.len);
+    }
+    /// An IPv4 datagram's class: an `int`, but a byte on FreeBSD and DragonFly.
+    fn addClass(a: *Attach, class: u8) void {
+        if (!marks4) return;
+        if (linux or darwin) a.add(number.ip4, number.tos, @as(i32, class)) else a.add(number.ip4, number.tos, class);
+    }
+    /// The IPv4 address a datagram is sent from: an `in_pktinfo`, or the
+    /// address by itself on the BSDs.
+    fn addSource(a: *Attach, bytes: [4]u8) void {
+        const none: [4]u8 = @splat(0);
+        if (linux or darwin) a.add(number.ip4, number.address, none ++ bytes ++ none) else a.add(number.ip4, number.address, bytes);
     }
     fn control(a: *const Attach) []const u8 {
         return a.bytes[0..a.len];
@@ -120,13 +142,13 @@ test "a receiver is told the traffic class, the address and the time it asked fo
 
             // ECT(0), and DSCP 46: 46 * 4 + 2.
             var attach: Attach = .{};
-            attach.add(number.ip4, number.tos, @as(i32, 186));
+            attach.addClass(186);
             try sendWith(near, out, &world.to, "quiet", attach.control());
             const quiet = try receiveWith(far, in, &data, &control);
             try expect.equal(@as(usize, 0), quiet.control.len);
 
             const sockets = Sim.socketsOf(far).?;
-            try sockets.set(in.handle, .{ .receive_marks = true });
+            if (marks4) try sockets.set(in.handle, .{ .receive_marks = true });
             try sockets.set(in.handle, .{ .receive_address = true });
             try sockets.set(in.handle, .{ .receive_time = true });
             const sent = world.b.now(.real).nanoseconds;
@@ -136,24 +158,30 @@ test "a receiver is told the traffic class, the address and the time it asked fo
             const message = try receiveWith(far, in, &data, &control);
             try t.expectEqualStrings("told", message.data);
             try t.expect(!message.flags.ctrunc);
-            try t.expectEqualSlices(u8, &.{186}, told(message, number.ip4, number.received_tos).?);
-            // No interface, then the address twice: the node's, and the datagram's.
-            try t.expectEqualSlices(u8, &.{ 0, 0, 0, 0, 10, 8, 0, 2, 10, 8, 0, 2 }, told(message, number.ip4, number.pktinfo).?);
+            if (marks4) try t.expectEqualSlices(u8, &.{186}, told(message, number.ip4, number.received_tos).?);
+            // No interface, then the address twice, the node's and the datagram's;
+            // or the datagram's alone.
+            const address: []const u8 = if (linux or darwin) &.{ 0, 0, 0, 0, 10, 8, 0, 2, 10, 8, 0, 2 } else &.{ 10, 8, 0, 2 };
+            try t.expectEqualSlices(u8, address, told(message, number.ip4, number.address).?);
             const came = sent + 250_000;
             const time = told(message, number.socket, number.time).?;
-            try expect.equal(@as(i64, @intCast(@divFloor(came, 1_000_000_000))), std.mem.bytesToValue(i64, time[0..8]));
+            const seconds: i64 = @intCast(@divFloor(came, 1_000_000_000));
             const rest: i64 = @intCast(@mod(came, 1_000_000_000));
             if (linux) {
-                try expect.equal(rest, std.mem.bytesToValue(i64, time[8..16]));
+                try t.expectEqualSlices(u8, std.mem.asBytes(&[2]i64{ seconds, rest }), time);
             } else {
-                try expect.equal(@as(i32, @intCast(@divFloor(rest, 1000))), std.mem.bytesToValue(i32, time[8..12]));
+                try expect.equal(@sizeOf(std.c.timeval), time.len);
+                const value = std.mem.bytesToValue(std.c.timeval, time);
+                try expect.equal(seconds, @as(i64, value.sec));
+                try expect.equal(@divFloor(rest, 1000), @as(i64, value.usec));
             }
 
             // Room for the first message alone: the others are left out, and it says so.
             try sendWith(near, out, &world.to, "short", attach.control());
-            const short = try receiveWith(far, in, &data, control[0..Io.net.cmsg.space(16)]);
+            const short = try receiveWith(far, in, &data, control[0..Io.net.cmsg.space(if (linux) 16 else @sizeOf(std.c.timeval))]);
             try t.expect(short.flags.ctrunc);
             try t.expect(told(short, number.socket, number.time) != null);
+            try t.expect(told(short, number.ip4, number.address) == null);
             try t.expect(told(short, number.ip4, number.received_tos) == null);
 
             try sockets.set(in.handle, .{ .receive_time = false });
@@ -162,8 +190,8 @@ test "a receiver is told the traffic class, the address and the time it asked fo
             try Sim.socketsOf(near).?.set(out.handle, .{ .traffic_class = 1 });
             try sendWith(near, out, &world.to, "own", &.{});
             const own = try receiveWith(far, in, &data, &control);
-            try t.expectEqualSlices(u8, &.{1}, told(own, number.ip4, number.received_tos).?);
-            try t.expect(told(own, number.ip4, number.pktinfo) == null);
+            if (marks4) try t.expectEqualSlices(u8, &.{1}, told(own, number.ip4, number.received_tos).?);
+            try t.expect(told(own, number.ip4, number.address) == null);
         }
     };
     try finished(w.sim.run(Work.run, .{w}));
@@ -187,7 +215,7 @@ test "IPv6 has its own control data, and the other family's is passed over" {
             var data: [16]u8 = undefined;
             var control: [256]u8 align(Io.net.cmsg_align) = undefined;
             var attach: Attach = .{};
-            attach.add(number.ip4, number.tos, @as(i32, 3));
+            attach.addClass(3);
             attach.add(number.ip6, number.tclass, @as(i32, 2));
             try sendWith(near, out, &world.to, "six", attach.control());
             const message = try receiveWith(far, in, &data, &control);
@@ -212,7 +240,7 @@ test "a datagram goes from the address its control data names, which must be the
     const Work = struct {
         fn from(bytes: [4]u8) Attach {
             var attach: Attach = .{};
-            attach.add(number.ip4, number.pktinfo, [_]u8{ 0, 0, 0, 0 } ++ bytes ++ [_]u8{ 0, 0, 0, 0 });
+            attach.addSource(bytes);
             return attach;
         }
         fn run(left: *Sim.Node, right: *Sim.Node, address: Io.net.IpAddress) !void {
@@ -225,6 +253,11 @@ test "a datagram goes from the address its control data names, which must be the
             defer in.close(far);
             var data: [16]u8 = undefined;
             for ([_][4]u8{ .{ 0, 0, 0, 0 }, .{ 10, 8, 1, 2 } }, [_][4]u8{ .{ 10, 8, 1, 1 }, .{ 10, 8, 1, 2 } }) |named, expected| {
+                // FreeBSD refuses to send from no address; the others take the socket's.
+                if (os == .freebsd and named[0] == 0) {
+                    try expect.failure(error.Unexpected, sendWith(near, out, &address, "x", from(named).control()));
+                    continue;
+                }
                 try sendWith(near, out, &address, "x", from(named).control());
                 const message = try receiveWith(far, in, &data, &.{});
                 try expect.equal(expected, message.from.ip4.bytes);
@@ -232,11 +265,25 @@ test "a datagram goes from the address its control data names, which must be the
             }
             // Another node's address, a class past a byte, and a message cut short.
             try expect.failure(error.Unexpected, sendWith(near, out, &address, "x", from(.{ 10, 8, 1, 3 }).control()));
+            // FreeBSD and DragonFly take no `int` at all.
             var wide: Attach = .{};
             wide.add(number.ip4, number.tos, @as(i32, 256));
-            try expect.failure(error.Unexpected, sendWith(near, out, &address, "x", wide.control()));
+            if (os != .openbsd) try expect.failure(error.Unexpected, sendWith(near, out, &address, "x", wide.control()));
             const whole = from(.{ 10, 8, 1, 2 });
             try expect.failure(error.Unexpected, sendWith(near, out, &address, "x", whole.bytes[0 .. whole.len - 8]));
+            // Bytes after the last message, too few for another.
+            const more = sendWith(near, out, &address, "x", whole.bytes[0 .. whole.len + 4]);
+            if (linux or darwin) try more else try expect.failure(error.Unexpected, more);
+
+            // On a socket bound to an address, FreeBSD takes no source and
+            // DragonFly that address alone.
+            const named: Io.net.IpAddress = .{ .ip4 = .{ .bytes = .{ 10, 8, 1, 1 }, .port = 701 } };
+            const bound = try named.bind(near, .{ .mode = .dgram });
+            defer bound.close(near);
+            const other = sendWith(near, bound, &address, "x", whole.control());
+            if (os == .freebsd or os == .dragonfly) try expect.failure(error.Unexpected, other) else try other;
+            const same = sendWith(near, bound, &address, "x", from(.{ 10, 8, 1, 1 }).control());
+            if (os == .freebsd) try expect.failure(error.Unexpected, same) else try same;
         }
     };
     try finished(sim.run(Work.run, .{ a, b, to }));
@@ -250,12 +297,18 @@ test "control data the simulation has no answer for ends the run as unmodeled" {
         fn run(world: World) !void {
             const out = try world.from.bind(world.a.io(), .{ .mode = .dgram });
             var attach: Attach = .{};
-            // `IP_TTL`: 2 on Linux, 4 on the Darwin systems.
+            // `IP_TTL`: 2 on Linux, 4 elsewhere.
             attach.add(number.ip4, if (linux) 2 else 4, @as(i32, 64));
             try sendWith(world.a.io(), out, &world.to, "x", attach.control());
         }
     };
     const outcome = w.sim.run(Work.run, .{w});
+    switch (os) {
+        // Their kernels' own answers: no such message, and passed over.
+        .dragonfly, .netbsd => return expect.equal(error.Unexpected, outcome.failed),
+        .openbsd => return finished(outcome),
+        else => {},
+    }
     try t.expect(outcome == .unmodeled);
     try t.expect(outcome.unmodeled.call == .net_send);
 }
@@ -306,10 +359,14 @@ test "an option is set on a node's own datagram sockets alone, where the target 
             const near = world.a.io();
             const sockets = Sim.socketsOf(near).?;
             const out = try world.from.bind(near, .{ .mode = .dgram });
-            if (spoken) try sockets.set(out.handle, .{ .receive_marks = true });
+            if (marks4) {
+                try sockets.set(out.handle, .{ .receive_marks = true });
+            } else try expect.failure(error.OptionUnsupported, sockets.set(out.handle, .{ .receive_marks = true }));
+            if (whole4) {
+                try sockets.set(out.handle, .{ .dont_fragment = true });
+            } else try expect.failure(error.OptionUnsupported, sockets.set(out.handle, .{ .dont_fragment = true }));
             if (!linux) try expect.failure(error.OptionUnsupported, sockets.set(out.handle, .{ .receive_segments = true }));
-            if (builtin.target.os.tag == .windows) {
-                try expect.failure(error.OptionUnsupported, sockets.set(out.handle, .{ .receive_marks = true }));
+            if (os == .windows) {
                 try expect.failure(error.OptionUnsupported, sockets.set(out.handle, .{ .traffic_class = 1 }));
                 return;
             }
@@ -574,20 +631,28 @@ test "a packet's headers over IPv6 are 48 bytes of a link's largest" {
 }
 
 test "a program asks for datagrams whole, and is told of one too big for the link" {
-    const w: World = try .init(steady, .{ .mtu = 1280, .too_big = .refused });
-    defer w.deinit();
     const Work = struct {
         fn run(world: World) !void {
             const io = world.a.io();
             const out = try world.from.bind(io, .{ .mode = .dgram });
             defer out.close(io);
+            // The link's 1280 bytes less the headers: 20 of IPv4 or 40 of IPv6, and 8 of UDP.
+            const most: usize = if (world.from == .ip4) 1252 else 1232;
             const long: [1253]u8 = @splat('x');
-            try out.send(io, &world.to, &long);
+            try out.send(io, &world.to, long[0 .. most + 1]);
             try Sim.socketsOf(io).?.set(out.handle, .{ .dont_fragment = true });
-            try out.send(io, &world.to, long[0..1252]);
-            try expect.failure(error.MessageOversize, out.send(io, &world.to, &long));
+            try out.send(io, &world.to, long[0..most]);
+            try expect.failure(error.MessageOversize, out.send(io, &world.to, long[0 .. most + 1]));
         }
     };
+    const link: Sim.Net.Link = .{ .mtu = 1280, .too_big = .refused };
+    if (whole4) {
+        const w: World = try .init(steady, link);
+        defer w.deinit();
+        try finished(w.sim.run(Work.run, .{w}));
+    }
+    const w: World = try .on(steady, link, try .parseIp6("fd00::1", 700), try .parseIp6("fd00::2", 800));
+    defer w.deinit();
     try finished(w.sim.run(Work.run, .{w}));
 }
 
@@ -764,7 +829,7 @@ const Everything = struct {
         const any: Io.net.IpAddress = .{ .ip4 = .unspecified(700) };
         const out = try any.bind(io, .{ .mode = .dgram });
         defer out.close(io);
-        if (builtin.target.os.tag != .windows) try Sim.socketsOf(io).?.set(out.handle, .{ .traffic_class = 2 });
+        if (os != .windows) try Sim.socketsOf(io).?.set(out.handle, .{ .traffic_class = 2 });
         for (0..8) |burst| {
             if (burst == 3) try world.sim.net().changePorts(world.a);
             if (burst == 6) try world.sim.net().move(world.a, &.{try .parseIp4("10.8.0.9", 0)});
@@ -781,7 +846,7 @@ const Everything = struct {
         defer in.close(io);
         if (spoken) {
             const sockets = Sim.socketsOf(io).?;
-            try sockets.set(in.handle, .{ .receive_marks = true });
+            if (marks4) try sockets.set(in.handle, .{ .receive_marks = true });
             try sockets.set(in.handle, .{ .receive_time = true });
         }
         var data: [128]u8 = undefined;

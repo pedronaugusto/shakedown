@@ -6,6 +6,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- Simulated datagrams carry control data in the forms of FreeBSD, DragonFly, NetBSD and OpenBSD, each with what its kernel takes and refuses.
+
+### Fixed
+
+- `Sim.Sockets.set` answers `OptionUnsupported` for `dont_fragment` on an IPv4 socket where the system has no such option: DragonFly, NetBSD and OpenBSD.
+
 ## [0.11.1] - 2027-01-01
 
 ### Added
