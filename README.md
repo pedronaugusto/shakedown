@@ -22,7 +22,7 @@ With [bay](https://github.com/pedronaugusto/bay), it is a dev dependency, which 
 project that depends on yours never sees:
 `bay add --dev git+https://github.com/pedronaugusto/shakedown`, then add the
 `shakedown` module to the test modules your `dev` builds. Without bay, fetch it with
-`zig fetch --save "git+https://github.com/pedronaugusto/shakedown#v0.11.0"`, mark the
+`zig fetch --save "git+https://github.com/pedronaugusto/shakedown#v0.11.1"`, mark the
 dependency `.lazy = true`, and add the module only to your test modules' imports.
 
 shakedown's API carries aegis's types (task ids, byte counts, limits), so a build

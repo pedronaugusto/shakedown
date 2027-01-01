@@ -6,6 +6,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.11.1] - 2027-01-01
+
 ### Added
 
 - Simulated datagrams carry control data, in the target system's own form on Linux and macOS: a sender's traffic class with its ECN mark, source address and, on Linux, segment size, which cuts one buffer into many. A receiver is told the mark, the local address, the time of arrival and the size of segments gathered in one buffer.
@@ -14,6 +16,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `Sim.Net.move` gives a node other addresses while its sockets stay open, and `Sim.Net.changePorts` new ports before a router, as other nodes see them.
 - `Sim.Sockets.set` sets an option (`Sim.Sockets.Option`) of a simulated datagram socket, where a program calls `setsockopt`.
 - `lint_rules` for glint: `SD001`, a ban on by default, names `std.testing.fuzz` and its answer, `check`. glint applies it outside test code.
+
+### Changed
+
+- Developed on preflight 0.28.1.
 
 ### Fixed
 

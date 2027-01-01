@@ -107,15 +107,10 @@
       "name": "nightly",
       "dispatch": true,
       "at_once": {
-        "jobs": 11,
+        "jobs": 10,
         "macos": 1
       },
       "jobs": [
-        {
-          "name": "source checks",
-          "os": "ubuntu-latest",
-          "work": "bb956ba26ace3b10e9bd2e9c0b8a90d1b35bac2e2e673760e9a8607bfc500138"
-        },
         {
           "name": "Linux release legs (ReleaseSafe, ReleaseFast, hardened, coverage)",
           "os": "ubuntu-latest",
@@ -155,6 +150,11 @@
           "name": "hardened-tsan",
           "os": "ubuntu-latest",
           "work": "8b30f5093fdefe068ca4871522294d2fdb55fd8a4d20c74e97bab43edbbff63f"
+        },
+        {
+          "name": "source checks",
+          "os": "ubuntu-latest",
+          "work": "bb956ba26ace3b10e9bd2e9c0b8a90d1b35bac2e2e673760e9a8607bfc500138"
         },
         {
           "name": "compile (riscv64-linux on its kernel under QEMU, ReleaseSafe)",
