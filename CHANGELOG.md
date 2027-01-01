@@ -13,6 +13,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `Sim.Net.Link.mtu` is the largest packet a link carries. A longer datagram that may not be fragmented is swallowed, or refused with `MessageOversize`, as `Link.too_big` says.
 - `Sim.Net.move` gives a node other addresses while its sockets stay open, and `Sim.Net.changePorts` new ports before a router, as other nodes see them.
 - `Sim.Sockets.set` sets an option (`Sim.Sockets.Option`) of a simulated datagram socket, where a program calls `setsockopt`.
+- `lint_rules` for glint: `SD001`, a ban on by default, names `std.testing.fuzz` and its answer, `check`. glint applies it outside test code.
 
 ### Fixed
 

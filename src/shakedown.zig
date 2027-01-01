@@ -3,6 +3,7 @@
 //! A test-only dependency: nothing here belongs in a program's production
 //! build.
 
+const std = @import("std");
 const every = @import("every.zig");
 
 /// An `Io` that overrides some vtable slots and forwards the rest to a base.
@@ -160,3 +161,19 @@ pub const tasks = @import("tasks.zig");
 pub const Machine = @import("Machine.zig").Machine;
 /// Bounded model-based checking of concurrent operation histories.
 pub const linearizable = @import("linearizable.zig");
+
+/// What glint replaces in a program that imports shakedown: std's fuzz entry
+/// point, by `check`.
+pub const lint_rules = .{
+    .version = 2,
+    .rules = .{
+        .{ .id = .SD001, .name = "std's fuzz", .kind = .ban, .reads = .replaces, .default = true, .purpose = "std.testing.fuzz tries new inputs only in a build that fuzzes: shakedown's check draws them in every run, gives the fuzzer the same property and shrinks what fails" },
+    },
+    .replaces = .{
+        .{ .rule = .SD001, .decl = std.testing.fuzz, .with = check, .why = "without the fuzzer std's fuzz runs its corpus and an empty input; check draws new cases in every run, shrinks a failure and prints the tape that replays it" },
+    },
+};
+
+test "lint_rules names declarations that are there" {
+    _ = lint_rules;
+}
