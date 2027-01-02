@@ -41,10 +41,16 @@ pub fn Layer(comptime State: type, comptime overrides: Overrides) type {
 
         const Self = @This();
 
+        const Beneath = struct {
+            inline fn of(userdata: ?*anyopaque) Io {
+                return Self.of(userdata).base;
+            }
+        };
+
         pub const vtable: Io.VTable = blk: {
             var table: Io.VTable = undefined;
             for (vtable_fields.field_names) |name| {
-                @field(table, name) = @field(overrides, name) orelse forwarder(Self, name);
+                @field(table, name) = @field(overrides, name) orelse forwarder(Beneath, name);
             }
             break :blk table;
         };
@@ -66,58 +72,54 @@ pub fn Layer(comptime State: type, comptime overrides: Overrides) type {
     };
 }
 
-/// The forwarder for slot `name` of layer type `L`: one template per
-/// parameter count, the largest slot (`async`) having seven.
-fn forwarder(comptime L: type, comptime name: []const u8) @FieldType(Io.VTable, name) {
+/// The forwarder for slot `name`, calling the `Io` that `Base.of` finds
+/// beneath a userdata: one template per parameter count, the largest slot
+/// (`async`) having seven.
+pub fn forwarder(comptime Base: type, comptime name: []const u8) @FieldType(Io.VTable, name) {
     const Fn = @typeInfo(@FieldType(Io.VTable, name)).pointer.child;
     const info = @typeInfo(Fn).@"fn";
     const ret = info.return_type.?;
     const params = info.param_types;
-    const Forward = struct {
-        inline fn base(u: ?*anyopaque) Io {
-            return L.of(u).base;
-        }
-    };
     return switch (params.len) {
         1 => &struct {
             fn f(u: ?*anyopaque) ret {
-                const b = Forward.base(u);
+                const b = Base.of(u);
                 return @field(b.vtable, name)(b.userdata);
             }
         }.f,
         2 => &struct {
             fn f(u: ?*anyopaque, a: params[1].?) ret {
-                const b = Forward.base(u);
+                const b = Base.of(u);
                 return @field(b.vtable, name)(b.userdata, a);
             }
         }.f,
         3 => &struct {
             fn f(u: ?*anyopaque, a: params[1].?, c: params[2].?) ret {
-                const b = Forward.base(u);
+                const b = Base.of(u);
                 return @field(b.vtable, name)(b.userdata, a, c);
             }
         }.f,
         4 => &struct {
             fn f(u: ?*anyopaque, a: params[1].?, c: params[2].?, d: params[3].?) ret {
-                const b = Forward.base(u);
+                const b = Base.of(u);
                 return @field(b.vtable, name)(b.userdata, a, c, d);
             }
         }.f,
         5 => &struct {
             fn f(u: ?*anyopaque, a: params[1].?, c: params[2].?, d: params[3].?, e: params[4].?) ret {
-                const b = Forward.base(u);
+                const b = Base.of(u);
                 return @field(b.vtable, name)(b.userdata, a, c, d, e);
             }
         }.f,
         6 => &struct {
             fn f(u: ?*anyopaque, a: params[1].?, c: params[2].?, d: params[3].?, e: params[4].?, g: params[5].?) ret {
-                const b = Forward.base(u);
+                const b = Base.of(u);
                 return @field(b.vtable, name)(b.userdata, a, c, d, e, g);
             }
         }.f,
         7 => &struct {
             fn f(u: ?*anyopaque, a: params[1].?, c: params[2].?, d: params[3].?, e: params[4].?, g: params[5].?, h: params[6].?) ret {
-                const b = Forward.base(u);
+                const b = Base.of(u);
                 return @field(b.vtable, name)(b.userdata, a, c, d, e, g, h);
             }
         }.f,
